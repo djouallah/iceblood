@@ -28,3 +28,15 @@ test "comparisons of remainders tell which share of the rows passes" {
     assert even_share_of([Ex.eq(Ex.col(1, .Int), Ex.int(13))]) == 0
     assert even_share_of([Ex.eq(rest(0), Ex.int(13))]) == 0
 }
+
+test "expressions are equal only if every field is" {
+    let e = Ex { op: .Eq, typ: .Bool, args: [Ex { op: .Col, typ: .Int, v: 3 }, Ex { op: .Const, typ: .Text, s: "a" }], v: 1, w: 2, s: "x" }
+    assert e == e.clone()
+    let others: Vec<Ex> = [Ex { op: .Less, ..e.clone() }, Ex { typ: .Int, ..e.clone() }, Ex { v: 0, ..e.clone() }, Ex { w: 0, ..e.clone() }, Ex { s: "y", ..e.clone() }, Ex { args: [], ..e.clone() }]
+    for i in 0..2 {
+        let o: Ex = e.clone()
+        o.args[i].typ = .Double
+        others.push(move o)
+    }
+    for o in others { assert e != o && o != e }
+}
