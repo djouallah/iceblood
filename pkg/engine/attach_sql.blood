@@ -106,7 +106,7 @@ priv fn sql_config_of(l: Lake, place: str, name: str, settings: Vec<sql.Setting>
     c.sql_name = name.clone()
     // Other clients take a path without a scheme as one of their usual filesystem, which may be a store.
     c.warehouse = if place.starts_with("/") { "file://$place" } else { place.clone() }
-    if place.len() > 0 && objstore.is_local(place) && !place.starts_with("file:") && !std.path.is_abs_in(std.path.host_flavor(), place) {
+    if place.len() > 0 && objstore.is_local(place) && !place.starts_with("file:") && !place.starts_with("/") && !std.path.is_abs_in(std.path.host_flavor(), place) {
         fail sql.SyntaxError { at: 0, what: "ATTACH takes the place for new tables here: a URL such as 's3://bucket/warehouse', an absolute path, or '' for none" }
     }
     for s in settings {
