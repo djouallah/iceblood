@@ -3,7 +3,7 @@ Arrow.
 
     python tests/notebook/check.py ICEBLOOD
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, threading, time
 import ipc
 
 BIN = os.path.abspath(sys.argv[1])
@@ -170,8 +170,15 @@ def main():
         e.say("Run", id=8, text=SLOW)
         time.sleep(0.5)
         start = time.time()
-        e.say("Stop", id=8)
-        assert "interrupted" in e.hear("Failed")["what"]
+        # A late stop for a previous cell must not mask this one.
+        timeout = threading.Timer(10, e.p.kill)
+        timeout.start()
+        try:
+            e.p.stdin.write(b'{"Stop":{"id":8}}\n{"Stop":{"id":7}}\n')
+            e.p.stdin.flush()
+            assert "interrupted" in e.hear("Failed")["what"]
+        finally:
+            timeout.cancel()
         assert time.time() - start < 5, "a run took too long to stop"
         same(e.run("select 1 as a")["cells"], ["1"])
         # A window that is gone takes the engine with it, a running query too.

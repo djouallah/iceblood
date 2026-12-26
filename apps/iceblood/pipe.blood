@@ -42,11 +42,15 @@ priv fn answer_pipe(a: Args, out: Option<view otlp.Exporter>) -> u8
     watch.shown.timer = false
     let asks: std.sync.Channel<Wanted> = std.sync.Channel.unbounded<Wanted>()
     defer asks.release()
-    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let stop: Interrupts = interrupts()
+    defer close_interrupts(move stop)
     scope {
         let ear: std.tasks.Task<(), std.tasks.NoError> = fork { hear(asks, stop) }
         defer ear.join_ok()
-        while next_ask(asks, pool) is .Some(w) { answer(a, w, stop, mut lake, mut pool, out, mut watch)? }
+        while next_ask(asks, pool) is .Some(w) {
+            defer finish_request(stop, w.id)
+            answer(a, w, stop, mut lake, mut pool, out, mut watch)?
+        }
     }
     let _ = lake.leave(pool)
     0
@@ -99,7 +103,7 @@ priv fn frame(heard: std.bytes.Bytes, at: u64) -> Option<(u64, u64)> {
 }
 
 /// Passes on what comes through standard input until that ends. A request is two frames, of JSON and of values.
-priv fn hear(asks: std.sync.Channel<Wanted>, stop: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
+priv fn hear(asks: std.sync.Channel<Wanted>, stop: Interrupts) needs { std.sys.Stdio } {
     let heard = std.bytes.Bytes.new()
     let into: std.sync.Sink<Wanted> = asks.sink()
     defer into.release()
@@ -109,20 +113,23 @@ priv fn hear(asks: std.sync.Channel<Wanted>, stop: std.sync.Atomic<u64>) needs {
             // Whoever sends anything else isn't a client, and gets no answer but the end.
             let .Ok(w) = try std.json.decode<Wish>(std.text.from_utf8_lossy(heard.view_range(from, to))) else {
                 complain("a request that isn't one of `iceblood pipe`")
-                stop.store(std.u64.MAX, .Release)
+                disconnected(stop)
                 asks.close()
                 return
             }
-            if w.stop > 0 { stop.store(w.stop, .Release) } else { let _ = into.send(Wanted { id: w.id, sql: w.sql.clone(), values: heard.view_range(low, high).to_vec() }) }
+            if w.stop > 0 { interrupt(stop, w.stop) } else {
+                expect_request(stop, w.id)
+                let _ = into.send(Wanted { id: w.id, sql: w.sql.clone(), values: heard.view_range(low, high).to_vec() })
+            }
             heard.consume(high)
         }
     }
-    stop.store(std.u64.MAX, .Release)
+    disconnected(stop)
     asks.close()
 }
 
 /// Runs what `w` asks for and sends the result of its last statement.
-priv fn answer(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch)
+priv fn answer(a: Args, w: Wanted, stop: Interrupts, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch)
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { std.sys.IoError }
 {
@@ -144,7 +151,7 @@ priv fn answer(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: engine.
                 let done = std.sync.WaitFlag.new()
                 let beside: std.tasks.Task<(), std.tasks.NoError> = fork { halt(w.id, stop, done, pool) }
                 defer beside.join_ok()
-                defer done.notify_all()
+                defer finish_watch(stop, done)
                 try send_rows(mut r, a.opt.workers, pool)
             }
             pool.resume()
@@ -173,17 +180,22 @@ priv fn head(r: Option<view engine.Answer>, open: bool, f: Option<server.Fault>)
 }
 
 /// Stops `pool` when the client asks for that, or is gone, before `done`.
-priv fn halt(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, pool: objstore.Pool) {
-    while !done.wait_timeout(LOOK_NS) {
-        if stop.load(.Acquire) is std.u64.MAX || stop.load(.Acquire) == id {
+priv fn halt(id: u64, stop: Interrupts, done: std.sync.WaitFlag, pool: objstore.Pool) {
+    while !done.is_set() {
+        if interrupted(stop, id) {
             pool.stop()
+            return
+        }
+        // The channel closes when the client disconnects.
+        if (try stop.changes.recv()).is_err() {
+            if !done.is_set() { pool.stop() }
             return
         }
     }
 }
 
 /// Runs the statements of `w` one after another. The values are for the last one.
-priv fn run_all_of(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
+priv fn run_all_of(a: Args, w: Wanted, stop: Interrupts, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { server.Fault }
 {
@@ -196,6 +208,7 @@ priv fn run_all_of(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: eng
     if parts.len() == 1 { parts = [(0, w.sql.clone())] }
     let ahead: u64 = 0
     for i in 0..parts.len() {
+        if interrupted(stop, w.id) { fail server.fault_of(.Scan { error: .Cancelled }) }
         let (at, one): (u64, str) = parts[i].clone()
         if i == ahead {
             lake.look_again()
@@ -215,7 +228,7 @@ priv fn run_all_of(a: Args, w: Wanted, stop: std.sync.Atomic<u64>, mut lake: eng
 }
 
 /// Runs one statement. `.None` if it has no result.
-priv fn run_wanted(a: Args, id: u64, text: str, values: Vec<engine.Value>, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
+priv fn run_wanted(a: Args, id: u64, text: str, values: Vec<engine.Value>, stop: Interrupts, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<engine.Answer>
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { engine.Error }
 {
@@ -232,7 +245,7 @@ priv fn run_wanted(a: Args, id: u64, text: str, values: Vec<engine.Value>, stop:
     let r: engine.Answer = scope {
         let beside: std.tasks.Task<(), std.tasks.NoError> = fork { halt(id, stop, done, pool) }
         defer beside.join_ok()
-        defer done.notify_all()
+        defer finish_watch(stop, done)
         run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, mut watch, tell, false, .None, values) catch {
             std.sys.IoError { .. } => fail engine.Error.Disk { what: "can't write the profile" }
             e => fail e

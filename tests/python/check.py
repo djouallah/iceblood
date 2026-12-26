@@ -261,6 +261,26 @@ def check_attach():
         raises(iceblood.OperationalError, lambda: c.sql("SELECT * FROM lake.a.b"))
 
 
+def check_queued_stops():
+    """Both requests were sent before either stop. The second must not mask the first."""
+    from iceblood.engine import Engine
+    engine = Engine(["--no-init"])
+    timeout = threading.Timer(10, engine._process.kill)
+    timeout.start()
+    try:
+        engine.ask(1, LONG)
+        engine.ask(2, LONG)
+        engine.stop(1)
+        engine.stop(2)
+        for _ in range(2):
+            assert engine.read_json()["error"]["sqlstate"] == "57014"
+        engine.ask(3, "select 1")
+        assert engine.read_json()["rows"] == 1
+    finally:
+        timeout.cancel()
+        engine.close()
+
+
 def check_interrupt():
     with connect() as c:
         for _ in range(3):
