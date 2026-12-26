@@ -43,3 +43,11 @@ test "a success status cannot disguise a multipart error or partial response" {
     assert !completed_upload("<s:Error xmlns:s='x'><Code>InternalError</Code></s:Error>", false)
     assert !completed_upload("<CompleteMultipartUploadResult>", false)
 }
+
+test "STS fields belong to one complete credentials element" {
+    let one = "<Credentials><AccessKeyId>x</AccessKeyId><SecretAccessKey>y&#47;z</SecretAccessKey></Credentials>"
+    let got = sts_fields("<R><AccessKeyId>other</AccessKeyId>$one</R>")?
+    assert first(got, ["AccessKeyId"]) == "x" && first(got, ["SecretAccessKey"]) == "y/z"
+    assert (try sts_fields("<R>$one")).is_err()
+    assert (try sts_fields("<R>$one$one</R>")).is_err()
+}

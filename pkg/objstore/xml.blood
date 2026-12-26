@@ -206,3 +206,28 @@ priv fn completed_upload(data: [u8], azure: bool) -> bool {
     }
     x.root == "CompleteMultipartUploadResult"
 }
+
+/// Only fields of the same Credentials element describe a session. Error codes also occur on their own.
+priv fn sts_fields(data: [u8]) -> Props fails { BadXml } {
+    let x = xml_input(data)
+    let fields = Props {}
+    let credentials: bool = false
+    while x.closed(data)? is .Some(e) {
+        if e.name == "Credentials" {
+            if credentials { fail BadXml {} }
+            credentials = true
+            continue
+        }
+        let n = x.stack.len()
+        let parent: str = if n == 0 { "" } else { x.stack[n - 1].name.clone() }
+        let take: bool = match e.name {
+            "AccessKeyId" | "SecretAccessKey" | "SessionToken" | "Expiration" => parent == "Credentials",
+            "Code" | "Message" => parent == "Error" || n == 0,
+            _ => false,
+        }
+        if !take { continue }
+        if lookup(fields, e.name) is .Some(_) { fail BadXml {} }
+        fields.items.push((e.name.clone(), e.text()?.trim().clone()))
+    }
+    fields
+}

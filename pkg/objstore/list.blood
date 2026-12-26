@@ -243,13 +243,3 @@ priv fn Pool.list_pages(p: Pool, dir: str, flat: bool, take: |str, ListingPage| 
         if from.len() == 0 { return }
     }
 }
-
-/// Every text in `s` between an `open` and the `close` after it.
-priv fn between(s: str, open: str, close: str) -> Vec<str> {
-    let parts: Vec<str> = s.split(open)
-    [q[0..q.find(close) ?? q.len()].clone() for q in parts[1..parts.len()]]
-}
-
-priv fn plain_xml(s: str) -> str {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#39;", "'").replace("&amp;", "&")
-}
