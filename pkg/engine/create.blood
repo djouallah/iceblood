@@ -9,6 +9,16 @@ priv const REPLACE_TRIES: u64 = 10
 
 /// Makes the table, and says how many rows it got if it was made from a query.
 priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if c.query.len() == 0 { return create_named(j, c, mut lake, pool)? }
+    // The query is prepared for the columns first, and then to be run.
+    lake.twice = true
+    let made: Result<Option<u64>, Error> = try create_named(j, c, mut lake, pool)
+    lake.twice = false
+    lake.found_once = []
+    made?
+}
+
+priv fn create_named(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let there: Option<ledger.Open> = .None
     let looks: bool = lake.turn is .Some(_) || c.replace || c.query.len() > 0 || !in_catalog(c.name, lake)
     // A catalog has rules of its own for the names in it.

@@ -209,7 +209,7 @@ pub fn Worker.show_moments(mut w: Worker, cx: Context, names: [parquet.StrTable]
 
 /// How text becomes a moment, a number or a place in it. What it can't read may still be one.
 enum QuickRead {
-    /// `YYYY-MM-DD`, which may go on with ` hh:mm:ss` and a fraction.
+    /// `YYYY-MM-DD` or `YYYY/MM/DD`, which may go on with ` hh:mm:ss` and a fraction.
     Usual { days: bool }
     /// One format of STRPTIME.
     Form { form: ReadForm }
@@ -317,11 +317,11 @@ priv fn micros_at(y: i64, m: i64, d: i64, h: i64, min: i64, s: i64, ns: i64) -> 
     .Some(days_from_civil(y, m, d) * DAY_MICROS + (h * 3600 + min * 60 + s) * 1_000_000 + ns / 1000)
 }
 
-/// Reads `YYYY-MM-DD`, `YYYY-MM-DD hh:mm:ss` and the same with one to nine digits of a second, also with a `T`.
+/// Reads `YYYY-MM-DD`, `YYYY-MM-DD hh:mm:ss` and the same with one to nine digits of a second, also with a `T`, or slashes in the date.
 /// In microseconds. `.None` for anything else, whether it is a moment or not.
 @overflow(wrap)
 fn usual_moment(s: [u8]) -> Option<i64> {
-    if s.len() < 10 || s[4] != '-' || s[7] != '-' { return .None }
+    if s.len() < 10 || s[4] != s[7] || !(s[4] is '-' | '/') { return .None }
     let (y, m, d): (i64, i64, i64) = (fixed_digits(s, 0, 4), fixed_digits(s, 5, 2), fixed_digits(s, 8, 2))
     if s.len() == 10 { return micros_at(y, m, d, 0, 0, 0, 0) }
     if s.len() < 19 || !(s[10] is ' ' | 'T') || s[13] != ':' || s[16] != ':' { return .None }

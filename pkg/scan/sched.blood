@@ -586,11 +586,11 @@ priv fn work<C, S: Sink<C>>(
 /// Notes the row groups of which the sink has let go, and tells it up to where all are done.
 priv fn tell_settled<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>) {
     let freed: Vec<u64> = std.mem.take(mut w.freed)
-    if lock.with(|mut s: State| -> Option<(u64, bool)> {
+    if lock.with(|mut s: State| -> Option<(u64, bool, Vec<(u64, u64)>)> {
         for r in freed { s.settled.done(r) }
         let ends: bool = s.open <= s.workers
-        if s.settled.news() is .Some(rank) { .Some((rank, ends)) } else { .None }
-    }) is .Some((rank, ends)) { w.sink.settled(shared, rank, ends) }
+        if s.settled.news() is .Some(rank) { .Some((rank, ends, s.settled.stretches())) } else { .None }
+    }) is .Some((rank, ends, behind)) { w.sink.settled(shared, rank, ends, behind) }
 }
 
 /// The places that the rows of scan `p` can have, by its filters on the ordered column.

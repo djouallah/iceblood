@@ -35,6 +35,7 @@ under `iceblood-functions` in the temporary directory.
 | `json_files.py BINARY SEED N [REGEX]` | Random JSON files, broken and packed ones too, read by `read_json` and its kin with random options: columns, types, values and errors. `known` in it says where DuckDB is the odd one. `KEEP=DIR` keeps the files of calls that differ. |
 | `json_files_speed.py BINARY [REGEX]` | Times reading JSON files of 100 to 430 MB, which it makes with DuckDB. |
 | `csv_files.py BINARY SEED N [REGEX]` | Random CSV files read by `read_csv` with random options: columns, types, values and errors. About 2 in 100 calls on faulty files still differ, so it exits with 1 when one does. |
+| `csv_filters.py BINARY SEED N` | Conditions on the columns of random CSV files, whose rows are passed over while they are read: `SELECT`, `count(*)` and `CREATE TABLE AS` with casts, over files with quotes, short, long and faulty rows. |
 | `csv_cases.py` | The CSV files of DuckDB's own tests, with the calls made of them there. Needs a checkout of DuckDB. |
 | `csv_files_speed.py BINARY [REGEX]` | Times reading CSV files of 100 to 550 MB. |
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |

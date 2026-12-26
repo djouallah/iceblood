@@ -2618,7 +2618,7 @@ impl scan.Sink<Work> for Worker {
     }
     fn end_run(mut s: Self, shared: Work) { if shared.outlet is .Some(o) { if s.in_run { s.leave_run(shared.cx, o) } } }
     fn run_units(s: Self, shared: Work, units: u64) -> u64 { if shared.outlet is .Some(o) { s.units_worth(shared.cx, o, units) } else { units } }
-    fn settled(mut s: Self, shared: Work, rank: u64, ends: bool) { if shared.outlet is .Some(o) { if !o.settle(s.branch, rank, shared.cx.workers, ends) { s.stop(.Disk { what: "the rows can't be written" }) } } }
+    fn settled(mut s: Self, shared: Work, rank: u64, ends: bool, behind: Vec<(u64, u64)>) { if shared.outlet is .Some(o) { if !o.settle(s.branch, rank, shared.cx.workers, ends, behind) { s.stop(.Disk { what: "the rows can't be written" }) } } }
     fn assist(mut s: Self, shared: Work) -> bool { s.help_out(shared) }
     fn waits(_s: Self, shared: Work) -> bool { shared.yard.waits() }
     fn screen(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>) {
