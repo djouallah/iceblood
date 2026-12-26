@@ -18,9 +18,9 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 ## Fixed
 
-- **Memory**: `CREATE TABLE AS` and `INSERT .. SELECT` from many CSV, JSON or Avro files held nearly all rows until the query ended, a regression in 0.2.0. 100 CSV files, 8 GB in total, now peak at 3.2 GB instead of 8.2 GB, and load in 45 s instead of 61 s, on 4 cores.
-- **Memory between statements**: the shell, the Python and Node packages and dbt return freed memory to the system 50 ms after the last statement.
-- **`COPY` to CSV and JSON** keeps the order of its source, as `COPY` to Parquet does. Earlier versions could mix the rows.
+- **Memory**: `CREATE TABLE AS` and `INSERT .. SELECT` from many CSV, JSON or Avro files held nearly all rows until the query ended, a regression in 0.2.0. 100 CSV files, 8 GB in total, now peak at 3.2 GB instead of 8.2 GB, and load in 45 s instead of 61 s, on 4 cores. The rows that wait behind one slow or very large first file have a limit too.
+- **Memory between statements**: the shell, the Python and Node packages and dbt return freed memory to the system once no statement follows.
+- **`COPY` to CSV and JSON** keeps the order of its source, as `COPY` to Parquet does. Earlier versions could mix the rows. Keeping the order makes these copies somewhat slower, most of all with little memory.
 - **Quantiles of `FLOAT`**: `median`, `quantile_cont`, `mad` and `approx_quantile` returned values that no `FLOAT` is, so values that print alike stayed apart in `DISTINCT`, `GROUP BY` and joins.
 - **`product(x ORDER BY y)`** keeps its order for integers too, which decides between 0 and `NaN` when a product overflows.
 - **Quoted numbers in `IN` lists** with a text column and a number, such as `'1.5' IN (y, 10)`, are read as the type of the number, as in DuckDB.
