@@ -474,7 +474,7 @@ priv fn arrow_holds(t: Type, x: Col, n: u64) -> bool {
 priv fn outgrown() -> Error { .Overflow { what: "a number is too large for its column's type" } }
 
 /// A machine whose disk has so many bytes left.
-priv layer DiskOf(left: u64): objstore.Memory {
+layer DiskOf(left: u64): objstore.Memory {
     fn give_back(_most: u64) {}
     fn keep_ends(_bytes: u32, _large: bool) {}
     fn map_from(_bytes: u32) {}
