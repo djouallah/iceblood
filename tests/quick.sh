@@ -194,6 +194,8 @@ writes/writers_random.py 1
 writes/writers_random.py 2
 writes/by_type.py
 writes/constraints_random.py 1
+writes/text_order.py 1 12
+writes/text_order.py 1 4 first
 writes/constraints_random.py 2
 writes/generated_random.py 1
 writes/generated_random.py 2
