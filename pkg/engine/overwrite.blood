@@ -42,9 +42,9 @@ priv fn overwrite_once(j: Job, name: Vec<str>, columns: Vec<str>, by_name: bool,
     if dynamic && live.data.any(|h: ledger.Held| -> bool { h.spec != spec_id }) {
         fail said("dynamic INSERT OVERWRITE cannot replace partitions while the table has live data files from an older partition spec: run CALL rewrite_data_files('${plain_name(o.name)}', options => map('rewrite-all', 'true')) first")
     }
-    let f: Filling = filling(o, columns, by_name, lake)?
+    let f: Filling = filling(o, columns, by_name, mut lake, pool)?
     let fields: Vec<tabular.Field> = f.fields.clone()
-    let p: Prepared = prepare_overwrite(j, name, o, move f, query, mut lake, pool)?
+    let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool, .Some(o.clone()))?
     if j.returning.len() == 0 && !capture_new {
         let shape: Layout = layout_of(o)?
         shape.sorted = filed_order(p.statement, fields.len())
@@ -88,20 +88,8 @@ priv fn commit_overwrite(j: Job, mut o: ledger.Open, move w: ledger.Work, move u
     if check_keys { keys_differ(j, o, new, mut lake, pool)? }
 }
 
-/// Prepares the query for `INSERT OVERWRITE`, pinning any self-reads of `name` to `o.table`.
-priv fn prepare_overwrite(j: Job, name: Vec<str>, o: ledger.Open, move f: Filling, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool) -> Prepared
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
-{
-    let q: sql.Query = with_defaults(query[0], f) catch { e => fail located(j.text, e) }
-    q = into_columns(with_columns(q, f), f)
-    let with: Vec<sql.Cte> = j.with.clone()
-    with.append_cloned(q.with)
-    q.with = move with
-    q.zone = j.zone.clone()
-    q.arrows = j.arrows
-    q.collation = j.collation.clone()
-    let names: Names = names_in(q)
-    let tables: Vec<TableInfo> = open_noted(names, j.text, j.known, mut lake, pool)?
+/// Makes the tables among `tables` that are `o`, called `name`, those of the snapshot that is replaced.
+priv fn pin_reads(mut tables: Vec<TableInfo>, name: Vec<str>, o: ledger.Open, lake: Lake) {
     let target_key: str = lake.key(name)
     let suffixed: bool = by_suffix(name) is .Some(_)
     for i in 0..tables.len() {
@@ -109,12 +97,6 @@ priv fn prepare_overwrite(j: Job, name: Vec<str>, o: ledger.Open, move f: Fillin
         let same: bool = tables[i].path == name || (!suffixed && by_suffix(tables[i].path) is .None && lake.key(tables[i].path) == target_key)
         if same { tables[i].table = o.table.clone() }
     }
-    let pivots: Vec<(u64, Vec<str>)> = find_pivots(names, tables, j.text, j.known, lake, pool, j.limits.scan)?
-    let s: Statement = bind_into(q, tables, j.known, f, Returned { items: j.returning.clone(), table: called(name, "") }, lake.now(), lake.lucky(), pivots) catch { e => fail located(j.text, e) }
-    lake.sow(s)
-    let p = Prepared { statement: Statement { by_number: .Some([]), ..optimize(s) }, tables: move tables }
-    lake.list_sources(p.statement, p.tables, pool) catch { e => fail located(j.text, e) }
-    p
 }
 
 /// Builds the commit `Work` for `INSERT OVERWRITE`, or `.None` when nothing is added or removed.

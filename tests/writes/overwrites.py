@@ -390,6 +390,17 @@ def test_empty_and_self_read():
         assert py_rows(tbl2, snapshot_id=snap_before) == want1
 
 
+def test_sequence_defaults():
+    """A default from a sequence goes on from one statement to the next, each its own process."""
+    run_ice("CREATE SEQUENCE ow_seq")
+    run_ice("CREATE TABLE ow_numbered (i BIGINT DEFAULT nextval('ow_seq'), v BIGINT)")
+    run_ice("INSERT INTO ow_numbered (v) VALUES (1), (2)")
+    run_ice("INSERT OVERWRITE ow_numbered (v) VALUES (7), (8)")
+    run_ice("INSERT INTO ow_numbered (v) VALUES (9)")
+    assert run_ice("SELECT i, v FROM ow_numbered ORDER BY i") == [["3", "7"], ["4", "8"], ["5", "9"]]
+    assert run_ice("INSERT OVERWRITE ow_numbered (v) VALUES (5) RETURNING i, v") == [["6", "5"]]
+
+
 def test_transaction_and_rollback():
     tdir = tempfile.mkdtemp(prefix="ow-tx-", dir=W)
     run_ice("CREATE TABLE tx (id BIGINT, g INT, d DATE, s VARCHAR, v BIGINT) PARTITIONED BY (g)", folder=tdir)
@@ -474,6 +485,7 @@ def test_refusals():
 run_random_suite(catalog=False)
 run_random_suite(catalog=True)
 test_empty_and_self_read()
+test_sequence_defaults()
 test_transaction_and_rollback()
 test_concurrent_writers()
 test_refusals()
