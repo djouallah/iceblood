@@ -432,10 +432,10 @@ priv fn build_rich_transcript() -> std.bytes.Bytes {
     wire
 }
 
-priv fn run_transcript(wire: [u8], splits: Vec<u64>) -> (Vec<NormEvent>, Vec<u8>) {
+priv fn run_transcript(wire: [u8], splits: Vec<u64>) -> Option<(Vec<NormEvent>, Vec<u8>)> {
     let c: Client = Client.new(Config {})
     for i in 0u64..6u64 {
-        let _ = c.open(Request { method: "GET", scheme: "https", authority: "store.example", path: "/p$i", headers: [] }, b"") catch { _ => { assert false; 0u32 } }
+        let _ = c.open(Request { method: "GET", scheme: "https", authority: "store.example", path: "/p$i", headers: [] }, b"") ?? return .None
     }
     let _ = drain_output(mut c)
     let log: Vec<NormEvent> = []
@@ -445,11 +445,11 @@ priv fn run_transcript(wire: [u8], splits: Vec<u64>) -> (Vec<NormEvent>, Vec<u8>
         let sz: u64 = if si < splits.len() { splits[si] } else { wire.len() - pos }
         si += 1u64
         let end: u64 = std.num.min<u64>(pos + sz, wire.len())
-        assert (try feed_chunk(mut c, wire[pos..end], mut log)).is_ok()
+        feed_chunk(mut c, wire[pos..end], mut log) ?? return .None
         pos = end
     }
-    assert c.active_streams() == 0u64
-    (move log, drain_output(mut c))
+    if c.active_streams() != 0 { return .None }
+    .Some((move log, drain_output(mut c)))
 }
 
 test "event sequence and wire output are identical for whole, byte-by-byte, and random splits" {
@@ -457,36 +457,33 @@ test "event sequence and wire output are identical for whole, byte-by-byte, and 
     let wire: [u8] = wire_b.view_of()
 
     // Whole buffer reference run.
-    let (ref_events, ref_out) = run_transcript(wire, [wire.len()])
+    let .Some((ref_events, ref_out)) = run_transcript(wire, [wire.len()]) else { assert false; return }
     assert ref_events.len() > 8u64
 
     // Byte-by-byte run.
     let ones: Vec<u64> = Vec.filled<u64>(wire.len(), 1u64)
-    let (b1_events, b1_out) = run_transcript(wire, ones)
+    let .Some((b1_events, b1_out)) = run_transcript(wire, ones) else { assert false; return }
     assert b1_events == ref_events
     assert std.bytes.eq(b1_out.view_of(), ref_out.view_of())
 
     // Fixed chunk sizes: 2, 3, 7, 13 bytes.
     for step_sz in [2u64, 3u64, 7u64, 13u64] {
         let chunks: Vec<u64> = Vec.filled<u64>((wire.len() / step_sz) + 1u64, step_sz)
-        let (ev, out) = run_transcript(wire, chunks)
+        let .Some((ev, out)) = run_transcript(wire, chunks) else { assert false; return }
         assert ev == ref_events
         assert std.bytes.eq(out.view_of(), ref_out.view_of())
     }
 
-    // 50 random split sequences.
-    for seed in 1u64..=50u64 {
-        let t: std.Tape = std.tape.fresh(seed)
+    verify.property(.{ name: "http2.splits", seed: 50, trials: 50 }) { mut t =>
         let splits: Vec<u64> = []
-        let covered: u64 = 0u64
+        let covered: u64 = 0
         while covered < wire.len() {
-            let sz: u64 = 1u64 + t.pick(29u64)
+            let sz: u64 = t.uint_span(1, 29)
             splits.push(sz)
             covered += sz
         }
-        let (ev, out) = run_transcript(wire, splits)
-        assert ev == ref_events
-        assert std.bytes.eq(out.view_of(), ref_out.view_of())
+        t.show("chunks", splits)
+        if run_transcript(wire, splits) is .Some((ev, out)) { ev == ref_events && out == ref_out } else { false }
     }
 }
 
@@ -1085,9 +1082,8 @@ test "body sending obeys peer MAX_FRAME_SIZE and rotates round-robin when connec
 
 // ---- Flow-control window property test against a simple reference model ----
 
-test "flow-control windows (exact, negative, overflow, receive replenish) match reference model across 80 seeds" {
-    for seed in 1u64..=80u64 {
-        let t: std.Tape = std.tape.fresh(seed)
+test "flow-control windows match a reference through resizes, overflows and replenishment" {
+    verify.property(.{ name: "http2.windows", seed: 80, trials: 100 }) { mut t =>
         let conn_target: u32 = 65_535u32 + (t.pick(5u64).to_u32() * 16_384u32)
         let stream_target: u32 = 16_384u32 + (t.pick(5u64).to_u32() * 16_384u32)
         let cfg: Config = Config {
@@ -1115,13 +1111,13 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
         let init0: std.bytes.Bytes = std.bytes.Bytes.new()
         push_settings(mut init0, [(SETTING_INITIAL_WINDOW_SIZE, 0u32)])
         let log: Vec<NormEvent> = []
-        assert (try feed_chunk(mut c, init0.view_of(), mut log)).is_ok()
+        if !(try feed_chunk(mut c, init0.view_of(), mut log)).is_ok() { return false }
         let _ = drain_output(mut c)
         m_peer_init = 0
 
         let dummy_body: Vec<u8> = Vec.filled<u8>(200u64, 0x61u8)
         for _k in 0u64..3u64 {
-            let sid: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/m", headers: [] }, dummy_body.view_of()) catch { _ => { assert false; 0u32 } }
+            let sid: u32 = c.open(Request { method: "POST", scheme: "https", authority: "a.example", path: "/m", headers: [] }, dummy_body.view_of()) ?? return false
             m_sids.push(sid)
             m_swin.push(m_peer_init)
             m_send_closed.push(false)
@@ -1132,9 +1128,11 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
         let _ = drain_output(mut c)
 
         let broken: bool = false
-        for _op in 0u64..25u64 {
+        let steps: u64 = if t.bool() { 25 } else { t.uint_span(1, 25) }
+        for _op in 0..steps {
             if broken { break }
             let action: u64 = t.pick(5u64)
+            t.show("action", action)
             let w: std.bytes.Bytes = std.bytes.Bytes.new()
             if action == 0u64 {
                 // Change SETTINGS_INITIAL_WINDOW_SIZE (may go negative or overflow!).
@@ -1153,10 +1151,10 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                 push_settings(mut w, [(SETTING_INITIAL_WINDOW_SIZE, next_w.to_u32())])
                 let res = try feed_chunk(mut c, w.view_of(), mut log)
                 if expect_ovf {
-                    assert res is .Err(Broken { code: .FlowControl, .. })
+                    if !(res is .Err(Broken { code: .FlowControl, .. })) { return false }
                     broken = true
                 } else {
-                    assert res.is_ok()
+                    if !res.is_ok() { return false }
                     m_peer_init = next_w
                     for idx in 0u64..m_sids.len() {
                         if !m_send_closed[idx] { m_swin[idx] += delta }
@@ -1177,18 +1175,18 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                     let keep_i: u64 = 0u64
                     while keep_i < m_sids.len() {
                         if c.stream_send_window(m_sids[keep_i]) is .Some(actual_sw) {
-                            assert actual_sw == m_swin[keep_i]
+                            if actual_sw != m_swin[keep_i] { return false }
                             keep_i += 1u64
                         } else {
-                            let _ = m_sids.remove(keep_i)?
-                            let _ = m_swin.remove(keep_i)?
-                            let _ = m_send_closed.remove(keep_i)?
-                            let _ = m_rwin.remove(keep_i)?
-                            let _ = m_runacked.remove(keep_i)?
-                            let _ = m_headers_sent.remove(keep_i)?
+                            let _ = m_sids.remove(keep_i) ?? return false
+                            let _ = m_swin.remove(keep_i) ?? return false
+                            let _ = m_send_closed.remove(keep_i) ?? return false
+                            let _ = m_rwin.remove(keep_i) ?? return false
+                            let _ = m_runacked.remove(keep_i) ?? return false
+                            let _ = m_headers_sent.remove(keep_i) ?? return false
                         }
                     }
-                    assert c.conn_send_window() == m_conn_send
+                    if c.conn_send_window() != m_conn_send { return false }
                 }
             } else if action == 1u64 {
                 // Connection WINDOW_UPDATE (including exact boundary & overflow).
@@ -1205,10 +1203,10 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                 push_window_update(mut w, 0u32, inc)
                 let res = try feed_chunk(mut c, w.view_of(), mut log)
                 if expect_ovf {
-                    assert res is .Err(Broken { code: .FlowControl, .. })
+                    if !(res is .Err(Broken { code: .FlowControl, .. })) { return false }
                     broken = true
                 } else {
-                    assert res.is_ok()
+                    if !res.is_ok() { return false }
                     m_conn_send += inc.to_i64()
                     let o: Vec<u8> = drain_output(mut c)
                     for f in parse_wire_frames(o.view_of(), 0u64) {
@@ -1223,7 +1221,7 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                             }
                         }
                     }
-                    assert c.conn_send_window() == m_conn_send
+                    if c.conn_send_window() != m_conn_send { return false }
                 }
             } else if action == 2u64 && m_sids.len() > 0u64 {
                 // Inbound DATA (with optional padding) on one open stream, verifying receive windows & credit!
@@ -1240,7 +1238,7 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                 let wire_n: u32 = 1u32 + data_n + pad.to_u32()
                 let body_in: Vec<u8> = Vec.filled<u8>(data_n.to_u64(), 0x42u8)
                 push_padded_data(mut w, sid, body_in.view_of(), pad, false)
-                assert (try feed_chunk(mut c, w.view_of(), mut log)).is_ok()
+                if !(try feed_chunk(mut c, w.view_of(), mut log)).is_ok() { return false }
 
                 m_total_wire_recv += wire_n.to_u64()
                 m_conn_recv -= wire_n
@@ -1253,20 +1251,20 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                     if f.0 == 8u8 {
                         let inc: u32 = read_u31_be(f.3.view_of(), 0u64)
                         if f.2 == 0u32 {
-                            assert inc == m_conn_unacked
+                            if inc != m_conn_unacked { return false }
                             m_conn_recv += inc
                             m_conn_unacked = 0u32
                             m_total_credit_given_conn += inc.to_u64()
                         } else if f.2 == sid {
-                            assert inc == m_runacked[idx]
+                            if inc != m_runacked[idx] { return false }
                             m_rwin[idx] += inc
                             m_runacked[idx] = 0u32
                         }
                     }
                 }
-                assert m_total_credit_given_conn <= m_total_wire_recv
-                assert c.conn_recv_window() == m_conn_recv
-                assert c.stream_recv_window(sid) is .Some(rw) && rw == m_rwin[idx]
+                if m_total_credit_given_conn > m_total_wire_recv { return false }
+                if c.conn_recv_window() != m_conn_recv { return false }
+                if !(c.stream_recv_window(sid) is .Some(rw) && rw == m_rwin[idx]) { return false }
             } else if m_sids.len() > 0u64 {
                 // Stream WINDOW_UPDATE (exact or overflow -> stream Reset!).
                 let idx: u64 = t.pick(m_sids.len())
@@ -1281,20 +1279,20 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                 let expect_reset: bool = !m_send_closed[idx] && m_swin[idx] + inc.to_i64() > MAX_WINDOW_SIZE
                 push_window_update(mut w, sid, inc)
                 let before_resets: u64 = log.len()
-                assert (try feed_chunk(mut c, w.view_of(), mut log)).is_ok()
+                if !(try feed_chunk(mut c, w.view_of(), mut log)).is_ok() { return false }
                 let o: Vec<u8> = drain_output(mut c)
                 let was_reset: bool = false
                 for j in before_resets..log.len() {
                     if log[j] is .Reset { stream: rs, code: 3u32 } && rs == sid { was_reset = true }
                 }
-                assert was_reset == expect_reset
+                if was_reset != expect_reset { return false }
                 if was_reset {
-                    let _ = m_sids.remove(idx)?
-                    let _ = m_swin.remove(idx)?
-                    let _ = m_send_closed.remove(idx)?
-                    let _ = m_rwin.remove(idx)?
-                    let _ = m_runacked.remove(idx)?
-                    let _ = m_headers_sent.remove(idx)?
+                    let _ = m_sids.remove(idx) ?? return false
+                    let _ = m_swin.remove(idx) ?? return false
+                    let _ = m_send_closed.remove(idx) ?? return false
+                    let _ = m_rwin.remove(idx) ?? return false
+                    let _ = m_runacked.remove(idx) ?? return false
+                    let _ = m_headers_sent.remove(idx) ?? return false
                 } else {
                     if !m_send_closed[idx] { m_swin[idx] += inc.to_i64() }
                     for f in parse_wire_frames(o.view_of(), 0u64) {
@@ -1310,12 +1308,13 @@ test "flow-control windows (exact, negative, overflow, receive replenish) match 
                         }
                     }
                     if c.stream_send_window(sid) is .Some(actual_sw) {
-                        assert actual_sw == m_swin[idx]
+                        if actual_sw != m_swin[idx] { return false }
                     }
-                    assert c.conn_send_window() == m_conn_send
+                    if c.conn_send_window() != m_conn_send { return false }
                 }
             }
         }
+        true
     }
 }
 
