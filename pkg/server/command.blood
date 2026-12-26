@@ -186,7 +186,7 @@ priv fn configure(o: ServeOptions, token: str) -> Args needs { std.sys.Fs, std.s
     if o.cache_memory is .Some(v) { a.cfg.cache = .Some(if v == "0" { 0 } else { number("--cache-memory", v, 1_000_000_000)? * 1_000_000 }) }
     if o.shared_cache_bytes is .Some(v) { a.cfg.shared_bytes = number("--shared-cache-bytes", v, std.u64.MAX)? }
     if o.disk_cache_size is .Some(v) { a.cfg.disk_bytes = number("--disk-cache-size", v, 1_000_000_000)? * 1_000_000 }
-    if o.keep_disk is .Some(v) { a.cfg.keep_disk = std.num.parse_u64(v) catch { _ => 0 } }
+    if o.keep_disk is .Some(v) { a.cfg.keep_disk = if v == "0" { 0 } else { number("--keep-disk", v, std.u64.MAX)? } }
     if o.notebooks is .Some(v) {
         if !((try std.sys.Fs.stat(v)) is .Ok(st) && st.kind is .Dir) { fail BadArg { msg: "--notebooks takes a directory, which $v isn't" } }
         a.cfg.books = if v.len() > 1 && v.ends_with("/") { v[0..v.len() - 1].clone() } else { v.clone() }
