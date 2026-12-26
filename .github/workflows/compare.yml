@@ -37,6 +37,8 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: tests/requirements.txt
+      - name: Check optimizer mutation targets
+        run: python3 tests/oracles/mutants.py --check
       - name: Build iceblood, and install DuckDB and PyIceberg
         env:
           BLOOD_DB: ${{ runner.temp }}/iceblood-store
