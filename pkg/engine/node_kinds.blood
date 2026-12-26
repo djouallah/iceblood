@@ -25,7 +25,7 @@ priv fn Plan.holds_kind(p: Plan, k: NodeKind) -> bool {
         .Join { left, right, .. } => left.holds_kind(k) || right.holds_kind(k),
         .Set { left, right, .. } => k == .Unions || left.holds_kind(k) || right.holds_kind(k),
         .Recurse { base, step, cycle, .. } => {
-            for x in cycle.keyed { if x.fold.holds_kind(k) || x.merge.holds_kind(k) { return true } }
+            if cycle.keyed is .Some(x) { if x.view().fold.holds_kind(k) || x.view().merge.holds_kind(k) { return true } }
             for x in cycle.unseen { if x.holds_kind(k) { return true } }
             base.holds_kind(k) || step.holds_kind(k)
         }

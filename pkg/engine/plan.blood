@@ -77,9 +77,9 @@ pub struct Cycle {
     /// How many rows are enough.
     pub limit: Option<u64> = .None,
     /// What reads the rows, over those of one turn, if it doesn't keep all of them: `limit` is of its rows. None or one.
-    pub reader: Vec<Plan> = [],
+    pub reader: Option<Box<Plan>> = .None,
     /// None or one: `USING KEY`.
-    pub keyed: Vec<Keyed> = [],
+    pub keyed: Option<Box<Keyed>> = .None,
     /// For `UNION` over types whose equal values can differ in form ([[has_forms]]): the different rows of `work`, and
     /// those that `whole` doesn't have.
     pub unseen: Vec<Plan> = [],
@@ -96,7 +96,8 @@ pub struct Cycle {
 fn Cycle.tables(c: Cycle) -> Vec<u64> {
     let out: Vec<u64> = [c.work]
     if c.whole is .Some(q) { out.push(q) }
-    for k in c.keyed {
+    if c.keyed is .Some(boxed) {
+        let k: view Keyed = boxed.view()
         out.append_move([k.state, k.fresh, k.found])
         if k.past is .Some(q) { out.push(q) }
     }
@@ -255,7 +256,8 @@ pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
         .Join { left, right, .. } | .Set { left, right, .. } => [left.clone(), right.clone()],
         .Recurse { base, step, cycle, .. } => {
             let out: Vec<Plan> = [base.clone(), step.clone()]
-            for k in cycle.keyed {
+            if cycle.keyed is .Some(boxed) {
+                let k: view Keyed = boxed.view()
                 out.push(k.fold.clone())
                 out.push(k.merge.clone())
             }
@@ -358,11 +360,16 @@ pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
         .Aggregate { agg, .. } => Plan.Aggregate { input: std.mem.replace<Plan>(mut new[0], .One), agg: agg.clone() },
         .Recurse { ids, step_ids, cycle, .. } => {
             let c: Cycle = cycle.clone()
-            if c.keyed.len() > 0 {
-                c.keyed[0].fold = std.mem.replace<Plan>(mut new[2], .One)
-                c.keyed[0].merge = std.mem.replace<Plan>(mut new[3], .One)
+            let next: u64 = 2
+            if std.mem.take(mut c.keyed) is .Some(boxed) {
+                let k: Keyed = boxed.take()
+                k.fold = std.mem.replace<Plan>(mut new[2], .One)
+                k.merge = std.mem.replace<Plan>(mut new[3], .One)
+                boxed.set(move k)
+                c.keyed = .Some(move boxed)
+                next = 4
             }
-            for i in 0..c.unseen.len() { c.unseen[i] = std.mem.replace<Plan>(mut new[2 + 2 * c.keyed.len() + i], .One) }
+            for i in 0..c.unseen.len() { c.unseen[i] = std.mem.replace<Plan>(mut new[next + i], .One) }
             Plan.Recurse { base: std.mem.replace<Plan>(mut new[0], .One), step: std.mem.replace<Plan>(mut new[1], .One), ids: ids.clone(), step_ids: step_ids.clone(), cycle: move c }
         }
         .Sort { keys, limit, offset, .. } => Plan.Sort { input: std.mem.replace<Plan>(mut new[0], .One), keys: keys.clone(), limit: limit, offset: offset },
