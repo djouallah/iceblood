@@ -23,7 +23,10 @@ test "a scan propagates a refused next version and a refused listing without a h
         provide { DeniedMetadata } {
             assert (try read_metadata([d.clone()], pool)) is .Err(.Store { error: .Local { kind: .Some(.Denied), .. } })
             assert (try read_metadata(["$d/nohint"], pool)) is .Err(.Store { error: .Local { kind: .Some(.Denied), .. } })
-            assert (try newest_from("https://example.test/v2.metadata.json", .Err(.Http { url: "https://example.test/v2.metadata.json", status: 403 }), pool)) is .Err(.Store { error: .Http { status: 403, .. } })
+            let next: str = "https://example.test/v2.metadata.json"
+            assert (try newest_from(next, .Err(.Http { url: next.clone(), status: 503 }), pool)) is .Err(.Store { error: .Http { status: 503, .. } })
+            // Without the permission to list a bucket, S3 says this of a version that isn't there.
+            assert newest_from(next, .Err(.Http { url: next.clone(), status: 403 }), pool)? is .None
         }
         std.sys.Fs.remove_tree(d)?
     }

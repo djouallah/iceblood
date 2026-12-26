@@ -155,7 +155,7 @@ pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)>
         if seen[next] is .Some(s) {
             if s.url == at[i] {
                 if found[guess] is .Ok(b) { here[i] = .Some(b.clone()) }
-                if found[guess + after - hints.len()] is .Err(e) { if objstore.is_absent(e) { ahead[i] = .None } }
+                if found[guess + after - hints.len()] is .Err(e) { if objstore.is_unseen(e) { ahead[i] = .None } }
             }
             guess += 1
         }
@@ -233,7 +233,7 @@ priv fn newest_from(url: str, first: Result<Vec<u8>, objstore.StoreError>, pool:
     loop {
         match got {
             .Ok(b) => { best = .Some((at.clone(), b.clone())) }
-            .Err(e) => if objstore.is_absent(e) { return best } else { fail .Store { error: e.clone() } },
+            .Err(e) => if objstore.is_unseen(e) { return best } else { fail .Store { error: e.clone() } },
         }
         let .Some(next) = objstore.version_after(at) else { return best }
         got = (pool.read_each([next.clone()]) catch { e => fail .Store { error: e.clone() } })[0].clone()
