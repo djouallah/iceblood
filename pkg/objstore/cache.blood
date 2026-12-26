@@ -201,7 +201,13 @@ pub fn Pin.of(move b: std.sync.Shared<Vec<u8>>) -> Pin { .Buffer(move b) }
 
 pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R from {} {
     match p {
-        .Buffer(b) => b.with(|x: Vec<u8>| -> R { body(x.view_of()) }),
+        // Shared.with may return a view into the closure. Only the owned result can leave this pin.
+        .Buffer(b) => {
+            let answer: Option<R> = .None
+            b.with(|x: Vec<u8>| { answer = .Some(body(x.view_of())) })
+            let .Some(value) = move answer else { assert false; return body([]) }
+            move value
+        }
         .Mapped(m) => body(m.view_of()),
     }
 }
