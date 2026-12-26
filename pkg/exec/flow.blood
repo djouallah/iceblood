@@ -493,7 +493,7 @@ fn may_have_large_keys(p: Pipeline) -> bool {
     if p.source is .Scan { ids, .. } { for x in ids { if x is .Some(id) { read.push(id) } } }
     p.steps.any(|s: Step| -> bool {
         let .Join { join } = s else { return false }
-        join.probe.any(|e: Ex| -> bool {
+        join.keys.probe.any(|e: Ex| -> bool {
             match e.typ {
                 .Decimal { precision, .. } if precision > 18 => true,
                 .Int | .Decimal { .. } | .Interval => !(e.op == .Col && read.contains(e.v.to_u64())),

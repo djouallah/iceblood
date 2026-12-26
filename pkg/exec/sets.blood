@@ -75,7 +75,7 @@ pub fn set_join(cx: Context, kind: SetKind, probe: Vec<Ex>, b: u64, ids: Vec<u64
         if l == .Null || r == .Null || (l != r && !near) { return .None }
         for k in 0..i { if ids[k] == ids[i] { return .None } }
     }
-    .Some(Join { kind: if kind == .Intersect { .Semi } else { .Anti }, build: b, probe: probe.clone(), built: ids.clone(), residual: [], same_nulls: true })
+    .Some(Join { kind: if kind == .Intersect { .Semi } else { .Anti }, build: b, keys: JoinKeys.new(probe.clone(), ids.clone())?, residual: [], nulls: .Equal })
 }
 
 /// All rows of both tables, a column to a worker. Nothing when columns don't match as they are, for

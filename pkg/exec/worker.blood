@@ -573,7 +573,7 @@ pub fn Worker.probe(mut w: Worker, cx: Context, x: Ins, j: u64, n: u64) {
     if run.keys.len() == 0 {
         std.slice.fill<i64>(mut d.vals.slice_mut(0, n), if ix.rows > 0 { 0 } else { -1 })
     } else {
-        ix.groups.find(w.regs, run.keys, run.same_nulls, n, mut w.codes, mut w.gid, mut d.vals)
+        ix.groups.find(w.regs, run.keys, run.nulls == .Equal, n, mut w.codes, mut w.gid, mut d.vals)
         if !ix.plain && !run.by_key { first_rows(ix.first, n, mut d.vals.slice_mut(0, n)) }
     }
     w.regs[x.dst.to_u64()] = move d
@@ -616,7 +616,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
     if run.keys.len() == 0 {
         std.slice.fill<i64>(mut room.key.slice_mut(0, n), if ix.rows == 0 { -1 } else { 0 })
     } else {
-        ix.groups.find(w.regs, run.keys, run.same_nulls, n, mut w.codes, mut w.gid, mut room.key)
+        ix.groups.find(w.regs, run.keys, run.nulls == .Equal, n, mut w.codes, mut w.gid, mut room.key)
     }
     for r in run.gates {
         w.check(r, n)
@@ -1094,7 +1094,7 @@ priv fn hits(mut d: Reg, at: Reg, regs: Vec<Reg>, cx: Context, run: JoinRun, n: 
     d.reset()
     for i in 0..n { d.vals[i] = if at.vals[i] >= 0 { 1i64 } else { 0i64 } }
     let ix: view Index = cx.indexes[run.index]
-    if !run.null_aware || ix.rows == 0 { return }
+    if run.nulls != .In || ix.rows == 0 { return }
     let key: view Reg = regs[run.keys[0].to_u64()]
     if !ix.nulls && !key.nulls { return }
     for i in 0..n {
