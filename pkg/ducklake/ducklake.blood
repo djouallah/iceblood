@@ -1,0 +1,2021 @@
+/// DuckLake 1.0/1.1 table source for iceblood.
+///
+/// Supports both SQLite (local and object-store, including WAL) and PostgreSQL catalogs in pure Blood.
+/// Implements `open`, `list`, `locate`, and `browse` per docs/table-sources.md, with:
+/// - Snapshot freshness checks and multi-table batching (single SQLite open / single PG pipelined RTT)
+/// - Exact Parquet `footer_size` and `row_group_count` propagation to `scan`
+/// - File-level statistics and partition pruning (`Demand.filters` / `Demand.columns`)
+/// - Puffin deletion vectors (bare and 1.1 multi-snapshot), Parquet positional deletes (standard and partial),
+///   inlined deletes, partial data files, and inlined data tables
+/// - Time travel via `AT (VERSION => ...)` and `AT (TIMESTAMP => ...)`, nested schemas, and column evolution
+namespace ducklake
+
+/// An open DuckLake table kept by the session across statements.
+pub struct DuckLake {
+    priv backend: BackendKind,
+    priv base_url: str,
+    priv meta_schema: str,
+    priv data_path_override: str,
+    priv snapshot_id: i64,
+    priv table_id: i64,
+    priv table_uuid: str,
+    priv table_dir: str,
+    /// Partition transforms by DuckLake `partition_id` (`spec_id = partition_id + 1`).
+    priv part_specs: Vec<DlPartSpec>,
+    /// Cached SQLite database (kept in memory so `list` does zero disk/network I/O).
+    priv sqlite: Option<SqliteCache>,
+    /// PostgreSQL connection config (for `list` metadata queries, including cached SCRAM SaltedPassword).
+    priv pg_cfg: Option<PgConfig>,
+    /// True when the PostgreSQL catalog is DuckLake 1.1+ (`row_group_count`, `min_is_exact`, `parent_schema_id`).
+    priv has_v11: bool,
+    /// Cached file listing for PostgreSQL tables with <= 256 live files (so `list()` needs 0 RTTs).
+    priv pg_cache: Option<PgListCache>,
+}
+
+priv struct PgListCache {
+    priv data_files: Vec<DlDataFile>,
+    priv delete_files: Vec<DlDeleteFile>,
+    priv part_vals: Vec<Vec<(i64, Option<str>)>>,
+    priv stats_by_file: Vec<Vec<DlColStat>>,
+    priv inlined_deletes: Vec<Vec<u64>>,
+    priv inlined_frags: Vec<(str, Vec<u8>, u64)>,
+}
+
+priv struct SqliteCache {
+    priv db: SqliteDb,
+    priv tag: str,
+    priv wal_sig: str,
+}
+
+@derive(Copy, Eq, Show)
+priv enum BackendKind {
+    Sqlite
+    Postgres
+}
+
+@derive(Eq, Show)
+priv struct DlPartSpec {
+    priv partition_id: i64,
+    priv spec_id: i32,
+    priv cols: Vec<DlPartCol>,
+}
+
+@derive(Eq, Show)
+priv struct DlPartCol {
+    priv key_index: i64,
+    priv column_id: i32,
+    priv transform: str,
+}
+
+/// Parsed catalog target from an ATTACH or read_ducklake URL.
+priv struct Target {
+    priv backend: BackendKind,
+    /// Path or URL for SQLite; connection string for PostgreSQL.
+    priv location: str,
+    /// Optional `#schema.table` suffix appended by `locate`.
+    priv fragment: Option<str>,
+}
+
+/// Parsed options for one DuckLake call.
+priv struct CallOpts {
+    priv table_path: Vec<str>,
+    priv data_path: str,
+    priv meta_schema: str,
+    priv version: Option<i64>,
+    priv timestamp_us: Option<i64>,
+}
+
+// ---- Table-source contract: locate & browse ----
+
+/// Maps attached table paths (`["sales", "orders"]` or nested `["a", "b", "orders"]`) to `SourceCall`s.
+/// No I/O is performed here; missing tables are reported in `open` via `scan.no_table(call.url)`.
+pub fn locate(at: scan.SourceCall, paths: Vec<Vec<str>>) -> Vec<Option<scan.SourceCall>> {
+    let out: Vec<Option<scan.SourceCall>> = []
+    for p in paths {
+        if p.len() == 0 {
+            out.push(.None)
+            continue
+        }
+        let encoded: str = encode_path(p)
+        let opts: Vec<(str, str)> = at.options.clone()
+        opts.push(("_table_path", encoded.clone()))
+        out.push(.Some(scan.SourceCall { url: "${at.url}#$encoded", options: move opts }))
+    }
+    out
+}
+
+/// Lists schemas and tables in a DuckLake catalog for `SHOW SCHEMAS`, `SHOW TABLES`, and `information_schema`.
+pub fn browse(at: scan.SourceCall, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError }
+{
+    let target: Target = parse_target(at.url)
+    let opts: CallOpts = parse_options(at.url, at.options, true)?
+    match target.backend {
+        .Sqlite => browse_sqlite(target.location, at.url, opts, schemas, pool)?,
+        .Postgres => browse_postgres(target.location, at.url, opts, schemas)?,
+    }
+}
+
+/// Opens one or more DuckLake tables, reusing cached state when the catalog snapshot has not changed.
+pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<DuckLake>>)>, pool: objstore.Pool) -> Vec<scan.OpenTable<DuckLake>>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError }
+{
+    let n: u64 = calls.len()
+    if n == 0 { return [] }
+    // Parse targets & options up front so invalid options fail immediately.
+    let parsed_targets: Vec<Target> = Vec.with_capacity(n)
+    let parsed_opts: Vec<CallOpts> = Vec.with_capacity(n)
+    let sqlite_counts: Map<str, u64> = Map.new()
+    for (call, _) in calls {
+        let t: Target = parse_target(call.url)
+        let o: CallOpts = parse_options(call.url, call.options, false)?
+        if o.table_path.len() == 0 {
+            fail dl_unsupported(call.url, "read_ducklake requires table => 'name' (or ATTACH ... TYPE ducklake)")
+        }
+        if t.backend == .Sqlite {
+            sqlite_counts.insert(t.location.clone(), (sqlite_counts.lookup(t.location) ?? 0) + 1)
+        }
+        parsed_targets.push(move t)
+        parsed_opts.push(move o)
+    }
+
+    // Track per-slot outputs so PostgreSQL tables sharing a catalog can be opened on one connection
+    // while preserving the exact input order of `calls`.
+    let slots: Vec<Option<scan.OpenTable<DuckLake>>> = [.None for _ in 0..n]
+    let sqlite_loaded: Map<str, SqliteCache> = Map.new()
+    let pg_calls: Vec<(u64, scan.SourceCall, Option<scan.OpenTable<DuckLake>>, str, CallOpts)> = []
+
+    let idx: u64 = 0
+    for (call, had) in move calls {
+        let target: Target = parsed_targets[idx].clone()
+        let opts: CallOpts = parsed_opts[idx].clone()
+        match target.backend {
+            .Sqlite => {
+                let left: u64 = (sqlite_counts.lookup(target.location) ?? 1) - 1
+                sqlite_counts.insert(target.location.clone(), left)
+                let opened: scan.OpenTable<DuckLake> = open_sqlite_one(call, move had, target.location, opts, pool, mut sqlite_loaded, left > 0)?
+                slots[idx] = .Some(move opened)
+            }
+            .Postgres => {
+                pg_calls.push((idx, move call, move had, move target.location, move opts))
+            }
+        }
+        idx += 1
+    }
+
+    // Group PostgreSQL calls by connection string so multi-table queries do 1 TCP+TLS+auth handshake per catalog.
+    if pg_calls.len() > 0 {
+        let done_pg: Vec<bool> = [false for _ in 0..pg_calls.len()]
+        for i in 0..pg_calls.len() {
+            if done_pg[i] { continue }
+            let conn_str: str = pg_calls[i].3.clone()
+            let first_url: str = pg_calls[i].1.url.clone()
+            let cfg: PgConfig = PgConfig.parse(conn_str) catch { e => fail pg_err_to_scan(first_url, e) }
+            // Reuse cached SCRAM-SHA-256 SaltedPassword from any previously opened table on this catalog.
+            for k in i..pg_calls.len() {
+                if pg_calls[k].3 != conn_str { continue }
+                if pg_calls[k].2 is .Some(prev_o) {
+                    if prev_o.state.pg_cfg is .Some(pcfg) && pcfg.scram_cache is .Some(sc) {
+                        cfg.scram_cache = .Some(sc.clone())
+                        break
+                    }
+                }
+            }
+            let conn: PgConn = PgConn.connect(cfg) catch { e => fail pg_err_to_scan(first_url, e) }
+            defer conn.close()
+            if conn.scram_cache is .Some(sc) { cfg.scram_cache = .Some(sc.clone()) }
+            for j in i..pg_calls.len() {
+                if done_pg[j] || pg_calls[j].3 != conn_str { continue }
+                done_pg[j] = true
+                let slot_i: u64 = pg_calls[j].0
+                let call_j: scan.SourceCall = pg_calls[j].1.clone()
+                let had_j: Option<scan.OpenTable<DuckLake>> = std.mem.replace<Option<scan.OpenTable<DuckLake>>>(mut pg_calls[j].2, .None)
+                let opts_j: CallOpts = pg_calls[j].4.clone()
+                let opened: scan.OpenTable<DuckLake> = open_postgres_on(mut conn, cfg.clone(), conn_str, call_j, move had_j, opts_j)?
+                slots[slot_i] = .Some(move opened)
+            }
+        }
+    }
+
+    let out: Vec<scan.OpenTable<DuckLake>> = Vec.with_capacity(n)
+    for s in move slots {
+        if move s is .Some(o) { out.push(move o) }
+    }
+    out
+}
+
+/// Lists all live data files, deletion vectors, and inlined data fragments for the pinned snapshot.
+pub fn DuckLake.list(d: DuckLake, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
+{
+    match d.backend {
+        .Sqlite => list_sqlite(d, t, want, pool)?,
+        .Postgres => list_postgres(d, t, want, pool)?,
+    }
+}
+
+// ---- URL and option parsing ----
+
+priv fn parse_target(raw_url: str) -> Target {
+    let (base, frag): (str, Option<str>) = match (try raw_url.rfind("#")) {
+        .Ok(at) => (raw_url[0..at].clone(), .Some(raw_url[at + 1..raw_url.len()].clone())),
+        .Err(_) => (raw_url.clone(), .None),
+    }
+    let s: str = base.trim()
+    let low: str = std.text.lower(s)
+    if low.starts_with("ducklake:") {
+        s = s[9..s.len()].clone()
+        low = std.text.lower(s)
+    }
+    if low.starts_with("postgresql://") || low.starts_with("postgres://") {
+        return Target { backend: .Postgres, location: move s, fragment: move frag }
+    }
+    if low.starts_with("postgresql:") {
+        return Target { backend: .Postgres, location: s[11..s.len()].clone(), fragment: move frag }
+    }
+    if low.starts_with("postgres:") {
+        return Target { backend: .Postgres, location: s[9..s.len()].clone(), fragment: move frag }
+    }
+    if low.starts_with("sqlite:") {
+        return Target { backend: .Sqlite, location: s[7..s.len()].clone(), fragment: move frag }
+    }
+    // Libpq key=value connection strings without a scheme prefix (e.g. `host=localhost dbname=lake`).
+    if !s.contains("://") && (low.contains("host=") || low.contains("dbname=")) {
+        return Target { backend: .Postgres, location: move s, fragment: move frag }
+    }
+    Target { backend: .Sqlite, location: move s, fragment: move frag }
+}
+
+priv fn parse_options(url: str, options: Vec<(str, str)>, allow_no_table: bool) -> CallOpts fails { scan.ScanError } {
+    let out = CallOpts {
+        table_path: [],
+        data_path: "",
+        meta_schema: "",
+        version: .None,
+        timestamp_us: .None,
+    }
+    let explicit_schema: str = ""
+    let explicit_table: str = ""
+    for (k, v) in options {
+        match k {
+            "_table_path" => { out.table_path = decode_path(v) }
+            "table" => { explicit_table = v.clone() }
+            "schema" => { explicit_schema = v.clone() }
+            "data_path" => { out.data_path = v.clone() }
+            "meta_schema" | "metadata_schema" => { out.meta_schema = v.clone() }
+            "version" | "snapshot_version" => {
+                let ver: i64 = std.text.parse_i64(v.trim()) catch { _ => fail scan.no_version(url, "version $v") }
+                out.version = .Some(ver)
+                out.timestamp_us = .None
+            }
+            "timestamp" | "snapshot_time" => {
+                let norm: str = normalize_ducklake_ts(v)
+                let parsed: Option<tabular.Datum> = match tabular.parse_text(norm, .TimestampTz) {
+                    .Some(d) => .Some(move d),
+                    .None => tabular.parse_text(norm, .Timestamp),
+                }
+                let .Some(.Int(us)) = parsed else { fail scan.no_version(url, "timestamp $v") }
+                out.timestamp_us = .Some(us)
+                out.version = .None
+            }
+            "branch" | "tag" => fail dl_unsupported(url, "DuckLake does not support $k references"),
+            "read_only" | "automatic_migration" | "override_data_path" | "encrypted" | "data_inlining_row_limit" | "metadata_parameters" => {}
+            _ => fail dl_unsupported(url, "the option $k"),
+        }
+    }
+    if out.table_path.len() == 0 && explicit_table.len() > 0 {
+        let parts: Vec<str> = [p.clone() for p in explicit_table.split(".") if p.len() > 0]
+        if explicit_schema.len() > 0 && parts.len() == 1 {
+            let full: Vec<str> = [p.clone() for p in explicit_schema.split(".") if p.len() > 0]
+            full.push(parts[0].clone())
+            out.table_path = move full
+        } else if parts.len() == 1 {
+            out.table_path = [scan.ROOT_SCHEMA.clone(), parts[0].clone()]
+        } else {
+            out.table_path = move parts
+        }
+    }
+    let _ = allow_no_table
+    out
+}
+
+priv fn encode_path(parts: Vec<str>) -> str {
+    std.text.join([p.replace("%", "%25").replace("/", "%2F") for p in parts], "/")
+}
+
+priv fn decode_path(s: str) -> Vec<str> {
+    [pct_decode(p) for p in s.split("/") if p.len() > 0]
+}
+
+// ---- Shared catalog metadata structs ----
+
+priv struct DlSchemaRow {
+    priv schema_id: i64,
+    priv schema_name: str,
+    priv path: str,
+    priv path_is_relative: bool,
+    priv parent_schema_id: Option<i64>,
+}
+
+priv struct DlTableRow {
+    priv table_id: i64,
+    priv table_uuid: str,
+    priv schema_id: i64,
+    priv table_name: str,
+    priv path: str,
+    priv path_is_relative: bool,
+}
+
+priv struct DlDataFile {
+    priv data_file_id: i64,
+    priv file_order: Option<i64>,
+    priv path: str,
+    priv path_is_relative: bool,
+    priv file_format: str,
+    priv record_count: u64,
+    priv file_size_bytes: u64,
+    priv footer_size: u64,
+    priv row_id_start: Option<i64>,
+    priv partition_id: Option<i64>,
+    priv encryption_key: str,
+    priv mapping_id: Option<i64>,
+    priv partial_max: Option<i64>,
+    priv row_group_count: u64,
+}
+
+priv struct DlDeleteFile {
+    priv delete_file_id: i64,
+    priv data_file_id: i64,
+    priv begin_snapshot: i64,
+    priv path: str,
+    priv path_is_relative: bool,
+    priv format: str,
+    priv delete_count: u64,
+    priv file_size_bytes: u64,
+    priv footer_size: u64,
+    priv encryption_key: str,
+    priv partial_max: Option<i64>,
+}
+
+priv struct DlColStat {
+    priv data_file_id: i64,
+    priv column_id: i32,
+    priv column_size_bytes: Option<u64>,
+    priv value_count: i64,
+    priv null_count: i64,
+    priv min_value: Option<str>,
+    priv max_value: Option<str>,
+    priv contains_nan: Option<bool>,
+    priv extra_stats: Option<str>,
+    priv min_is_exact: Option<bool>,
+    priv max_is_exact: Option<bool>,
+}
+
+priv struct DlNameMapRow {
+    priv mapping_id: i64,
+    priv column_id: i64,
+    priv source_name: str,
+    priv target_field_id: i32,
+    priv parent_column: Option<i64>,
+}
+
+priv struct DlInlinedTable {
+    priv table_name: str,
+    priv schema_version: i64,
+}
+
+@derive(Copy)
+priv struct DlSnapshotRow {
+    priv snapshot_id: i64,
+    priv snapshot_time_us: Option<i64>,
+}
+
+// ---- Snapshot resolution ----
+
+priv fn resolve_snapshot_from_rows(snaps: Vec<DlSnapshotRow>, opts: CallOpts, url: str) -> i64 fails { scan.ScanError } {
+    if snaps.len() == 0 { fail dl_corrupt(url, "DuckLake catalog has no snapshots") }
+    if opts.version is .Some(want_v) {
+        for s in snaps {
+            if s.snapshot_id == want_v { return want_v }
+        }
+        fail scan.no_version(url, "version $want_v")
+    }
+    if opts.timestamp_us is .Some(want_us) {
+        let best: Option<i64> = .None
+        for s in snaps {
+            if s.snapshot_time_us is .Some(ts) && ts <= want_us {
+                if best is .None || s.snapshot_id > (best ?? -1) { best = .Some(s.snapshot_id) }
+            }
+        }
+        let .Some(id) = best else { fail scan.no_version(url, "timestamp before first snapshot") }
+        return id
+    }
+    let max_id: i64 = snaps[0].snapshot_id
+    for s in snaps { if s.snapshot_id > max_id { max_id = s.snapshot_id } }
+    max_id
+}
+
+/// Resolves a schema path (e.g. `["sales"]` or nested `["org", "sales"]`) in active schemas.
+priv fn find_schema(schemas: Vec<DlSchemaRow>, path: Vec<str>) -> Option<DlSchemaRow> {
+    if path.len() == 0 { return .None }
+    let parent: Option<i64> = .None
+    let cur: Option<DlSchemaRow> = .None
+    for part in path {
+        let found: Option<DlSchemaRow> = .None
+        for s in schemas {
+            if s.parent_schema_id == parent && std.text.eq_ignore_ascii_case(s.schema_name, part) {
+                found = .Some(s.clone())
+                break
+            }
+        }
+        let .Some(s) = found else { return .None }
+        parent = .Some(s.schema_id)
+        cur = .Some(move s)
+    }
+    cur
+}
+
+/// Resolves the active schema path (all segments except the last) and table name (last segment).
+priv fn split_table_path(path: Vec<str>) -> (Vec<str>, str) {
+    if path.len() == 0 { return ([], "") }
+    if path.len() == 1 { return ([scan.ROOT_SCHEMA.clone()], path[0].clone()) }
+    (path[0..path.len() - 1].to_vec(), path[path.len() - 1].clone())
+}
+
+/// Builds Iceberg `Table.aliases` from `ducklake_name_mapping` rows.
+priv fn build_aliases(rows: Vec<DlNameMapRow>) -> Vec<(i32, Vec<str>)> {
+    if rows.len() == 0 { return [] }
+    let by_field: Map<i32, Vec<str>> = Map.new()
+    for r in rows {
+        let full: str = full_mapping_path(rows, r)
+        let list: Vec<str> = by_field.lookup(r.target_field_id) ?? []
+        if !list.contains(full) { list.push(move full) }
+        by_field.insert(r.target_field_id, move list)
+    }
+    let out: Vec<(i32, Vec<str>)> = []
+    let keys: [i32] = by_field.keys_view()
+    for k in keys {
+        if by_field.lookup(k) is .Some(v) { out.push((k, move v)) }
+    }
+    out
+}
+
+priv fn full_mapping_path(all: Vec<DlNameMapRow>, r: DlNameMapRow) -> str {
+    let segs: Vec<str> = [tabular.path_name(r.source_name)]
+    let cur_parent: Option<i64> = r.parent_column
+    let hops: u64 = 0
+    while cur_parent is .Some(pid) && hops < 32 {
+        hops += 1
+        let found: Option<DlNameMapRow> = .None
+        for x in all {
+            if x.mapping_id == r.mapping_id && x.column_id == pid {
+                found = .Some(x.clone())
+                break
+            }
+        }
+        let .Some(p) = found else { break }
+        segs.push(tabular.path_name(p.source_name))
+        cur_parent = p.parent_column
+    }
+    segs.reverse()
+    std.text.join(segs, ".")
+}
+
+/// Constructs a `tabular.Table` with partition specs, declared DuckDB types, and comment.
+priv fn assemble_table(
+    table_dir: str,
+    fields: Vec<tabular.Field>,
+    declared: Vec<(i32, str)>,
+    aliases: Vec<(i32, Vec<str>)>,
+    part_specs: Vec<DlPartSpec>,
+    comment: str,
+    total_rows: Option<i64>,
+) -> tabular.Table {
+    let t: tabular.Table = scan.source_table(table_dir, fields, aliases, [])
+    // Always keep spec_id 0 as unpartitioned (used for unpartitioned files & inlined fragments).
+    let specs: Vec<tabular.PartSpec> = [tabular.PartSpec { id: 0, fields: [] }]
+    for ps in part_specs {
+        let pfs: Vec<tabular.PartField> = []
+        let next_fid: i32 = 1000
+        for pc in ps.cols {
+            pfs.push(tabular.PartField {
+                source_id: pc.column_id,
+                field_id: next_fid,
+                transform: parse_ducklake_transform(pc.transform),
+            })
+            next_fid += 1
+        }
+        specs.push(tabular.PartSpec { id: ps.spec_id, fields: move pfs })
+    }
+    t.specs = move specs
+    t.declare(declared)
+    if comment.len() > 0 { t.comment = comment.clone() }
+    if total_rows is .Some(n) && t.snapshot is .Some(s) {
+        t.snapshot = .Some(tabular.Snapshot { rows: .Some(n), ..s.clone() })
+    }
+    t
+}
+
+/// Converts a `DuckLake` table's data files, stats, partition values, deletes, and inlined fragments into `Vec<tabular.Entry>`.
+priv fn build_entries(
+    d: DuckLake,
+    t: tabular.Table,
+    want: scan.Demand,
+    data_files: Vec<DlDataFile>,
+    delete_files: Vec<DlDeleteFile>,
+    part_vals: Vec<Vec<(i64, Option<str>)>>,
+    stats_by_file: Vec<Vec<DlColStat>>,
+    inlined_deletes: Vec<Vec<u64>>,
+    move inlined_frags: Vec<(str, Vec<u8>, u64)>,
+    pool: objstore.Pool,
+) -> Vec<tabular.Entry> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    // Index delete files by data_file_id (storing index into `delete_files` to avoid cloning).
+    let del_by_file: Map<i64, u64> = Map.new()
+    for di in 0..delete_files.len() {
+        let df: view DlDeleteFile = delete_files[di]
+        if df.encryption_key.len() > 0 {
+            fail dl_unsupported(d.base_url, "encrypted DuckLake delete files")
+        }
+        del_by_file.insert(df.data_file_id, di)
+    }
+
+    // Build data file entries and prune by partition + column bounds.
+    let n_files: u64 = data_files.len()
+    let out: Vec<tabular.Entry> = Vec.with_capacity(n_files * 2 + inlined_frags.len())
+    let entries: Vec<tabular.Entry> = Vec.with_capacity(n_files)
+    let file_ids: Vec<i64> = Vec.with_capacity(n_files)
+    let partial_indices: Vec<u64> = []
+    let pq_del_indices: Vec<u64> = []
+    let puffin_multi_indices: Vec<u64> = []
+
+    for fi in 0..n_files {
+        let df: view DlDataFile = data_files[fi]
+        if df.encryption_key.len() > 0 {
+            fail dl_unsupported(d.base_url, "encrypted DuckLake data files")
+        }
+        if !std.text.eq_ignore_ascii_case(df.file_format, "parquet") {
+            fail dl_unsupported(d.base_url, "DuckLake file format '${df.file_format}'")
+        }
+        let data_url: str = resolve_dl_path(d.table_dir, df.path, df.path_is_relative)
+        let (spec_id, partition) = if fi < part_vals.len() && part_vals[fi].len() > 0 {
+            file_partition_for(d.part_specs, t, df.partition_id, part_vals[fi])
+        } else {
+            file_partition_for(d.part_specs, t, df.partition_id, [])
+        }
+        let e: tabular.Entry = scan.source_file(data_url, df.file_size_bytes, .Some(df.record_count), partition)
+        e.spec_id = spec_id
+        e.footer_size = df.footer_size
+        e.groups = df.row_group_count
+        e.one_group = df.row_group_count == 1
+        e.first_row = df.row_id_start
+
+        // Test partition pruning before decoding column statistics.
+        e.unwanted = !want.allows(t, e)
+        if !e.unwanted && fi < stats_by_file.len() && stats_by_file[fi].len() > 0 {
+            populate_file_stats(mut e, t, want, stats_by_file[fi])
+            e.unwanted = !want.allows(t, e)
+        }
+        if !e.unwanted {
+            if df.partial_max is .Some(pm) && pm > d.snapshot_id {
+                partial_indices.push(fi)
+            }
+            if del_by_file.lookup(df.data_file_id) is .Some(di) {
+                let del: view DlDeleteFile = delete_files[di]
+                if std.text.eq_ignore_ascii_case(del.format, "parquet") {
+                    pq_del_indices.push(fi)
+                } else if std.text.eq_ignore_ascii_case(del.format, "puffin") {
+                    if del.footer_size > 0 { puffin_multi_indices.push(fi) }
+                } else {
+                    fail dl_unsupported(d.base_url, "DuckLake delete file format '${del.format}'")
+                }
+            }
+        }
+        entries.push(move e)
+        file_ids.push(df.data_file_id)
+    }
+
+    // Batch-read any surviving partial data files' `_ducklake_internal_snapshot_id` column.
+    let extra_deleted: Map<u64, bitmap.Roaring64> = Map.new()
+    if partial_indices.len() > 0 {
+        let pfiles: Vec<(str, u64)> = [(entries[k].url.clone(), entries[k].size) for k in partial_indices]
+        let snap_field: Vec<tabular.Field> = [tabular.Field { id: tabular.PLAIN_ID, name: "_ducklake_internal_snapshot_id", typ: .Long, required: false, initial: .Null }]
+        let rows_per_file: Vec<Vec<Vec<scan.Cell>>> = scan.read_rows(pfiles, snap_field, pool)?
+        for j in 0..partial_indices.len() {
+            let entry_idx: u64 = partial_indices[j]
+            let bits: bitmap.Roaring64 = bitmap.Roaring64.new()
+            let rpos: u64 = 0
+            for row in rows_per_file[j] {
+                if row.len() > 0 {
+                    if row[0].int() is .Some(rsnap) && rsnap > d.snapshot_id {
+                        bits.insert(rpos)
+                    }
+                }
+                rpos += 1
+            }
+            if bits.len() > 0 { extra_deleted.insert(entry_idx, move bits) }
+        }
+    }
+
+    // Batch-read surviving Parquet positional delete files concurrently in 1 scan.read_rows call.
+    if pq_del_indices.len() > 0 {
+        let dfiles: Vec<(str, u64)> = []
+        let need_snap: Vec<bool> = []
+        for entry_idx in pq_del_indices {
+            let fid: i64 = file_ids[entry_idx]
+            let .Some(di) = del_by_file.lookup(fid) else { continue }
+            let del: view DlDeleteFile = delete_files[di]
+            let del_url: str = resolve_dl_path(d.table_dir, del.path, del.path_is_relative)
+            scan.check_named(t, del_url)?
+            dfiles.push((move del_url, del.file_size_bytes))
+            need_snap.push(del.partial_max is .Some(pm) && pm > d.snapshot_id)
+        }
+        let del_fields: Vec<tabular.Field> = [
+            tabular.Field { id: tabular.PLAIN_ID, name: "pos", typ: .Long, required: false, initial: .Null },
+            tabular.Field { id: tabular.PLAIN_ID - 1, name: "_ducklake_internal_snapshot_id", typ: .Long, required: false, initial: .Null },
+        ]
+        let rows_per_del: Vec<Vec<Vec<scan.Cell>>> = scan.read_rows(dfiles, del_fields, pool)?
+        for j in 0..pq_del_indices.len() {
+            let entry_idx: u64 = pq_del_indices[j]
+            let bits: bitmap.Roaring64 = extra_deleted.remove(entry_idx) ?? bitmap.Roaring64.new()
+            let check_snap: bool = need_snap[j]
+            for row in rows_per_del[j] {
+                if row.len() == 0 { continue }
+                let .Some(pos) = row[0].int() else { continue }
+                if pos < 0 { continue }
+                if check_snap && row.len() > 1 {
+                    if row[1].int() is .Some(dsnap) && dsnap > d.snapshot_id { continue }
+                }
+                bits.insert(pos.to_u64())
+            }
+            if bits.len() > 0 { extra_deleted.insert(entry_idx, move bits) }
+        }
+    }
+
+    // Batch-read footers for any DuckLake 1.1 multi-snapshot Puffin deletion vectors.
+    let puffin_ranges: Map<u64, (str, u64, u64, u64)> = Map.new()
+    if puffin_multi_indices.len() > 0 {
+        let p_urls: Vec<str> = []
+        let p_ranges: Vec<objstore.Range> = []
+        let p_sizes: Vec<u64> = []
+        for entry_idx in puffin_multi_indices {
+            let .Some(di) = del_by_file.lookup(file_ids[entry_idx]) else { continue }
+            let del: view DlDeleteFile = delete_files[di]
+            let del_url: str = resolve_dl_path(d.table_dir, del.path, del.path_is_relative)
+            scan.check_named(t, del_url)?
+            let read_len: u64 = std.num.min(del.file_size_bytes, std.num.max(del.footer_size, 4096))
+            p_urls.push(move del_url)
+            p_ranges.push(objstore.Range { off: del.file_size_bytes - read_len, len: read_len })
+            p_sizes.push(del.file_size_bytes)
+        }
+        let tails: Vec<Vec<u8>> = pool.read_frozen_ranges(p_urls, p_ranges) catch { e => fail .Store { error: e.clone() } }
+        for j in 0..puffin_multi_indices.len() {
+            let entry_idx: u64 = puffin_multi_indices[j]
+            let url: str = p_urls[j].clone()
+            let blobs: Vec<puffin.Blob> = match (puffin.read_footer(tails[j], p_sizes[j]) catch { e => fail dl_corrupt(url, "Puffin delete footer: $e") }) {
+                .Ok(bs) => move bs,
+                .Err(need) => {
+                    let full: Vec<Vec<u8>> = pool.read_frozen_ranges([url.clone()], [objstore.Range { off: p_sizes[j] - need, len: need }]) catch { e => fail .Store { error: e.clone() } }
+                    match (puffin.read_footer(full[0], p_sizes[j]) catch { e => fail dl_corrupt(url, "Puffin delete footer: $e") }) {
+                        .Ok(bs) => move bs,
+                        .Err(_) => fail dl_corrupt(url, "Puffin delete footer truncated"),
+                    }
+                }
+            }
+            // Select the `deletion-vector-v1` blob with greatest `ducklake-snapshot-id <= d.snapshot_id`.
+            let best: Option<(i64, puffin.Blob)> = .None
+            for b in blobs {
+                if b.typ != "deletion-vector-v1" { continue }
+                let snap_v: i64 = match b.prop("ducklake-snapshot-id") {
+                    .Some(s) => (try std.text.parse_i64(s.trim())).ok() ?? b.snapshot,
+                    .None => b.snapshot,
+                }
+                if snap_v <= d.snapshot_id {
+                    if best is .None || snap_v > (best ?? (-1, b.clone())).0 {
+                        best = .Some((snap_v, b.clone()))
+                    }
+                }
+            }
+            if best is .Some((_, b)) {
+                let card: u64 = match b.prop("cardinality") {
+                    .Some(c) => {
+                        let parsed: Option<u64> = try std.num.parse_u64(c.trim())
+                        parsed ?? 0
+                    }
+                    .None => match del_by_file.lookup(file_ids[entry_idx]) {
+                        .Some(di) => delete_files[di].delete_count,
+                        .None => 0,
+                    }
+                }
+                puffin_ranges.insert(entry_idx, (move url, b.offset, b.length, card))
+            }
+        }
+    }
+
+    // Merge inlined deletes and emit final data + delete entries (moving entries without cloning).
+    let i: u64 = 0
+    for e in move entries {
+        let fid: i64 = file_ids[i]
+        let has_inlined: bool = i < inlined_deletes.len() && inlined_deletes[i].len() > 0
+        let has_extra: bool = extra_deleted.contains(i)
+        let del_idx: Option<u64> = del_by_file.lookup(fid)
+
+        if !e.unwanted {
+            let is_puffin: bool = if del_idx is .Some(di) { std.text.eq_ignore_ascii_case(delete_files[di].format, "puffin") } else { false }
+            if has_extra || has_inlined {
+                let bits: bitmap.Roaring64 = extra_deleted.remove(i) ?? bitmap.Roaring64.new()
+                if has_inlined {
+                    for r in inlined_deletes[i] { bits.insert(r) }
+                }
+                // If this file ALSO has a Puffin deletion vector, load and union it so no deletes are lost.
+                if is_puffin {
+                    if puffin_ranges.lookup(i) is .Some((purl, off, len, _)) {
+                        let raw: Vec<Vec<u8>> = pool.read_frozen_ranges([purl.clone()], [objstore.Range { off: off, len: len }]) catch { e2 => fail .Store { error: e2.clone() } }
+                        let pbits: bitmap.Roaring64 = tabular.read_deletion_vector(raw[0], e.most_rows()) catch { e2 => fail .Table { url: purl, error: e2 } }
+                        merge_roaring(mut bits, pbits)
+                    } else if del_idx is .Some(di) && delete_files[di].footer_size == 0 {
+                        let del: view DlDeleteFile = delete_files[di]
+                        let purl: str = resolve_dl_path(d.table_dir, del.path, del.path_is_relative)
+                        scan.check_named(t, purl)?
+                        let raw: Vec<Vec<u8>> = pool.read_frozen_ranges([purl.clone()], [objstore.Range { off: 0, len: del.file_size_bytes }]) catch { e2 => fail .Store { error: e2.clone() } }
+                        let pbits: bitmap.Roaring64 = tabular.read_deletion_vector(raw[0], e.most_rows()) catch { e2 => fail .Table { url: purl, error: e2 } }
+                        merge_roaring(mut bits, pbits)
+                    }
+                }
+                if bits.len() > 0 {
+                    let count: u64 = bits.len()
+                    let blob: Vec<u8> = tabular.deletion_vector_of(move bits)
+                    out.push(scan.inline_vector(e, std.enc.base64_str(blob, .Standard), count))
+                }
+            } else if is_puffin {
+                if puffin_ranges.lookup(i) is .Some((purl, off, len, card)) {
+                    out.push(scan.stored_vector(e, purl, off, len, card))
+                } else if del_idx is .Some(di) && delete_files[di].footer_size == 0 {
+                    let del: view DlDeleteFile = delete_files[di]
+                    let purl: str = resolve_dl_path(d.table_dir, del.path, del.path_is_relative)
+                    out.push(scan.stored_vector(e, purl, 0, del.file_size_bytes, del.delete_count))
+                }
+            }
+        }
+        out.push(move e)
+        i += 1
+    }
+
+    // Append inlined data fragments as in-memory Parquet entries (`spec_id = 0`, `partition = []`).
+    for (frag_url, bytes, nrows) in move inlined_frags {
+        out.push(scan.inline_file(frag_url, move bytes, nrows, []))
+    }
+    out
+}
+
+priv fn merge_roaring(mut dst: bitmap.Roaring64, src: bitmap.Roaring64) {
+    let n: u64 = src.len()
+    for k in 0..n {
+        if src.select(k) is .Some(v) { dst.insert(v) }
+    }
+}
+
+priv fn file_partition_for(specs: Vec<DlPartSpec>, t: tabular.Table, part_id: Option<i64>, vals: Vec<(i64, Option<str>)>) -> (i32, Vec<tabular.Datum>) {
+    let .Some(pid) = part_id else { return (0, []) }
+    for ps in specs {
+        if ps.partition_id != pid { continue }
+        let out: Vec<tabular.Datum> = []
+        for pc in ps.cols {
+            let found_opt: Option<Option<str>> = for (kidx, v) in vals {
+                if kidx == pc.key_index { break .Some(v.clone()) }
+            } else { .None }
+            let .Some(found_val) = found_opt else {
+                out.push(.Unsaid)
+                continue
+            }
+            let col_typ: tabular.Type = match t.field_by_id(pc.column_id) {
+                .Some(f) => f.typ,
+                .None => .Text,
+            }
+            out.push(parse_ducklake_part_value(found_val, pc.transform, col_typ))
+        }
+        return (ps.spec_id, move out)
+    }
+    (0, [])
+}
+
+priv fn populate_file_stats(mut e: tabular.Entry, t: tabular.Table, want: scan.Demand, stats: Vec<DlColStat>) {
+    for st in stats {
+        if st.column_size_bytes is .Some(sz) {
+            e.sizes.push((st.column_id, sz))
+        }
+        if want.columns.len() > 0 && !want.columns.contains(st.column_id) { continue }
+        let .Some(field) = t.field_by_id(st.column_id) else { continue }
+        let (lo, hi): (Option<Vec<u8>>, Option<Vec<u8>>) = if field.typ == .Geometry {
+            match st.extra_stats {
+                .Some(js) => match parse_geometry_bbox(js) {
+                    .Some((a, b)) => (.Some(move a), .Some(move b)),
+                    .None => (.None, .None),
+                },
+                .None => (.None, .None),
+            }
+        } else {
+            let l: Option<Vec<u8>> = match st.min_value {
+                .Some(s) => encode_ducklake_bound(s, field.typ),
+                .None => .None,
+            }
+            let h: Option<Vec<u8>> = match st.max_value {
+                .Some(s) => encode_ducklake_bound(s, field.typ),
+                .None => .None,
+            }
+            // If bounds are equal on a non-exact string, avoid letting `tabular.only_value` treat them as exact.
+            if l is .Some(lb) && h is .Some(hb) && lb == hb && (st.min_is_exact == .Some(false) || st.max_is_exact == .Some(false)) {
+                (.None, .None)
+            } else {
+                (move l, move h)
+            }
+        }
+        let values: i64 = if st.value_count >= 0 && st.null_count >= 0 {
+            st.value_count + st.null_count
+        } else {
+            e.rows.to_i64()
+        }
+        let nans: i64 = match st.contains_nan {
+            .Some(true) => 1,
+            .Some(false) => 0,
+            .None => -1,
+        }
+        e.bounds.push(tabular.Bounds {
+            field_id: st.column_id,
+            lo: move lo,
+            hi: move hi,
+            values: values,
+            nulls: st.null_count,
+            nans: nans,
+        })
+    }
+}
+
+// =========================================================================
+// SQLite catalog backend (local disk with WAL + remote object storage)
+// =========================================================================
+
+priv fn read_file_slice(path: str, off: u64, n: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError => return .None }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let ok: bool = true
+    while buf.len() < n {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Fs.read_at(fd, off + buf.len(), n - buf.len(), mut buf)
+        match got {
+            .Ok(0) => break,
+            .Ok(_) => {}
+            .Err(_) => { ok = false; break }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if ok { .Some(buf.into_vec()) } else { .None }
+}
+
+priv fn load_sqlite_catalog(path: str, pool: objstore.Pool, move prev: Option<SqliteCache>) -> SqliteCache needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    if objstore.is_local(path) {
+        let local_p: str = objstore.local_path(path)
+        let st: std.sys.Stat = std.sys.Fs.stat(local_p) catch { _ => fail .Store { error: .Local { path: local_p.clone() } } }
+        let hdr_n: u64 = std.num.min(st.len, 32)
+        let hdr: Vec<u8> = if hdr_n >= 32 {
+            read_file_slice(local_p, 0, 32) ?? []
+        } else {
+            []
+        }
+        let tag: str = if hdr.len() >= 32 {
+            "${st.len}:${st.modified}:${be_u32(hdr, 24)}:${be_u32(hdr, 28)}"
+        } else {
+            "${st.len}:${st.modified}"
+        }
+        let wal_p: str = "${local_p}-wal"
+        let wal_sig: str = match (try std.sys.Fs.stat(wal_p)) {
+            .Ok(wst) if wst.len >= 32 => {
+                let wh: Vec<u8> = read_file_slice(wal_p, 0, 32) ?? []
+                let wt: Vec<u8> = if wst.len >= 64 { read_file_slice(wal_p, wst.len - 32, 32) ?? [] } else { [] }
+                let hhex: str = if wh.len() >= 32 { objstore.hex(wh[16..32]) } else { "" }
+                let thex: str = if wt.len() > 0 { objstore.hex(wt) } else { "" }
+                "${wst.len}:${wst.modified}:$hhex:$thex"
+            }
+            .Ok(wst) => "${wst.len}:${wst.modified}"
+            .Err(_) => "0"
+        }
+        // O(1) fast path: file & WAL headers unchanged -> skip reading database/WAL bodies!
+        if move prev is .Some(old) {
+            if old.tag == tag && old.wal_sig == wal_sig { return move old }
+        }
+        let db_bytes: Vec<u8> = std.sys.Fs.read(local_p) catch { _ => fail .Store { error: .Local { path: local_p.clone() } } }
+        let wal_bytes: Vec<u8> = std.sys.Fs.read(wal_p) catch { std.sys.IoError => [] }
+        let db: SqliteDb = SqliteDb.open(move db_bytes, move wal_bytes) catch { e => fail dl_corrupt(path, "SQLite catalog: $e") }
+        return SqliteCache { db: move db, tag: move tag, wal_sig: move wal_sig }
+    }
+    // Remote SQLite file on S3/GCS/Azure/HTTP via objstore.Pool.
+    let docs: Vec<Vec<u8>> = pool.read_all([path.clone()]) catch { e => fail .Store { error: e.clone() } }
+    let raw: Vec<u8> = std.mem.replace<Vec<u8>>(mut docs[0], [])
+    let tag: str = objstore.hex(std.crypto.sha256(raw))
+    if move prev is .Some(old) {
+        if old.tag == tag { return move old }
+    }
+    let db: SqliteDb = SqliteDb.open(move raw, []) catch { e => fail dl_corrupt(path, "SQLite catalog: $e") }
+    SqliteCache { db: move db, tag: move tag, wal_sig: "" }
+}
+
+priv fn sqlite_col_index(cols: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..cols.len() {
+        if std.text.eq_ignore_ascii_case(cols[i], name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sqlite_val(row: Vec<SqlVal>, idx: Option<u64>) -> SqlVal {
+    let .Some(i) = idx else { return .Null }
+    if i < row.len() { row[i].clone() } else { .Null }
+}
+
+priv fn sqlite_active(row: Vec<SqlVal>, begin_i: Option<u64>, end_i: Option<u64>, snap: i64) -> bool {
+    let .Some(b) = sqlite_val(row, begin_i).as_i64() else { return false }
+    if snap < b { return false }
+    if sqlite_val(row, end_i).as_i64() is .Some(e) && snap >= e { return false }
+    true
+}
+
+priv fn sqlite_snapshot_id(db: SqliteDb, opts: CallOpts, url: str) -> i64 fails { scan.ScanError } {
+    let (cols, rows) = db.scan_table("ducklake_snapshot") catch { e => fail dl_corrupt(url, "ducklake_snapshot: $e") }
+    let id_i: Option<u64> = sqlite_col_index(cols, "snapshot_id")
+    let ts_i: Option<u64> = sqlite_col_index(cols, "snapshot_time")
+    let snaps: Vec<DlSnapshotRow> = []
+    for r in rows {
+        let .Some(sid) = sqlite_val(r, id_i).as_i64() else { continue }
+        let ts_us: Option<i64> = match sqlite_val(r, ts_i) {
+            .Text(s) => {
+                let d: Option<tabular.Datum> = match parse_ducklake_datum(s, .TimestampTz) {
+                    .Some(x) => .Some(move x),
+                    .None => parse_ducklake_datum(s, .Timestamp),
+                }
+                match d {
+                    .Some(.Int(u)) => .Some(u),
+                    _ => .None,
+                }
+            }
+            .Int(u) => .Some(u),
+            _ => .None,
+        }
+        snaps.push(DlSnapshotRow { snapshot_id: sid, snapshot_time_us: ts_us })
+    }
+    resolve_snapshot_from_rows(snaps, opts, url)?
+}
+
+priv fn sqlite_schemas(db: SqliteDb, snap: i64, url: str) -> Vec<DlSchemaRow> fails { scan.ScanError } {
+    let (cols, rows) = db.scan_table("ducklake_schema") catch { e => fail dl_corrupt(url, "ducklake_schema: $e") }
+    let id_i = sqlite_col_index(cols, "schema_id")
+    let name_i = sqlite_col_index(cols, "schema_name")
+    let path_i = sqlite_col_index(cols, "path")
+    let rel_i = sqlite_col_index(cols, "path_is_relative")
+    let parent_i = sqlite_col_index(cols, "parent_schema_id")
+    let b_i = sqlite_col_index(cols, "begin_snapshot")
+    let e_i = sqlite_col_index(cols, "end_snapshot")
+    let out: Vec<DlSchemaRow> = []
+    for r in rows {
+        if !sqlite_active(r, b_i, e_i, snap) { continue }
+        let .Some(sid) = sqlite_val(r, id_i).as_i64() else { continue }
+        let .Some(sname) = sqlite_val(r, name_i).as_str() else { continue }
+        out.push(DlSchemaRow {
+            schema_id: sid,
+            schema_name: move sname,
+            path: sqlite_val(r, path_i).as_str() ?? "",
+            path_is_relative: sqlite_val(r, rel_i).as_bool() ?? true,
+            parent_schema_id: sqlite_val(r, parent_i).as_i64(),
+        })
+    }
+    out
+}
+
+priv fn sqlite_tables(db: SqliteDb, snap: i64, url: str) -> Vec<DlTableRow> fails { scan.ScanError } {
+    let (cols, rows) = db.scan_table("ducklake_table") catch { e => fail dl_corrupt(url, "ducklake_table: $e") }
+    let tid_i = sqlite_col_index(cols, "table_id")
+    let uuid_i = sqlite_col_index(cols, "table_uuid")
+    let sid_i = sqlite_col_index(cols, "schema_id")
+    let name_i = sqlite_col_index(cols, "table_name")
+    let path_i = sqlite_col_index(cols, "path")
+    let rel_i = sqlite_col_index(cols, "path_is_relative")
+    let b_i = sqlite_col_index(cols, "begin_snapshot")
+    let e_i = sqlite_col_index(cols, "end_snapshot")
+    let out: Vec<DlTableRow> = []
+    for r in rows {
+        if !sqlite_active(r, b_i, e_i, snap) { continue }
+        let .Some(tid) = sqlite_val(r, tid_i).as_i64() else { continue }
+        let .Some(sid) = sqlite_val(r, sid_i).as_i64() else { continue }
+        let .Some(tname) = sqlite_val(r, name_i).as_str() else { continue }
+        out.push(DlTableRow {
+            table_id: tid,
+            table_uuid: sqlite_val(r, uuid_i).as_str() ?? "$tid",
+            schema_id: sid,
+            table_name: move tname,
+            path: sqlite_val(r, path_i).as_str() ?? "",
+            path_is_relative: sqlite_val(r, rel_i).as_bool() ?? true,
+        })
+    }
+    out
+}
+
+priv fn browse_sqlite(path: str, url: str, opts: CallOpts, asked: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents>
+    needs { std.sys.Fs, objstore.Host } fails { scan.ScanError }
+{
+    let cache: SqliteCache = load_sqlite_catalog(path, pool, .None)?
+    let snap: i64 = sqlite_snapshot_id(cache.db, opts, url)?
+    let schemas: Vec<DlSchemaRow> = sqlite_schemas(cache.db, snap, url)?
+    let tables: Vec<DlTableRow> = sqlite_tables(cache.db, snap, url)?
+    browse_from_rows(schemas, tables, asked)
+}
+
+priv fn browse_from_rows(schemas: Vec<DlSchemaRow>, tables: Vec<DlTableRow>, asked: Vec<Vec<str>>) -> Vec<scan.Contents> {
+    let out: Vec<scan.Contents> = []
+    for sp in asked {
+        if sp.len() == 0 {
+            let top: Vec<str> = [s.schema_name.clone() for s in schemas if s.parent_schema_id is .None]
+            top.sort()
+            out.push(scan.Contents { schemas: move top, tables: [], alone: false })
+            continue
+        }
+        let .Some(sch) = find_schema(schemas, sp) else {
+            out.push(scan.Contents {})
+            continue
+        }
+        let kids: Vec<str> = [s.schema_name.clone() for s in schemas if s.parent_schema_id == .Some(sch.schema_id)]
+        kids.sort()
+        let tbls: Vec<str> = [tb.table_name.clone() for tb in tables if tb.schema_id == sch.schema_id]
+        tbls.sort()
+        out.push(scan.Contents { schemas: move kids, tables: move tbls, alone: false })
+    }
+    out
+}
+
+priv fn open_sqlite_one(
+    call: scan.SourceCall,
+    move had: Option<scan.OpenTable<DuckLake>>,
+    path: str,
+    opts: CallOpts,
+    pool: objstore.Pool,
+    mut loaded: Map<str, SqliteCache>,
+    share_more: bool,
+) -> scan.OpenTable<DuckLake> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    // Reuse an already-loaded SQLite catalog in this same `open()` batch, or check cached state.
+    let had_tag: str = ""
+    let had_wal: str = ""
+    let prev_cache: Option<SqliteCache> = .None
+    let had_kept: Option<scan.OpenTable<DuckLake>> = .None
+    if move had is .Some(o) {
+        if o.state.sqlite is .Some(sc) {
+            had_tag = sc.tag.clone()
+            had_wal = sc.wal_sig.clone()
+        }
+        had_kept = .Some(move o)
+    }
+
+    let cache: SqliteCache = match loaded.remove(path) {
+        .Some(c) => {
+            if share_more { loaded.insert(path.clone(), c.clone()) }
+            move c
+        }
+        .None => {
+            if move had_kept is .Some(o) {
+                let scan.OpenTable { table, state, version, bytes } = move o
+                let old_opt: Option<SqliteCache> = std.mem.replace<Option<SqliteCache>>(mut state.sqlite, .None)
+                if move old_opt is .Some(old_sc) {
+                    let next_sc: SqliteCache = load_sqlite_catalog(path, pool, .Some(move old_sc))?
+                    if share_more { loaded.insert(path.clone(), next_sc.clone()) }
+                    if next_sc.tag == had_tag && next_sc.wal_sig == had_wal {
+                        // File & WAL unchanged — return the exact cached OpenTable with zero re-parsing!
+                        state.sqlite = .Some(move next_sc)
+                        return scan.OpenTable { table: move table, state: move state, version: move version, bytes: bytes }
+                    }
+                    prev_cache = .Some(move next_sc)
+                }
+            }
+            match move prev_cache {
+                .Some(c) => move c,
+                .None => {
+                    let c: SqliteCache = load_sqlite_catalog(path, pool, .None)?
+                    if share_more { loaded.insert(path.clone(), c.clone()) }
+                    move c
+                }
+            }
+        }
+    }
+
+    let snap: i64 = sqlite_snapshot_id(cache.db, opts, call.url)?
+    let data_path: str = opts.data_path.clone()
+    if data_path.len() == 0 {
+        if (cache.db.scan_table_opt("ducklake_metadata") catch { e => fail dl_corrupt(call.url, "ducklake_metadata: $e") }) is .Some((mcols, mrows)) {
+            let k_i = sqlite_col_index(mcols, "key")
+            let v_i = sqlite_col_index(mcols, "value")
+            let s_i = sqlite_col_index(mcols, "scope")
+            for r in mrows {
+                if sqlite_val(r, s_i).as_str() is .Some(_) { continue }
+                if sqlite_val(r, k_i).as_str() == .Some("data_path") {
+                    data_path = sqlite_val(r, v_i).as_str() ?? ""
+                }
+            }
+        }
+    }
+    let schemas: Vec<DlSchemaRow> = sqlite_schemas(cache.db, snap, call.url)?
+    let tables: Vec<DlTableRow> = sqlite_tables(cache.db, snap, call.url)?
+    let (schema_path, table_name) = split_table_path(opts.table_path)
+    let .Some(sch) = find_schema(schemas, schema_path) else { fail scan.no_table(call.url) }
+    let found_tbl: Option<DlTableRow> = .None
+    for tb in tables {
+        if tb.schema_id == sch.schema_id && std.text.eq_ignore_ascii_case(tb.table_name, table_name) {
+            found_tbl = .Some(tb.clone())
+            break
+        }
+    }
+    let .Some(tbl) = found_tbl else { fail scan.no_table(call.url) }
+
+    // Resolve hierarchical data path: catalog data_path -> schema path -> table path.
+    let schema_dir: str = resolve_dl_dir(data_path, sch.path, sch.path_is_relative)
+    let table_dir: str = resolve_dl_dir(schema_dir, tbl.path, tbl.path_is_relative)
+
+    // Columns (filtered in-place by table_id inside the SQLite B-tree decoder)
+    let dl_cols: Vec<DlColumn> = []
+    let .Some((ccols, crows)) = (cache.db.scan_table_eq_i64("ducklake_column", "table_id", tbl.table_id) catch { e => fail dl_corrupt(call.url, "ducklake_column: $e") }) else {
+        fail dl_corrupt(call.url, "missing SQLite table ducklake_column")
+    }
+    let cid_i = sqlite_col_index(ccols, "column_id")
+    let cord_i = sqlite_col_index(ccols, "column_order")
+    let cname_i = sqlite_col_index(ccols, "column_name")
+    let ctyp_i = sqlite_col_index(ccols, "column_type")
+    let cinit_i = sqlite_col_index(ccols, "initial_default")
+    let cnull_i = sqlite_col_index(ccols, "nulls_allowed")
+    let cpar_i = sqlite_col_index(ccols, "parent_column")
+    let cb_i = sqlite_col_index(ccols, "begin_snapshot")
+    let ce_i = sqlite_col_index(ccols, "end_snapshot")
+    for r in crows {
+        if !sqlite_active(r, cb_i, ce_i, snap) { continue }
+        let .Some(cid) = sqlite_val(r, cid_i).as_i64() else { continue }
+        let .Some(cname) = sqlite_val(r, cname_i).as_str() else { continue }
+        let .Some(ctyp) = sqlite_val(r, ctyp_i).as_str() else { continue }
+        dl_cols.push(DlColumn {
+            column_id: cid.to_i32(),
+            column_order: sqlite_val(r, cord_i).as_i64() ?? cid,
+            column_name: move cname,
+            column_type: move ctyp,
+            initial_default: sqlite_val(r, cinit_i).as_str(),
+            nulls_allowed: sqlite_val(r, cnull_i).as_bool() ?? true,
+            parent_column: match sqlite_val(r, cpar_i).as_i64() { .Some(p) => .Some(p.to_i32()), .None => .None },
+        })
+    }
+    let (fields, declared) = build_table_fields(dl_cols, call.url)?
+
+    // Name mappings for imported Parquet files without field IDs.
+    let aliases: Vec<(i32, Vec<str>)> = []
+    if (cache.db.scan_table_eq_i64("ducklake_column_mapping", "table_id", tbl.table_id) catch { e => fail dl_corrupt(call.url, "ducklake_column_mapping: $e") }) is .Some((cm_cols, cm_rows)) {
+        let cm_mid = sqlite_col_index(cm_cols, "mapping_id")
+        let map_ids: Set<i64> = Set.new()
+        for r in cm_rows {
+            if sqlite_val(r, cm_mid).as_i64() is .Some(m) { let _ = map_ids.insert(m) }
+        }
+        if map_ids.len() > 0 {
+            if (cache.db.scan_table_opt("ducklake_name_mapping") catch { e => fail dl_corrupt(call.url, "ducklake_name_mapping: $e") }) is .Some((nm_cols, nm_rows)) {
+                let nm_mid = sqlite_col_index(nm_cols, "mapping_id")
+                let nm_cid = sqlite_col_index(nm_cols, "column_id")
+                let nm_src = sqlite_col_index(nm_cols, "source_name")
+                let nm_tgt = sqlite_col_index(nm_cols, "target_field_id")
+                let nm_par = sqlite_col_index(nm_cols, "parent_column")
+                let nm_list: Vec<DlNameMapRow> = []
+                for r in nm_rows {
+                    let .Some(mid) = sqlite_val(r, nm_mid).as_i64() else { continue }
+                    if !map_ids.contains(mid) { continue }
+                    let .Some(cid) = sqlite_val(r, nm_cid).as_i64() else { continue }
+                    let .Some(src) = sqlite_val(r, nm_src).as_str() else { continue }
+                    let .Some(tgt) = sqlite_val(r, nm_tgt).as_i64() else { continue }
+                    nm_list.push(DlNameMapRow {
+                        mapping_id: mid,
+                        column_id: cid,
+                        source_name: move src,
+                        target_field_id: tgt.to_i32(),
+                        parent_column: sqlite_val(r, nm_par).as_i64(),
+                    })
+                }
+                aliases = build_aliases(nm_list)
+            }
+        }
+    }
+
+    // Partition specs (all specs for this table, since older files keep their historical partition_id).
+    let part_specs: Vec<DlPartSpec> = sqlite_partition_specs(cache.db, tbl.table_id, call.url)?
+
+    // Table comment from ducklake_tag.
+    let comment: str = ""
+    if (cache.db.scan_table_eq_i64("ducklake_tag", "object_id", tbl.table_id) catch { e => fail dl_corrupt(call.url, "ducklake_tag: $e") }) is .Some((tcols, trows)) {
+        let k_i = sqlite_col_index(tcols, "key")
+        let v_i = sqlite_col_index(tcols, "value")
+        let tb_i = sqlite_col_index(tcols, "begin_snapshot")
+        let te_i = sqlite_col_index(tcols, "end_snapshot")
+        for r in trows {
+            if !sqlite_active(r, tb_i, te_i, snap) { continue }
+            if sqlite_val(r, k_i).as_str() == .Some("comment") {
+                comment = sqlite_val(r, v_i).as_str() ?? ""
+            }
+        }
+    }
+
+    let table: tabular.Table = assemble_table(table_dir, fields, declared, aliases, part_specs, comment, .None)
+    let mem_bytes: u64 = cache.db.bytes()
+    let version: str = "${tbl.table_uuid}@$snap"
+    let state = DuckLake {
+        backend: .Sqlite,
+        base_url: path.clone(),
+        meta_schema: opts.meta_schema.clone(),
+        data_path_override: opts.data_path.clone(),
+        snapshot_id: snap,
+        table_id: tbl.table_id,
+        table_uuid: tbl.table_uuid.clone(),
+        table_dir: move table_dir,
+        part_specs: move part_specs,
+        sqlite: .Some(move cache),
+        pg_cfg: .None,
+        has_v11: false,
+        pg_cache: .None,
+    }
+    scan.OpenTable { table: move table, state: move state, version: move version, bytes: mem_bytes }
+}
+
+priv fn sqlite_partition_specs(db: SqliteDb, table_id: i64, url: str) -> Vec<DlPartSpec> fails { scan.ScanError } {
+    let .Some((pcols, prows)) = (db.scan_table_eq_i64("ducklake_partition_column", "table_id", table_id) catch { e => fail dl_corrupt(url, "ducklake_partition_column: $e") }) else { return [] }
+    let pid_i = sqlite_col_index(pcols, "partition_id")
+    let kidx_i = sqlite_col_index(pcols, "partition_key_index")
+    let cid_i = sqlite_col_index(pcols, "column_id")
+    let tr_i = sqlite_col_index(pcols, "transform")
+    let by_pid: Map<i64, Vec<DlPartCol>> = Map.new()
+    for r in prows {
+        let .Some(pid) = sqlite_val(r, pid_i).as_i64() else { continue }
+        let .Some(cid) = sqlite_val(r, cid_i).as_i64() else { continue }
+        let .Some(tr) = sqlite_val(r, tr_i).as_str() else { continue }
+        let kidx: i64 = sqlite_val(r, kidx_i).as_i64() ?? 0
+        let list: Vec<DlPartCol> = by_pid.remove(pid) ?? []
+        list.push(DlPartCol { key_index: kidx, column_id: cid.to_i32(), transform: move tr })
+        by_pid.insert(pid, move list)
+    }
+    let out: Vec<DlPartSpec> = []
+    for pid in by_pid.keys_view() {
+        let .Some(cols) = by_pid.lookup(pid) else { continue }
+        cols.sort_by(|a: DlPartCol, b: DlPartCol| -> std.Ordering { a.key_index.cmp(b.key_index) })
+        out.push(DlPartSpec { partition_id: pid, spec_id: (pid + 1).to_i32(), cols: move cols })
+    }
+    out
+}
+
+priv fn list_sqlite(d: DuckLake, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
+{
+    let .Some(sc) = d.sqlite else { fail dl_corrupt(d.base_url, "SQLite catalog state missing") }
+    let db: view SqliteDb = sc.db
+
+    // 1. Live data files (filtered by table_id inside the SQLite B-tree decoder)
+    let data_files: Vec<DlDataFile> = []
+    if (db.scan_table_eq_i64("ducklake_data_file", "table_id", d.table_id) catch { e => fail dl_corrupt(d.base_url, "ducklake_data_file: $e") }) is .Some((cols, rows)) {
+        let id_i = sqlite_col_index(cols, "data_file_id")
+        let b_i = sqlite_col_index(cols, "begin_snapshot")
+        let e_i = sqlite_col_index(cols, "end_snapshot")
+        let ord_i = sqlite_col_index(cols, "file_order")
+        let path_i = sqlite_col_index(cols, "path")
+        let rel_i = sqlite_col_index(cols, "path_is_relative")
+        let fmt_i = sqlite_col_index(cols, "file_format")
+        let rec_i = sqlite_col_index(cols, "record_count")
+        let sz_i = sqlite_col_index(cols, "file_size_bytes")
+        let foot_i = sqlite_col_index(cols, "footer_size")
+        let rid_i = sqlite_col_index(cols, "row_id_start")
+        let pid_i = sqlite_col_index(cols, "partition_id")
+        let enc_i = sqlite_col_index(cols, "encryption_key")
+        let map_i = sqlite_col_index(cols, "mapping_id")
+        let pmax_i = sqlite_col_index(cols, "partial_max")
+        let rg_i = sqlite_col_index(cols, "row_group_count")
+        for r in rows {
+            if !sqlite_active(r, b_i, e_i, d.snapshot_id) { continue }
+            let .Some(fid) = sqlite_val(r, id_i).as_i64() else { continue }
+            let .Some(fpath) = sqlite_val(r, path_i).as_str() else { continue }
+            data_files.push(DlDataFile {
+                data_file_id: fid,
+                file_order: sqlite_val(r, ord_i).as_i64(),
+                path: move fpath,
+                path_is_relative: sqlite_val(r, rel_i).as_bool() ?? true,
+                file_format: sqlite_val(r, fmt_i).as_str() ?? "parquet",
+                record_count: nonneg_u64(sqlite_val(r, rec_i).as_i64()),
+                file_size_bytes: nonneg_u64(sqlite_val(r, sz_i).as_i64()),
+                footer_size: nonneg_u64(sqlite_val(r, foot_i).as_i64()),
+                row_id_start: sqlite_val(r, rid_i).as_i64(),
+                partition_id: sqlite_val(r, pid_i).as_i64(),
+                encryption_key: sqlite_val(r, enc_i).as_str() ?? "",
+                mapping_id: sqlite_val(r, map_i).as_i64(),
+                partial_max: sqlite_val(r, pmax_i).as_i64(),
+                row_group_count: nonneg_u64(sqlite_val(r, rg_i).as_i64()),
+            })
+        }
+    }
+    data_files.sort_by(|a: DlDataFile, b: DlDataFile| -> std.Ordering {
+        let ao: i64 = a.file_order ?? std.i64.MAX
+        let bo: i64 = b.file_order ?? std.i64.MAX
+        let c = ao.cmp(bo)
+        if c == .Equal { a.data_file_id.cmp(b.data_file_id) } else { c }
+    })
+
+    // Map live data_file_id -> slot index 0..n_files for O(1) zero-clone vector grouping.
+    let n_files: u64 = data_files.len()
+    let file_slot: Map<i64, u64> = Map.new()
+    for fi in 0..n_files { file_slot.insert(data_files[fi].data_file_id, fi) }
+
+    // 2. Live delete files
+    let delete_files: Vec<DlDeleteFile> = []
+    if n_files > 0 {
+        if (db.scan_table_eq_i64("ducklake_delete_file", "table_id", d.table_id) catch { e => fail dl_corrupt(d.base_url, "ducklake_delete_file: $e") }) is .Some((cols, rows)) {
+            let id_i = sqlite_col_index(cols, "delete_file_id")
+            let b_i = sqlite_col_index(cols, "begin_snapshot")
+            let e_i = sqlite_col_index(cols, "end_snapshot")
+            let dfid_i = sqlite_col_index(cols, "data_file_id")
+            let path_i = sqlite_col_index(cols, "path")
+            let rel_i = sqlite_col_index(cols, "path_is_relative")
+            let fmt_i = sqlite_col_index(cols, "format")
+            let cnt_i = sqlite_col_index(cols, "delete_count")
+            let sz_i = sqlite_col_index(cols, "file_size_bytes")
+            let foot_i = sqlite_col_index(cols, "footer_size")
+            let enc_i = sqlite_col_index(cols, "encryption_key")
+            let pmax_i = sqlite_col_index(cols, "partial_max")
+            for r in rows {
+                if !sqlite_active(r, b_i, e_i, d.snapshot_id) { continue }
+                let .Some(dfid) = sqlite_val(r, dfid_i).as_i64() else { continue }
+                if !file_slot.contains(dfid) { continue }
+                let .Some(del_id) = sqlite_val(r, id_i).as_i64() else { continue }
+                let .Some(dpath) = sqlite_val(r, path_i).as_str() else { continue }
+                let bs: i64 = sqlite_val(r, b_i).as_i64() ?? 0
+                delete_files.push(DlDeleteFile {
+                    delete_file_id: del_id,
+                    data_file_id: dfid,
+                    begin_snapshot: bs,
+                    path: move dpath,
+                    path_is_relative: sqlite_val(r, rel_i).as_bool() ?? true,
+                    format: sqlite_val(r, fmt_i).as_str() ?? "parquet",
+                    delete_count: nonneg_u64(sqlite_val(r, cnt_i).as_i64()),
+                    file_size_bytes: nonneg_u64(sqlite_val(r, sz_i).as_i64()),
+                    footer_size: nonneg_u64(sqlite_val(r, foot_i).as_i64()),
+                    encryption_key: sqlite_val(r, enc_i).as_str() ?? "",
+                    partial_max: sqlite_val(r, pmax_i).as_i64(),
+                })
+            }
+        }
+    }
+
+    // 3. Partition values
+    let part_vals: Vec<Vec<(i64, Option<str>)>> = if n_files > 0 && d.part_specs.len() > 0 { [[] for _ in 0..n_files] } else { [] }
+    if n_files > 0 && d.part_specs.len() > 0 {
+        if (db.scan_table_eq_i64("ducklake_file_partition_value", "table_id", d.table_id) catch { e => fail dl_corrupt(d.base_url, "ducklake_file_partition_value: $e") }) is .Some((cols, rows)) {
+            let dfid_i = sqlite_col_index(cols, "data_file_id")
+            let kidx_i = sqlite_col_index(cols, "partition_key_index")
+            let val_i = sqlite_col_index(cols, "partition_value")
+            for r in rows {
+                let .Some(dfid) = sqlite_val(r, dfid_i).as_i64() else { continue }
+                let .Some(slot) = file_slot.lookup(dfid) else { continue }
+                let kidx: i64 = sqlite_val(r, kidx_i).as_i64() ?? 0
+                let pv: Option<str> = sqlite_val(r, val_i).as_str()
+                part_vals[slot].push((kidx, move pv))
+            }
+        }
+    }
+
+    // 4. File column stats (O(1) slot-indexed grouping; no Vec cloning)
+    let stats_by_file: Vec<Vec<DlColStat>> = if n_files > 0 { [[] for _ in 0..n_files] } else { [] }
+    if n_files > 0 {
+        if (db.scan_table_eq_i64("ducklake_file_column_stats", "table_id", d.table_id) catch { e => fail dl_corrupt(d.base_url, "ducklake_file_column_stats: $e") }) is .Some((cols, rows)) {
+            let dfid_i = sqlite_col_index(cols, "data_file_id")
+            let cid_i = sqlite_col_index(cols, "column_id")
+            let csz_i = sqlite_col_index(cols, "column_size_bytes")
+            let vcnt_i = sqlite_col_index(cols, "value_count")
+            let ncnt_i = sqlite_col_index(cols, "null_count")
+            let min_i = sqlite_col_index(cols, "min_value")
+            let max_i = sqlite_col_index(cols, "max_value")
+            let nan_i = sqlite_col_index(cols, "contains_nan")
+            let ext_i = sqlite_col_index(cols, "extra_stats")
+            let mine_i = sqlite_col_index(cols, "min_is_exact")
+            let maxe_i = sqlite_col_index(cols, "max_is_exact")
+            for r in rows {
+                let .Some(dfid) = sqlite_val(r, dfid_i).as_i64() else { continue }
+                let .Some(slot) = file_slot.lookup(dfid) else { continue }
+                let .Some(cid) = sqlite_val(r, cid_i).as_i64() else { continue }
+                stats_by_file[slot].push(DlColStat {
+                    data_file_id: dfid,
+                    column_id: cid.to_i32(),
+                    column_size_bytes: match sqlite_val(r, csz_i).as_i64() { .Some(v) if v >= 0 => .Some(v.to_u64()), _ => .None },
+                    value_count: sqlite_val(r, vcnt_i).as_i64() ?? -1,
+                    null_count: sqlite_val(r, ncnt_i).as_i64() ?? -1,
+                    min_value: sqlite_val(r, min_i).as_str(),
+                    max_value: sqlite_val(r, max_i).as_str(),
+                    contains_nan: sqlite_val(r, nan_i).as_bool(),
+                    extra_stats: sqlite_val(r, ext_i).as_str(),
+                    min_is_exact: sqlite_val(r, mine_i).as_bool(),
+                    max_is_exact: sqlite_val(r, maxe_i).as_bool(),
+                })
+            }
+        }
+    }
+
+    // 5. Inlined deletes (`ducklake_inlined_delete_<table_id>`)
+    let inlined_deletes: Vec<Vec<u64>> = []
+    if n_files > 0 {
+        let idel_tbl: str = "ducklake_inlined_delete_${d.table_id}"
+        if (db.scan_table_opt(idel_tbl) catch { e => fail dl_corrupt(d.base_url, "$idel_tbl: $e") }) is .Some((cols, rows)) {
+            if rows.len() > 0 {
+                inlined_deletes = [[] for _ in 0..n_files]
+                let fid_i = sqlite_col_index(cols, "file_id")
+                let rid_i = sqlite_col_index(cols, "row_id")
+                let b_i = sqlite_col_index(cols, "begin_snapshot")
+                for r in rows {
+                    let .Some(bs) = sqlite_val(r, b_i).as_i64() else { continue }
+                    if bs > d.snapshot_id { continue }
+                    let .Some(fid) = sqlite_val(r, fid_i).as_i64() else { continue }
+                    let .Some(slot) = file_slot.lookup(fid) else { continue }
+                    let .Some(pos) = sqlite_val(r, rid_i).as_i64() else { continue }
+                    if pos < 0 { continue }
+                    inlined_deletes[slot].push(pos.to_u64())
+                }
+            }
+        }
+    }
+
+    // 6. Inlined data tables (`ducklake_inlined_data_tables`)
+    let inlined_frags: Vec<(str, Vec<u8>, u64)> = []
+    if (db.scan_table_eq_i64("ducklake_inlined_data_tables", "table_id", d.table_id) catch { e => fail dl_corrupt(d.base_url, "ducklake_inlined_data_tables: $e") }) is .Some((cols, rows)) {
+        let tname_i = sqlite_col_index(cols, "table_name")
+        for r in rows {
+            let .Some(itbl) = sqlite_val(r, tname_i).as_str() else { continue }
+            let .Some((icols, irows)) = (db.scan_table_opt(itbl) catch { e => fail dl_corrupt(d.base_url, "$itbl: $e") }) else { continue }
+            let (b_i, e_i, first_user) = inlined_sys_cols(icols)
+            let user_cols: Vec<str> = icols[first_user..icols.len()].to_vec()
+            let vis_rows: Vec<Vec<InlineCell>> = []
+            for ir in irows {
+                if !sqlite_active(ir, b_i, e_i, d.snapshot_id) { continue }
+                let cells: Vec<InlineCell> = []
+                for c in first_user..icols.len() {
+                    let v: SqlVal = if c < ir.len() { ir[c].clone() } else { .Null }
+                    cells.push(sqlval_to_inline(move v))
+                }
+                vis_rows.push(move cells)
+            }
+            if vis_rows.len() > 0 {
+                let n: u64 = vis_rows.len()
+                if encode_inlined_parquet(t, user_cols, vis_rows, false, d.base_url)? is .Some(pq) {
+                    inlined_frags.push(("inline://ducklake/${d.table_id}/$itbl", move pq, n))
+                }
+            }
+        }
+    }
+
+    build_entries(d, t, want, data_files, delete_files, part_vals, stats_by_file, inlined_deletes, move inlined_frags, pool)?
+}
+
+priv fn inlined_sys_cols(cols: Vec<str>) -> (Option<u64>, Option<u64>, u64) {
+    // DuckLake 1.1: _ducklake_row_id, _ducklake_begin_snapshot, _ducklake_end_snapshot
+    if sqlite_col_index(cols, "_ducklake_begin_snapshot") is .Some(b) {
+        return (.Some(b), sqlite_col_index(cols, "_ducklake_end_snapshot"), 3)
+    }
+    // DuckLake 1.0: row_id, begin_snapshot, end_snapshot
+    (sqlite_col_index(cols, "begin_snapshot"), sqlite_col_index(cols, "end_snapshot"), 3)
+}
+
+priv fn sqlval_to_inline(move v: SqlVal) -> InlineCell {
+    match move v {
+        .Null => .Null,
+        .Int(x) => .Int(x),
+        .Float(x) => .Float(x),
+        .Text(s) => .Text(move s),
+        .Blob(b) => .Blob(move b),
+    }
+}
+
+// =========================================================================
+// PostgreSQL catalog backend (pure-Blood wire protocol v3, pipelined RTTs)
+// =========================================================================
+
+priv fn pg_tbl(meta_schema: str, name: str) -> str {
+    if meta_schema.len() > 0 { "${pg_quote_ident(meta_schema)}.${pg_quote_ident(name)}" } else { pg_quote_ident(name) }
+}
+
+priv fn pg_err_to_scan(url: str, e: PgError) -> scan.ScanError {
+    .Table { url: objstore.shown_url(url), error: .Corrupt { what: e.message() } }
+}
+
+priv fn pg_opt_i64(row: Vec<Option<str>>, i: u64) -> Option<i64> {
+    if i >= row.len() { return .None }
+    let .Some(s) = row[i] else { return .None }
+    (try std.text.parse_i64(s.trim())).ok()
+}
+
+priv fn pg_opt_bool(row: Vec<Option<str>>, i: u64) -> Option<bool> {
+    if i >= row.len() { return .None }
+    let .Some(s) = row[i] else { return .None }
+    match std.text.lower(s.trim()) {
+        "t" | "true" | "1" => .Some(true),
+        "f" | "false" | "0" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn pg_opt_str(row: Vec<Option<str>>, i: u64) -> Option<str> {
+    if i >= row.len() { return .None }
+    row[i].clone()
+}
+
+priv fn pg_resolve_snapshot(mut conn: PgConn, ms: str, opts: CallOpts, url: str) -> i64 needs { std.sys.Net } fails { scan.ScanError } {
+    let snap_t: str = pg_tbl(ms, "ducklake_snapshot")
+    if opts.version is .Some(v) {
+        let res: PgResult = conn.query("SELECT snapshot_id FROM $snap_t WHERE snapshot_id = $v LIMIT 1") catch { e => fail pg_err_to_scan(url, e) }
+        if res.rows.len() == 0 { fail scan.no_version(url, "version $v") }
+        return v
+    }
+    if opts.timestamp_us is .Some(us) {
+        let res: PgResult = conn.query("SELECT snapshot_id FROM $snap_t WHERE EXTRACT(EPOCH FROM snapshot_time) * 1000000 <= $us ORDER BY snapshot_id DESC LIMIT 1") catch { e => fail pg_err_to_scan(url, e) }
+        if res.rows.len() == 0 { fail scan.no_version(url, "timestamp before first snapshot") }
+        let .Some(id) = pg_opt_i64(res.rows[0], 0) else { fail dl_corrupt(url, "invalid snapshot_id") }
+        return id
+    }
+    let res: PgResult = conn.query("SELECT snapshot_id FROM $snap_t ORDER BY snapshot_id DESC LIMIT 1") catch { e => fail pg_err_to_scan(url, e) }
+    if res.rows.len() == 0 { fail dl_corrupt(url, "DuckLake catalog has no snapshots") }
+    let .Some(id) = pg_opt_i64(res.rows[0], 0) else { fail dl_corrupt(url, "invalid snapshot_id") }
+    id
+}
+
+priv fn is_ducklake_v11(ver: str) -> bool {
+    let s: str = ver.trim()
+    let parts: Vec<str> = s.split(".")
+    if parts.len() < 2 { return false }
+    let maj: Option<u64> = try std.num.parse_u64(parts[0])
+    let min: Option<u64> = try std.num.parse_u64(parts[1])
+    match (maj, min) {
+        (.Some(a), .Some(b)) => a > 1 || (a == 1 && b >= 1),
+        _ => false,
+    }
+}
+
+priv fn browse_postgres(conn_str: str, url: str, opts: CallOpts, asked: Vec<Vec<str>>) -> Vec<scan.Contents>
+    needs { objstore.Host } fails { scan.ScanError }
+{
+    let cfg: PgConfig = PgConfig.parse(conn_str) catch { e => fail pg_err_to_scan(url, e) }
+    let conn: PgConn = PgConn.connect(cfg) catch { e => fail pg_err_to_scan(url, e) }
+    defer conn.close()
+    let ms: str = opts.meta_schema
+    let snap: i64 = pg_resolve_snapshot(mut conn, ms, opts, url)?
+    let sch_t: str = pg_tbl(ms, "ducklake_schema")
+    let tbl_t: str = pg_tbl(ms, "ducklake_table")
+    let q_tbl: str = "SELECT table_id, table_uuid, schema_id, table_name, path, path_is_relative FROM $tbl_t WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    // Try DuckLake 1.1 query with `parent_schema_id` first; fall back to 1.0 schema layout if absent.
+    let q_sch_11: str = "SELECT schema_id, schema_name, path, path_is_relative, parent_schema_id FROM $sch_t WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let res: Vec<PgResult> = match (try conn.query_multi("$q_sch_11; $q_tbl")) {
+        .Ok(r) => move r,
+        .Err(_) => {
+            let q_sch_10: str = "SELECT schema_id, schema_name, path, path_is_relative FROM $sch_t WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+            conn.query_multi("$q_sch_10; $q_tbl") catch { e => fail pg_err_to_scan(url, e) }
+        }
+    }
+    let schemas: Vec<DlSchemaRow> = []
+    if res.len() >= 1 {
+        for r in res[0].rows {
+            let .Some(sid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(sname) = pg_opt_str(r, 1) else { continue }
+            schemas.push(DlSchemaRow {
+                schema_id: sid,
+                schema_name: move sname,
+                path: pg_opt_str(r, 2) ?? "",
+                path_is_relative: pg_opt_bool(r, 3) ?? true,
+                parent_schema_id: pg_opt_i64(r, 4),
+            })
+        }
+    }
+    let tables: Vec<DlTableRow> = []
+    if res.len() >= 2 {
+        for r in res[1].rows {
+            let .Some(tid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(sid) = pg_opt_i64(r, 2) else { continue }
+            let .Some(tname) = pg_opt_str(r, 3) else { continue }
+            tables.push(DlTableRow {
+                table_id: tid,
+                table_uuid: pg_opt_str(r, 1) ?? "$tid",
+                schema_id: sid,
+                table_name: move tname,
+                path: pg_opt_str(r, 4) ?? "",
+                path_is_relative: pg_opt_bool(r, 5) ?? true,
+            })
+        }
+    }
+    browse_from_rows(schemas, tables, asked)
+}
+
+priv fn open_postgres_on(
+    mut conn: PgConn,
+    move cfg: PgConfig,
+    conn_str: str,
+    call: scan.SourceCall,
+    move had: Option<scan.OpenTable<DuckLake>>,
+    opts: CallOpts,
+) -> scan.OpenTable<DuckLake> needs { std.sys.Net } fails { scan.ScanError } {
+    let ms: str = opts.meta_schema
+    let snap: i64 = pg_resolve_snapshot(mut conn, ms, opts, call.url)?
+
+    // Fast path: if cached snapshot matches, return cached OpenTable immediately (1 RTT total!).
+    if move had is .Some(o) {
+        if o.state.snapshot_id == snap && o.state.meta_schema == ms && o.state.data_path_override == opts.data_path {
+            return move o
+        }
+    }
+
+    let meta_t: str = pg_tbl(ms, "ducklake_metadata")
+    let sch_t: str = pg_tbl(ms, "ducklake_schema")
+    let tbl_t: str = pg_tbl(ms, "ducklake_table")
+    let (schema_path, table_name) = split_table_path(opts.table_path)
+    // Pipelined multi-statement round trip 1: global metadata (data_path + version) + schemas + matching table.
+    let q1: str = "SELECT key, value FROM $meta_t WHERE scope IS NULL AND key IN ('data_path', 'version')"
+    let q2: str = "SELECT schema_id, schema_name, path, path_is_relative FROM $sch_t WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let q3: str = "SELECT table_id, table_uuid, schema_id, table_name, path, path_is_relative FROM $tbl_t WHERE lower(table_name) = lower(${pg_quote_str(table_name)}) AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let r1: Vec<PgResult> = conn.query_multi("$q1; $q2; $q3") catch { e => fail pg_err_to_scan(call.url, e) }
+
+    let data_path: str = opts.data_path.clone()
+    let has_v11: bool = false
+    if r1.len() >= 1 {
+        for r in r1[0].rows {
+            let k: str = pg_opt_str(r, 0) ?? ""
+            let v: str = pg_opt_str(r, 1) ?? ""
+            if k == "data_path" && data_path.len() == 0 {
+                data_path = move v
+            } else if k == "version" {
+                has_v11 = is_ducklake_v11(v)
+            }
+        }
+    }
+    let schemas: Vec<DlSchemaRow> = []
+    if has_v11 && schema_path.len() > 1 {
+        // Nested schema lookup on DuckLake 1.1+: load `parent_schema_id`.
+        let qs11: PgResult = conn.query("SELECT schema_id, schema_name, path, path_is_relative, parent_schema_id FROM $sch_t WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)") catch { e => fail pg_err_to_scan(call.url, e) }
+        for r in qs11.rows {
+            let .Some(sid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(sname) = pg_opt_str(r, 1) else { continue }
+            schemas.push(DlSchemaRow {
+                schema_id: sid,
+                schema_name: move sname,
+                path: pg_opt_str(r, 2) ?? "",
+                path_is_relative: pg_opt_bool(r, 3) ?? true,
+                parent_schema_id: pg_opt_i64(r, 4),
+            })
+        }
+    } else if r1.len() >= 2 {
+        for r in r1[1].rows {
+            let .Some(sid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(sname) = pg_opt_str(r, 1) else { continue }
+            schemas.push(DlSchemaRow {
+                schema_id: sid,
+                schema_name: move sname,
+                path: pg_opt_str(r, 2) ?? "",
+                path_is_relative: pg_opt_bool(r, 3) ?? true,
+                parent_schema_id: .None,
+            })
+        }
+    }
+    let .Some(sch) = find_schema(schemas, schema_path) else { fail scan.no_table(call.url) }
+    let found_tbl: Option<DlTableRow> = .None
+    if r1.len() >= 3 {
+        for r in r1[2].rows {
+            if pg_opt_i64(r, 2) != .Some(sch.schema_id) { continue }
+            let .Some(tid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(tname) = pg_opt_str(r, 3) else { continue }
+            found_tbl = .Some(DlTableRow {
+                table_id: tid,
+                table_uuid: pg_opt_str(r, 1) ?? "$tid",
+                schema_id: sch.schema_id,
+                table_name: move tname,
+                path: pg_opt_str(r, 4) ?? "",
+                path_is_relative: pg_opt_bool(r, 5) ?? true,
+            })
+            break
+        }
+    }
+    let .Some(tbl) = found_tbl else { fail scan.no_table(call.url) }
+
+    let schema_dir: str = resolve_dl_dir(data_path, sch.path, sch.path_is_relative)
+    let table_dir: str = resolve_dl_dir(schema_dir, tbl.path, tbl.path_is_relative)
+
+    // Pipelined multi-statement round trip 2: columns + partitions + name mappings + comment tag + live file count.
+    let col_t: str = pg_tbl(ms, "ducklake_column")
+    let pcol_t: str = pg_tbl(ms, "ducklake_partition_column")
+    let cm_t: str = pg_tbl(ms, "ducklake_column_mapping")
+    let nm_t: str = pg_tbl(ms, "ducklake_name_mapping")
+    let tag_t: str = pg_tbl(ms, "ducklake_tag")
+    let df_t: str = pg_tbl(ms, "ducklake_data_file")
+    let tid: i64 = tbl.table_id
+    let qc: str = "SELECT column_id, column_order, column_name, column_type, initial_default, nulls_allowed, parent_column FROM $col_t WHERE table_id = $tid AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL) ORDER BY column_order"
+    let qp: str = "SELECT partition_id, partition_key_index, column_id, transform FROM $pcol_t WHERE table_id = $tid ORDER BY partition_id, partition_key_index"
+    let qn: str = "SELECT nm.mapping_id, nm.column_id, nm.source_name, nm.target_field_id, nm.parent_column FROM $nm_t nm INNER JOIN $cm_t cm ON nm.mapping_id = cm.mapping_id WHERE cm.table_id = $tid"
+    let qt: str = "SELECT value FROM $tag_t WHERE object_id = $tid AND key = 'comment' AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL) LIMIT 1"
+    let qcnt: str = "SELECT count(*) FROM $df_t WHERE table_id = $tid AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let r2: Vec<PgResult> = conn.query_multi("$qc; $qp; $qn; $qt; $qcnt") catch { e => fail pg_err_to_scan(call.url, e) }
+
+    let dl_cols: Vec<DlColumn> = []
+    if r2.len() >= 1 {
+        for r in r2[0].rows {
+            let .Some(cid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(cname) = pg_opt_str(r, 2) else { continue }
+            let .Some(ctyp) = pg_opt_str(r, 3) else { continue }
+            dl_cols.push(DlColumn {
+                column_id: cid.to_i32(),
+                column_order: pg_opt_i64(r, 1) ?? cid,
+                column_name: move cname,
+                column_type: move ctyp,
+                initial_default: pg_opt_str(r, 4),
+                nulls_allowed: pg_opt_bool(r, 5) ?? true,
+                parent_column: match pg_opt_i64(r, 6) { .Some(p) => .Some(p.to_i32()), .None => .None },
+            })
+        }
+    }
+    let (fields, declared) = build_table_fields(dl_cols, call.url)?
+
+    let by_pid: Map<i64, Vec<DlPartCol>> = Map.new()
+    if r2.len() >= 2 {
+        for r in r2[1].rows {
+            let .Some(pid) = pg_opt_i64(r, 0) else { continue }
+            let kidx: i64 = pg_opt_i64(r, 1) ?? 0
+            let .Some(cid) = pg_opt_i64(r, 2) else { continue }
+            let .Some(tr) = pg_opt_str(r, 3) else { continue }
+            let list: Vec<DlPartCol> = by_pid.remove(pid) ?? []
+            list.push(DlPartCol { key_index: kidx, column_id: cid.to_i32(), transform: move tr })
+            by_pid.insert(pid, move list)
+        }
+    }
+    let part_specs: Vec<DlPartSpec> = []
+    for pid in by_pid.keys_view() {
+        if by_pid.lookup(pid) is .Some(cols) {
+            part_specs.push(DlPartSpec { partition_id: pid, spec_id: (pid + 1).to_i32(), cols: move cols })
+        }
+    }
+
+    let nm_list: Vec<DlNameMapRow> = []
+    if r2.len() >= 3 {
+        for r in r2[2].rows {
+            let .Some(mid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(cid) = pg_opt_i64(r, 1) else { continue }
+            let .Some(src) = pg_opt_str(r, 2) else { continue }
+            let .Some(tgt) = pg_opt_i64(r, 3) else { continue }
+            nm_list.push(DlNameMapRow {
+                mapping_id: mid,
+                column_id: cid,
+                source_name: move src,
+                target_field_id: tgt.to_i32(),
+                parent_column: pg_opt_i64(r, 4),
+            })
+        }
+    }
+    let aliases: Vec<(i32, Vec<str>)> = build_aliases(nm_list)
+    let comment: str = if r2.len() >= 4 && r2[3].rows.len() > 0 { pg_opt_str(r2[3].rows[0], 0) ?? "" } else { "" }
+    let live_count: i64 = if r2.len() >= 5 && r2[4].rows.len() > 0 { pg_opt_i64(r2[4].rows[0], 0) ?? 1000 } else { 1000 }
+
+    let table: tabular.Table = assemble_table(table_dir, fields, declared, aliases, part_specs, comment, .None)
+
+    // For tables with <= 256 live files, preload the file listing on this already-authenticated connection.
+    // The engine re-calls `list()` per statement for small tables (< 256 files), so caching it in state
+    // avoids opening a second PostgreSQL connection on both cold and warm statements.
+    let pg_cache: Option<PgListCache> = if live_count <= 256 {
+        let fetched: PgListCache = pg_fetch_list_raw(mut conn, ms, tid, snap, has_v11, part_specs.len() > 0, table, [], call.url)?
+        .Some(move fetched)
+    } else {
+        .None
+    }
+    let approx_bytes: u64 = 4096 + if pg_cache is .Some(pc) {
+        pc.data_files.len() * 512 + pc.inlined_frags.len() * 4096
+    } else {
+        0
+    }
+    let version: str = "${tbl.table_uuid}@$snap"
+    let state = DuckLake {
+        backend: .Postgres,
+        base_url: conn_str.clone(),
+        meta_schema: ms.clone(),
+        data_path_override: opts.data_path.clone(),
+        snapshot_id: snap,
+        table_id: tbl.table_id,
+        table_uuid: tbl.table_uuid.clone(),
+        table_dir: move table_dir,
+        part_specs: move part_specs,
+        sqlite: .None,
+        pg_cfg: .Some(move cfg),
+        has_v11: has_v11,
+        pg_cache: move pg_cache,
+    }
+    scan.OpenTable { table: move table, state: move state, version: move version, bytes: approx_bytes }
+}
+
+priv fn pg_fetch_list_raw(
+    mut conn: PgConn,
+    ms: str,
+    tid: i64,
+    snap: i64,
+    has_v11: bool,
+    has_parts: bool,
+    t: tabular.Table,
+    want_cols: Vec<i32>,
+    err_url: str,
+) -> PgListCache needs { std.sys.Net } fails { scan.ScanError } {
+    let df_t: str = pg_tbl(ms, "ducklake_data_file")
+    let del_t: str = pg_tbl(ms, "ducklake_delete_file")
+    let pv_t: str = pg_tbl(ms, "ducklake_file_partition_value")
+    let st_t: str = pg_tbl(ms, "ducklake_file_column_stats")
+    let inl_t: str = pg_tbl(ms, "ducklake_inlined_data_tables")
+    let idel_ref: str = pg_tbl(ms, "ducklake_inlined_delete_$tid")
+
+    let col_filter: str = if want_cols.len() > 0 {
+        let ids: str = std.text.join(["$c" for c in want_cols], ",")
+        " AND column_id IN ($ids)"
+    } else {
+        ""
+    }
+    let live_sub: str = "SELECT data_file_id FROM $df_t WHERE table_id = $tid AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let df_cols: str = if has_v11 {
+        "data_file_id, file_order, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id, encryption_key, mapping_id, partial_max, row_group_count"
+    } else {
+        "data_file_id, file_order, path, path_is_relative, file_format, record_count, file_size_bytes, footer_size, row_id_start, partition_id, encryption_key, mapping_id, partial_max"
+    }
+    let st_cols: str = if has_v11 {
+        "data_file_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats, min_is_exact, max_is_exact"
+    } else {
+        "data_file_id, column_id, column_size_bytes, value_count, null_count, min_value, max_value, contains_nan, extra_stats"
+    }
+
+    // Single pipelined multi-statement round trip for data files, deletes, partitions, column stats,
+    // inlined data tables, and existence check for optional inlined delete table.
+    let q_df: str = "SELECT $df_cols FROM $df_t WHERE table_id = $tid AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL) ORDER BY file_order NULLS LAST, data_file_id"
+    let q_del: str = "SELECT delete_file_id, data_file_id, begin_snapshot, path, path_is_relative, format, delete_count, file_size_bytes, footer_size, encryption_key, partial_max FROM $del_t WHERE table_id = $tid AND $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)"
+    let q_pv: str = if has_parts {
+        "SELECT data_file_id, partition_key_index, partition_value FROM $pv_t WHERE table_id = $tid AND data_file_id IN ($live_sub)"
+    } else {
+        "SELECT 1 WHERE false"
+    }
+    let q_st: str = "SELECT $st_cols FROM $st_t WHERE table_id = $tid$col_filter AND data_file_id IN ($live_sub)"
+    let q_inl: str = "SELECT table_name, schema_version FROM $inl_t WHERE table_id = $tid"
+    let q_has_idel: str = "SELECT to_regclass(${pg_quote_str(idel_ref)}) IS NOT NULL"
+    let res: Vec<PgResult> = conn.query_multi("$q_df; $q_del; $q_pv; $q_st; $q_inl; $q_has_idel") catch { e => fail pg_err_to_scan(err_url, e) }
+
+    let data_files: Vec<DlDataFile> = []
+    let file_slot: Map<i64, u64> = Map.new()
+    if res.len() >= 1 {
+        for r in res[0].rows {
+            let .Some(fid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(fpath) = pg_opt_str(r, 2) else { continue }
+            file_slot.insert(fid, data_files.len())
+            data_files.push(DlDataFile {
+                data_file_id: fid,
+                file_order: pg_opt_i64(r, 1),
+                path: move fpath,
+                path_is_relative: pg_opt_bool(r, 3) ?? true,
+                file_format: pg_opt_str(r, 4) ?? "parquet",
+                record_count: nonneg_u64(pg_opt_i64(r, 5)),
+                file_size_bytes: nonneg_u64(pg_opt_i64(r, 6)),
+                footer_size: nonneg_u64(pg_opt_i64(r, 7)),
+                row_id_start: pg_opt_i64(r, 8),
+                partition_id: pg_opt_i64(r, 9),
+                encryption_key: pg_opt_str(r, 10) ?? "",
+                mapping_id: pg_opt_i64(r, 11),
+                partial_max: pg_opt_i64(r, 12),
+                row_group_count: if has_v11 { nonneg_u64(pg_opt_i64(r, 13)) } else { 0 },
+            })
+        }
+    }
+    let n_files: u64 = data_files.len()
+
+    let delete_files: Vec<DlDeleteFile> = []
+    if res.len() >= 2 && n_files > 0 {
+        for r in res[1].rows {
+            let .Some(del_id) = pg_opt_i64(r, 0) else { continue }
+            let .Some(dfid) = pg_opt_i64(r, 1) else { continue }
+            if !file_slot.contains(dfid) { continue }
+            let .Some(dpath) = pg_opt_str(r, 3) else { continue }
+            delete_files.push(DlDeleteFile {
+                delete_file_id: del_id,
+                data_file_id: dfid,
+                begin_snapshot: pg_opt_i64(r, 2) ?? 0,
+                path: move dpath,
+                path_is_relative: pg_opt_bool(r, 4) ?? true,
+                format: pg_opt_str(r, 5) ?? "parquet",
+                delete_count: nonneg_u64(pg_opt_i64(r, 6)),
+                file_size_bytes: nonneg_u64(pg_opt_i64(r, 7)),
+                footer_size: nonneg_u64(pg_opt_i64(r, 8)),
+                encryption_key: pg_opt_str(r, 9) ?? "",
+                partial_max: pg_opt_i64(r, 10),
+            })
+        }
+    }
+
+    let part_vals: Vec<Vec<(i64, Option<str>)>> = if n_files > 0 && has_parts { [[] for _ in 0..n_files] } else { [] }
+    if res.len() >= 3 && part_vals.len() > 0 {
+        for r in res[2].rows {
+            let .Some(dfid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(slot) = file_slot.lookup(dfid) else { continue }
+            let kidx: i64 = pg_opt_i64(r, 1) ?? 0
+            part_vals[slot].push((kidx, pg_opt_str(r, 2)))
+        }
+    }
+
+    let stats_by_file: Vec<Vec<DlColStat>> = if n_files > 0 { [[] for _ in 0..n_files] } else { [] }
+    if res.len() >= 4 && n_files > 0 {
+        for r in res[3].rows {
+            let .Some(dfid) = pg_opt_i64(r, 0) else { continue }
+            let .Some(slot) = file_slot.lookup(dfid) else { continue }
+            let .Some(cid) = pg_opt_i64(r, 1) else { continue }
+            stats_by_file[slot].push(DlColStat {
+                data_file_id: dfid,
+                column_id: cid.to_i32(),
+                column_size_bytes: match pg_opt_i64(r, 2) { .Some(v) if v >= 0 => .Some(v.to_u64()), _ => .None },
+                value_count: pg_opt_i64(r, 3) ?? -1,
+                null_count: pg_opt_i64(r, 4) ?? -1,
+                min_value: pg_opt_str(r, 5),
+                max_value: pg_opt_str(r, 6),
+                contains_nan: pg_opt_bool(r, 7),
+                extra_stats: pg_opt_str(r, 8),
+                min_is_exact: if has_v11 { pg_opt_bool(r, 9) } else { .None },
+                max_is_exact: if has_v11 { pg_opt_bool(r, 10) } else { .None },
+            })
+        }
+    }
+
+    // Only issue an inlined-delete query if `to_regclass` confirmed the table exists (0 extra RTTs otherwise!).
+    let has_idel: bool = res.len() >= 6 && res[5].rows.len() > 0 && pg_opt_bool(res[5].rows[0], 0) == .Some(true)
+    let inlined_deletes: Vec<Vec<u64>> = []
+    if n_files > 0 && has_idel {
+        if (try conn.query("SELECT file_id, row_id FROM $idel_ref WHERE begin_snapshot <= $snap")) is .Ok(idres) {
+            if idres.rows.len() > 0 {
+                inlined_deletes = [[] for _ in 0..n_files]
+                for r in idres.rows {
+                    let .Some(fid) = pg_opt_i64(r, 0) else { continue }
+                    let .Some(slot) = file_slot.lookup(fid) else { continue }
+                    let .Some(pos) = pg_opt_i64(r, 1) else { continue }
+                    if pos < 0 { continue }
+                    inlined_deletes[slot].push(pos.to_u64())
+                }
+            }
+        }
+    }
+
+    let inlined_frags: Vec<(str, Vec<u8>, u64)> = []
+    if res.len() >= 5 {
+        for r in res[4].rows {
+            let .Some(itbl) = pg_opt_str(r, 0) else { continue }
+            let iref: str = pg_tbl(ms, itbl)
+            // Try DuckLake 1.1 system column names first, falling back to 1.0 names.
+            let ires_opt: Option<PgResult> = match (try conn.query("SELECT * FROM $iref WHERE $snap >= _ducklake_begin_snapshot AND ($snap < _ducklake_end_snapshot OR _ducklake_end_snapshot IS NULL)")) {
+                .Ok(x) => .Some(move x),
+                .Err(_) => match (try conn.query("SELECT * FROM $iref WHERE $snap >= begin_snapshot AND ($snap < end_snapshot OR end_snapshot IS NULL)")) {
+                    .Ok(x) => .Some(move x),
+                    .Err(_) => .None,
+                },
+            }
+            let .Some(ires) = ires_opt else { continue }
+            if ires.rows.len() == 0 || ires.columns.len() < 3 { continue }
+            let user_cols: Vec<str> = ires.columns[3..ires.columns.len()].to_vec()
+            let vis_rows: Vec<Vec<InlineCell>> = []
+            for ir in ires.rows {
+                let cells: Vec<InlineCell> = []
+                for c in 3..ires.columns.len() {
+                    match pg_opt_str(ir, c) {
+                        .Some(s) => cells.push(.Text(move s)),
+                        .None => cells.push(.Null),
+                    }
+                }
+                vis_rows.push(move cells)
+            }
+            let n: u64 = vis_rows.len()
+            if encode_inlined_parquet(t, user_cols, vis_rows, true, err_url)? is .Some(pq) {
+                inlined_frags.push(("inline://ducklake/$tid/$itbl", move pq, n))
+            }
+        }
+    }
+
+    PgListCache {
+        data_files: move data_files,
+        delete_files: move delete_files,
+        part_vals: move part_vals,
+        stats_by_file: move stats_by_file,
+        inlined_deletes: move inlined_deletes,
+        inlined_frags: move inlined_frags,
+    }
+}
+
+priv fn list_postgres(d: DuckLake, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
+{
+    // Fast path: tables with <= 256 live files are preloaded during `open()`, avoiding a 2nd PG connection.
+    if d.pg_cache is .Some(pc) {
+        return build_entries(d, t, want, pc.data_files, pc.delete_files, pc.part_vals, pc.stats_by_file, pc.inlined_deletes, pc.inlined_frags.clone(), pool)?
+    }
+    let .Some(cfg) = d.pg_cfg else { fail dl_corrupt(d.base_url, "PostgreSQL config missing") }
+    let conn: PgConn = PgConn.connect(cfg) catch { e => fail pg_err_to_scan(d.base_url, e) }
+    defer conn.close()
+    let fetched: PgListCache = pg_fetch_list_raw(mut conn, d.meta_schema, d.table_id, d.snapshot_id, d.has_v11, d.part_specs.len() > 0, t, want.columns, d.base_url)?
+    let PgListCache { data_files, delete_files, part_vals, stats_by_file, inlined_deletes, inlined_frags } = move fetched
+    build_entries(d, t, want, data_files, delete_files, part_vals, stats_by_file, inlined_deletes, move inlined_frags, pool)?
+}
+
+priv fn nonneg_u64(v: Option<i64>) -> u64 {
+    match v {
+        .Some(x) if x > 0 => x.to_u64(),
+        _ => 0,
+    }
+}

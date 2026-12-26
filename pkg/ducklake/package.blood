@@ -1,0 +1,15 @@
+/// `ducklake`: DuckLake 1.0/1.1 table source for SQLite and PostgreSQL catalogs.
+Package {
+    name: "ducklake"
+    deps: [
+        Dep { name: "tabular", source: .Path { path: "../tabular" } }
+        Dep { name: "objstore", source: .Path { path: "../objstore" } }
+        Dep { name: "scan", source: .Path { path: "../scan" } }
+        Dep { name: "puffin", source: .Path { path: "../puffin" } }
+        Dep { name: "bitmap", source: .Path { path: "../bitmap" } }
+        Dep { name: "parquet", source: .Path { path: "../parquet" } }
+        Dep { name: "pqwrite", source: .Path { path: "../pqwrite" } }
+        Dep { name: "tls", source: .Path { path: "../tls" } }
+        Dep { name: "tls.io", source: .Path { path: "../tls/io" } }
+    ]
+}

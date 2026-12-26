@@ -1,0 +1,56 @@
+/// Unit tests for the pure-Blood PostgreSQL wire protocol v3 client.
+namespace ducklake
+
+test "PgConfig.parse handles postgres URIs and percent encoding" {
+    let c: PgConfig = PgConfig.parse("postgres://alice:p%40ss%3A1@db.example.com:5433/lake_db?sslmode=require&connect_timeout=5")?
+    assert c.user == "alice"
+    assert c.password == "p@ss:1"
+    assert c.host == "db.example.com"
+    assert c.port == 5433
+    assert c.database == "lake_db"
+    assert c.sslmode == "require"
+    assert c.connect_timeout_ms == 5000
+
+    let c2: PgConfig = PgConfig.parse("postgresql://[::1]:5439/mycat?sslmode=disable")?
+    assert c2.host == "::1"
+    assert c2.port == 5439
+    assert c2.database == "mycat"
+    assert c2.sslmode == "disable"
+}
+
+test "PgConfig.parse handles libpq key=value syntax with quoted values" {
+    let c: PgConfig = PgConfig.parse("host=127.0.0.1 port=5432 dbname=ducklake user=admin password='s\\'ecret pass' sslmode=prefer")?
+    assert c.host == "127.0.0.1"
+    assert c.port == 5432
+    assert c.database == "ducklake"
+    assert c.user == "admin"
+    assert c.password == "s'ecret pass"
+    assert c.sslmode == "prefer"
+}
+
+test "md5_hex matches RFC 1321 test vectors" {
+    assert md5_hex(std.bytes.of_str("")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex(std.bytes.of_str("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex(std.bytes.of_str("message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert md5_hex(std.bytes.of_str("abcdefghijklmnopqrstuvwxyz")) == "c3fcd3d76192e4007dfb496cca67e13b"
+}
+
+test "SCRAM-SHA-256 matches RFC 7677 test vector" {
+    // RFC 7677 section 3 test vector:
+    // password = "pencil", client_nonce = "rOprNGfwEbeRWgbNEkqO",
+    // server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let client_nonce: str = "rOprNGfwEbeRWgbNEkqO"
+    let first_bare: str = "n=user,r=$client_nonce"
+    let server_first: str = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+    let (client_final, expected_sig, learned) = scram_step2(ScramChallenge { password: "pencil", client_nonce: client_nonce.clone(), client_first_bare: first_bare.clone(), server_first: server_first.clone(), cached: .None })?
+    assert client_final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+    scram_verify_final("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", expected_sig)?
+    // Cached SaltedPassword must yield the exact same client proof and server signature without recomputing PBKDF2.
+    let (client_final2, expected_sig2, _) = scram_step2(ScramChallenge { password: "pencil", client_nonce: client_nonce, client_first_bare: first_bare, server_first: server_first, cached: .Some(move learned) })?
+    assert client_final2 == client_final && expected_sig2 == expected_sig
+}
+
+test "pg_quote_ident and pg_quote_str escape quotes safely" {
+    assert pg_quote_ident("my\"schema") == "\"my\"\"schema\""
+    assert pg_quote_str("o'brien") == "'o''brien'"
+}

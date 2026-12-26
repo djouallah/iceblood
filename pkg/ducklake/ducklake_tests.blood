@@ -1,0 +1,278 @@
+/// Unit tests for DuckLake types, statistics, partition transforms, path resolution, inlined Parquet encoding, and SQLite B-tree/WAL reading.
+namespace ducklake
+
+// ---- Minimal pure-Blood SQLite3 file builder for self-contained unit tests ----
+
+priv fn push_be16(mut b: Vec<u8>, v: u64) {
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+}
+
+priv fn push_be32(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24) & 0xff).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+}
+
+priv fn push_varint(mut b: Vec<u8>, v: u64) {
+    if v < 0x80 {
+        b.push(v.to_u8())
+        return
+    }
+    let tmp: Vec<u8> = []
+    let x: u64 = v
+    tmp.push((x & 0x7f).to_u8())
+    x >>= 7
+    while x > 0 {
+        tmp.push(((x & 0x7f) | 0x80).to_u8())
+        x >>= 7
+    }
+    let i: u64 = tmp.len()
+    while i > 0 {
+        i -= 1
+        b.push(tmp[i])
+    }
+}
+
+priv fn encode_sqlite_record(vals: Vec<SqlVal>) -> Vec<u8> {
+    let hdr: Vec<u8> = []
+    let body: Vec<u8> = []
+    for v in vals {
+        match v {
+            .Null => push_varint(mut hdr, 0),
+            .Int(0) => push_varint(mut hdr, 8),
+            .Int(1) => push_varint(mut hdr, 9),
+            .Int(x) => {
+                push_varint(mut hdr, 6)
+                let u: u64 = x.to_u64()
+                for sh in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+                    body.push(((u >> sh) & 0xff).to_u8())
+                }
+            }
+            .Float(f) => {
+                push_varint(mut hdr, 7)
+                let u: u64 = f.to_bits()
+                for sh in [56u32, 48, 40, 32, 24, 16, 8, 0] {
+                    body.push(((u >> sh) & 0xff).to_u8())
+                }
+            }
+            .Text(s) => {
+                let raw: [u8] = std.bytes.of_str(s)
+                push_varint(mut hdr, raw.len() * 2 + 13)
+                body.push_bytes(raw)
+            }
+            .Blob(bs) => {
+                push_varint(mut hdr, bs.len() * 2 + 12)
+                body.push_bytes(bs)
+            }
+        }
+    }
+    // Header length varint includes its own byte length.
+    let hlen: u64 = hdr.len() + 1
+    if hlen >= 128 { hlen += 1 }
+    let out: Vec<u8> = []
+    push_varint(mut out, hlen)
+    out.push_bytes(hdr)
+    out.push_bytes(body)
+    out
+}
+
+priv fn build_leaf_page(page_size: u64, is_page1: bool, rows: Vec<(u64, Vec<SqlVal>)>) -> Vec<u8> {
+    let page: Vec<u8> = [0u8 for _ in 0..page_size]
+    let hdr_off: u64 = if is_page1 { 100 } else { 0 }
+    if is_page1 {
+        let magic: [u8; 16] = [
+            0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66,
+            0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00,
+        ]
+        for i in 0..16u64 { page[i] = magic[i] }
+        page[16] = ((page_size >> 8) & 0xff).to_u8()
+        page[17] = (page_size & 0xff).to_u8()
+        page[18] = 1
+        page[19] = 1
+        page[21] = 64
+        page[22] = 32
+        page[23] = 32
+        page[59] = 1 // UTF-8 encoding
+    }
+    page[hdr_off] = 0x0d
+    let n: u64 = rows.len()
+    page[hdr_off + 3] = ((n >> 8) & 0xff).to_u8()
+    page[hdr_off + 4] = (n & 0xff).to_u8()
+    let cursor: u64 = page_size
+    for i in 0..n {
+        let (rid, vals) = rows[i].clone()
+        let rec: Vec<u8> = encode_sqlite_record(vals)
+        let cell: Vec<u8> = []
+        push_varint(mut cell, rec.len())
+        push_varint(mut cell, rid)
+        cell.push_bytes(rec)
+        cursor -= cell.len()
+        for k in 0..cell.len() { page[cursor + k] = cell[k] }
+        let ptr_off: u64 = hdr_off + 8 + i * 2
+        page[ptr_off] = ((cursor >> 8) & 0xff).to_u8()
+        page[ptr_off + 1] = (cursor & 0xff).to_u8()
+    }
+    page[hdr_off + 5] = ((cursor >> 8) & 0xff).to_u8()
+    page[hdr_off + 6] = (cursor & 0xff).to_u8()
+    page
+}
+
+priv fn build_test_sqlite(tables: Vec<(str, str, Vec<Vec<SqlVal>>)>) -> Vec<u8> {
+    let page_size: u64 = 4096
+    let schema_rows: Vec<(u64, Vec<SqlVal>)> = []
+    let data_pages: Vec<Vec<u8>> = []
+    for i in 0..tables.len() {
+        let (name, ddl, rows) = tables[i].clone()
+        let root_pg: i64 = (i + 2).to_i64()
+        schema_rows.push((i + 1, [.Text("table"), .Text(name.clone()), .Text(name), .Int(root_pg), .Text(ddl)]))
+        let keyed: Vec<(u64, Vec<SqlVal>)> = []
+        for r in 0..rows.len() { keyed.push((r + 1, rows[r].clone())) }
+        data_pages.push(build_leaf_page(page_size, false, keyed))
+    }
+    let out: Vec<u8> = build_leaf_page(page_size, true, schema_rows)
+    let total_pages: u32 = (1 + data_pages.len()).to_u32()
+    out[28] = ((total_pages >> 24) & 0xff).to_u8()
+    out[29] = ((total_pages >> 16) & 0xff).to_u8()
+    out[30] = ((total_pages >> 8) & 0xff).to_u8()
+    out[31] = (total_pages & 0xff).to_u8()
+    for p in data_pages { out.push_bytes(p) }
+    out
+}
+
+priv fn build_wal_overlay(page_size: u64, pgno: u32, page_bytes: Vec<u8>) -> Vec<u8> {
+    // Big-endian WAL magic 0x377f0683
+    let wal: Vec<u8> = []
+    push_be32(mut wal, 0x377f_0683u32)
+    push_be32(mut wal, 3007000u32)
+    push_be32(mut wal, page_size.to_u32())
+    push_be32(mut wal, 0u32)
+    push_be32(mut wal, 0x1122_3344u32) // salt1
+    push_be32(mut wal, 0x5566_7788u32) // salt2
+    let (h0, h1) = wal_checksum(wal[0..24], true, 0, 0)
+    push_be32(mut wal, h0)
+    push_be32(mut wal, h1)
+    // Frame header (24 bytes): pgno, db_size_after_commit (non-zero => commit), salt1, salt2, cksum0, cksum1
+    let fhdr: Vec<u8> = []
+    push_be32(mut fhdr, pgno)
+    push_be32(mut fhdr, pgno)
+    push_be32(mut fhdr, 0x1122_3344u32)
+    push_be32(mut fhdr, 0x5566_7788u32)
+    let (f0, f1) = wal_checksum(fhdr[0..8], true, h0, h1)
+    let (c0, c1) = wal_checksum(page_bytes[0..page_size], true, f0, f1)
+    push_be32(mut fhdr, c0)
+    push_be32(mut fhdr, c1)
+    wal.push_bytes(fhdr)
+    wal.push_bytes(page_bytes)
+    wal
+}
+
+test "SqliteDb scans tables, filters integer columns in-place, and overlays committed WAL frames" {
+    let db_bytes: Vec<u8> = build_test_sqlite([
+        ("items", "CREATE TABLE items(id BIGINT, table_id BIGINT, label VARCHAR)", [
+            [.Int(1), .Int(10), .Text("alpha")],
+            [.Int(2), .Int(20), .Text("beta")],
+            [.Int(3), .Int(10), .Text("gamma")],
+        ]),
+    ])
+    let db: SqliteDb = SqliteDb.open(db_bytes.clone(), [])?
+    let (cols, all_rows) = db.scan_table("items")?
+    assert cols == ["id", "table_id", "label"]
+    assert all_rows.len() == 3
+
+    // Filtered B-tree scan returns only table_id == 10 rows without decoding table_id == 20.
+    let .Some((_, t10)) = db.scan_table_eq_i64("items", "table_id", 10)? else { assert false; return }
+    assert t10.len() == 2
+    assert t10[0][2].as_str() == .Some("alpha") && t10[1][2].as_str() == .Some("gamma")
+
+    // WAL overlay replacing page 2 with updated rows takes precedence over main db image.
+    let new_p2: Vec<u8> = build_leaf_page(4096, false, [
+        (1, [.Int(1), .Int(10), .Text("wal_alpha")]),
+        (2, [.Int(4), .Int(10), .Text("wal_delta")]),
+    ])
+    let wal: Vec<u8> = build_wal_overlay(4096, 2, new_p2)
+    let db_wal: SqliteDb = SqliteDb.open(db_bytes, wal)?
+    let .Some((_, w10)) = db_wal.scan_table_eq_i64("items", "table_id", 10)? else { assert false; return }
+    assert w10.len() == 2
+    assert w10[0][2].as_str() == .Some("wal_alpha") && w10[1][2].as_str() == .Some("wal_delta")
+}
+
+test "DuckLake type mapping handles primitives, nested types, initial defaults, and declared types" {
+    let cols: Vec<DlColumn> = [
+        DlColumn { column_id: 1, column_order: 1, column_name: "id", column_type: "int64", initial_default: .None, nulls_allowed: false, parent_column: .None },
+        DlColumn { column_id: 2, column_order: 2, column_name: "price", column_type: "decimal(12, 2)", initial_default: .Some("9.95"), nulls_allowed: true, parent_column: .None },
+        DlColumn { column_id: 3, column_order: 3, column_name: "tag", column_type: "varchar", initial_default: .Some("legacy"), nulls_allowed: true, parent_column: .None },
+        DlColumn { column_id: 4, column_order: 4, column_name: "u8", column_type: "uint8", initial_default: .None, nulls_allowed: true, parent_column: .None },
+        DlColumn { column_id: 5, column_order: 5, column_name: "meta", column_type: "struct", initial_default: .None, nulls_allowed: true, parent_column: .None },
+        DlColumn { column_id: 6, column_order: 1, column_name: "k", column_type: "varchar", initial_default: .None, nulls_allowed: true, parent_column: .Some(5) },
+        DlColumn { column_id: 7, column_order: 2, column_name: "v", column_type: "int32", initial_default: .None, nulls_allowed: true, parent_column: .Some(5) },
+        DlColumn { column_id: 8, column_order: 6, column_name: "nums", column_type: "list", initial_default: .None, nulls_allowed: true, parent_column: .None },
+        DlColumn { column_id: 9, column_order: 1, column_name: "element", column_type: "int32", initial_default: .None, nulls_allowed: true, parent_column: .Some(8) },
+    ]
+    let (fields, declared) = build_table_fields(cols, "ducklake:test")?
+    // 6 top-level columns + 2 struct child fields (`meta.k`, `meta.v`) flattened by `tabular.parse_fields`.
+    assert fields.len() == 8
+    assert fields[0].id == 1 && fields[0].typ == .Long && fields[0].required
+    assert fields[1].id == 2 && fields[1].typ == .Decimal { precision: 12, scale: 2 } && fields[1].initial != .Null
+    assert fields[2].id == 3 && fields[2].typ == .Text && fields[2].initial == .Text(std.bytes.of_str("legacy"))
+    assert fields[3].id == 4 && fields[3].typ == .Int
+    assert declared.any(|p: (i32, str)| -> bool { p.0 == 4 && p.1 == "UTINYINT" })
+    assert fields.any(|f: tabular.Field| -> bool { f.id == 5 && f.typ == .Other })
+    assert fields.any(|f: tabular.Field| -> bool { f.id == 8 && f.typ == .Other })
+}
+
+test "DuckLake statistics bounds, timestamps, geometry bbox, and partition transforms" {
+    // Timestamp with +00 offset normalizes cleanly.
+    assert encode_ducklake_bound("2025-06-01 12:30:00+00", .TimestampTz) is .Some(_)
+    assert encode_ducklake_bound("inf", .Double) is .Some(_)
+    assert encode_ducklake_bound("-infinity", .Double) is .Some(_)
+    assert encode_ducklake_bound("NaN", .Double) is .None
+    assert encode_ducklake_bound("deadbeef", .Binary) is .Some(_)
+    assert encode_ducklake_bound("550e8400-e29b-41d4-a716-446655440000", .Uuid) is .Some(_)
+
+    // Geometry bbox JSON produces 16-byte (x, y) little-endian f64 lo/hi bounds.
+    let .Some((lo, hi)) = parse_geometry_bbox("{\"bbox\":{\"xmin\":-10.5,\"xmax\":20.5,\"ymin\":1.0,\"ymax\":2.0}}") else { assert false; return }
+    assert lo.len() == 16 && hi.len() == 16
+
+    // Partition transforms: calendar `year` maps to epoch offset (`year - 1970`); cyclic `month`/`day`/`hour` map to .Unknown.
+    assert parse_ducklake_transform("identity") == .Identity
+    assert parse_ducklake_transform("bucket(16)") == .Bucket { n: 16 }
+    assert parse_ducklake_transform("year") == .Year
+    assert parse_ducklake_transform("epoch_day") == .Day
+    assert parse_ducklake_transform("month") == .Unknown
+    assert parse_ducklake_part_value(.Some("2024"), "year", .Date) == .Int(54)
+    assert parse_ducklake_part_value(.Some("eu"), "identity", .Text) == .Text(std.bytes.of_str("eu"))
+    assert parse_ducklake_part_value(.None, "identity", .Text) == .Null
+}
+
+test "DuckLake path resolution, target parsing, version check, and inlined Parquet encoding" {
+    assert resolve_dl_dir("/lake/data", "main/", true) == "/lake/data/main/"
+    assert resolve_dl_dir("s3://bucket/lake/", "sales", true) == "s3://bucket/lake/sales/"
+    assert resolve_dl_path("s3://bucket/lake/sales/orders/", "f1.parquet", true) == "s3://bucket/lake/sales/orders/f1.parquet"
+    assert resolve_dl_path("/lake/sales/orders/", "/abs/f2.parquet", false) == "/abs/f2.parquet"
+
+    assert is_ducklake_v11("1.1") && is_ducklake_v11("1.2") && is_ducklake_v11("2.0")
+    assert !is_ducklake_v11("1.0") && !is_ducklake_v11("0.3")
+
+    let t1: Target = parse_target("ducklake:sqlite:/tmp/cat.sqlite#sales/orders")
+    assert t1.backend == .Sqlite && t1.location == "/tmp/cat.sqlite"
+    let t2: Target = parse_target("ducklake:postgres:host=127.0.0.1 dbname=lake")
+    assert t2.backend == .Postgres && t2.location == "host=127.0.0.1 dbname=lake"
+    let t3: Target = parse_target("postgresql://user:pass@db.local:5432/lake")
+    assert t3.backend == .Postgres
+
+    // Inlined Parquet encoding decodes PostgreSQL BYTEA `\x...` hex strings and produces valid Parquet bytes.
+    let fields: Vec<tabular.Field> = [
+        tabular.Field { id: 1, name: "id", typ: .Long, required: false, initial: .Null },
+        tabular.Field { id: 2, name: "name", typ: .Text, required: false, initial: .Null },
+        tabular.Field { id: 3, name: "ok", typ: .Bool, required: false, initial: .Null },
+    ]
+    let tbl: tabular.Table = scan.source_table("/tmp/t", fields, [], [])
+    let rows: Vec<Vec<InlineCell>> = [
+        [.Text("42"), .Text("\\x68656c6c6f"), .Text("t")],
+        [.Text("43"), .Null, .Text("f")],
+    ]
+    let .Some(pq) = encode_inlined_parquet(tbl, ["id", "name", "ok"], rows, true, "test")? else { assert false; return }
+    assert pq.len() > 12 && std.slice.eq<u8>(pq[0..4], std.bytes.of_str("PAR1"))
+}

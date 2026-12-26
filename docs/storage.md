@@ -238,7 +238,7 @@ iceblood tables
 
 ## Other table formats
 
-`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without a catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing`, the only one built in so far. The path is one table, or a directory of tables, local or in any [object store](#object-stores):
+`ATTACH` also takes tables in formats that a [table source](table-sources.md) reads, without an Iceberg REST catalog service. `TYPE` is the format's name in its table function: `TYPE listing` for `read_listing` and `TYPE ducklake` for `read_ducklake`. For `listing`, the path is one table or a directory of tables, local or in any [object store](#object-stores):
 
 ```sql
 ATTACH 's3://bucket/orders.json' AS orders (TYPE listing);
@@ -248,6 +248,23 @@ ATTACH 's3://bucket/tables' AS lake (TYPE listing);
 SELECT * FROM lake.sales.orders;      -- s3://bucket/tables/sales/orders.json
 SELECT * FROM lake.items;             -- s3://bucket/tables/items.json
 ```
+
+### DuckLake
+
+DuckLake 1.0 and 1.1 catalogs are read natively in pure Blood (no C driver dependencies) via `TYPE ducklake`, the `ducklake:` URI prefix, or `read_ducklake(...)`. Both SQLite (local with WAL overlay, or read-only on S3/GCS/Azure/HTTP) and PostgreSQL (wire protocol v3 with optional TLS, cleartext, MD5, and SCRAM-SHA-256) catalog backends are supported:
+
+```sql
+ATTACH 'ducklake:sqlite:/path/to/catalog.sqlite' AS lake;
+ATTACH 's3://bucket/catalog.sqlite' AS remote_lake (TYPE ducklake, DATA_PATH 's3://bucket/data');
+ATTACH 'postgres://user:pass@db.example.com:5432/lake?sslmode=require' AS pg_lake (TYPE ducklake);
+ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=reader password=secret' AS pg_kv;
+
+SELECT * FROM lake.sales.orders AT (VERSION => 5);
+SELECT * FROM read_ducklake('/path/to/catalog.sqlite', table => 'sales.orders', timestamp => '2025-06-01 00:00:00+00');
+```
+
+- **Catalog metadata & execution**: Supports multi-schema and nested-schema hierarchies, column evolution with `initial_default`, `ducklake_name_mapping` aliases, partition and column-statistics pruning (including geometry bounding boxes), exact `footer_size` one-trip Parquet footer reads, Puffin deletion vectors (bare and 1.1 multi-snapshot), Parquet positional deletes (including partial delete files), partial data files, inlined deletes, and inlined data tables.
+- **Options**: `DATA_PATH` (override catalog `data_path`), `META_SCHEMA` / `METADATA_SCHEMA` (PostgreSQL metadata schema), `VERSION` / `SNAPSHOT_VERSION`, and `TIMESTAMP` / `SNAPSHOT_TIME`. `INSTALL ducklake` and `LOAD ducklake` are accepted as no-ops. Encrypted DuckLake files and `BRANCH`/`TAG` references are refused.
 
 - **Names**: Directories are schemas and can be nested. Tables right in the attached directory are in schema `main`: `lake.items` and `lake.main.items` are the same table. An attached name takes precedence over a namespace of the current Iceberg catalog with the same name.
 - **Statements**: `USE`, `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES`, `DESCRIBE`, `SUMMARIZE`, `information_schema`, `duckdb_*()` functions, and joins with Iceberg tables work. `ATTACH` contacts nobody, and directories are listed only by statements that list schemas or tables.

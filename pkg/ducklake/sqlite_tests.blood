@@ -1,0 +1,41 @@
+/// Unit tests for the pure-Blood SQLite3 + WAL reader.
+namespace ducklake
+
+test "parse_create_table_columns handles quoted identifiers, constraints, and INTEGER PRIMARY KEY" {
+    let (cols, pk) = parse_create_table_columns("CREATE TABLE ducklake_metadata(\"key\" VARCHAR NOT NULL, \"value\" VARCHAR NOT NULL, \"scope\" VARCHAR, scope_id BIGINT, PRIMARY KEY (\"key\"))")
+    assert cols == ["key", "value", "scope", "scope_id"]
+    assert pk is .None
+
+    let (cols2, pk2) = parse_create_table_columns("CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name VARCHAR, price DECIMAL(12, 2), CHECK (price >= 0))")
+    assert cols2 == ["id", "name", "price"]
+    assert pk2 == .Some(0)
+
+    let (cols3, pk3) = parse_create_table_columns("CREATE TABLE ducklake_snapshot(snapshot_id BIGINT PRIMARY KEY, snapshot_time TIMESTAMP WITH TIME ZONE, schema_version BIGINT, next_catalog_id BIGINT, next_file_id BIGINT)")
+    assert cols3 == ["snapshot_id", "snapshot_time", "schema_version", "next_catalog_id", "next_file_id"]
+    assert pk3 is .None
+}
+
+test "decode_record handles varints, ints, floats, text, blobs, and rowid aliasing" {
+    // Craft a minimal valid 1-page (512-byte) SQLite3 database with one table `t(id INTEGER PRIMARY KEY, val TEXT)`
+    // and verify header/varint/sign_extend helpers.
+    let raw_neg: i64 = sign_extend(0xff, 8)
+    assert raw_neg == -1
+    let raw_neg16: i64 = sign_extend(0x8000, 16)
+    assert raw_neg16 == -32768
+    let raw_pos24: i64 = sign_extend(0x001234, 24)
+    assert raw_pos24 == 0x1234
+    let raw_neg24: i64 = sign_extend(0xfffffe, 24)
+    assert raw_neg24 == -2
+
+    let (v1, n1) = read_varint([0x7f], 0)?
+    assert v1 == 127 && n1 == 1
+    let (v2, n2) = read_varint([0x81, 0x00], 0)?
+    assert v2 == 128 && n2 == 2
+    let (v9, n9) = read_varint([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 0)?
+    assert v9 == -1 && n9 == 9
+}
+
+test "SqliteDb rejects invalid headers cleanly" {
+    let bad: Result<SqliteDb, SqliteError> = try SqliteDb.open([0u8, 1, 2, 3], [])
+    assert bad is .Err(.Corrupt { .. })
+}

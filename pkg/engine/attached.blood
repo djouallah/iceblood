@@ -28,10 +28,15 @@ priv const VERSIONS: [str; 4] = ["version", "timestamp", "branch", "tag"]
 /// What `ATTACH place AS name (settings)` describes if its TYPE is a format that a source reads.
 priv fn mount_of(place: str, name: str, settings: Vec<sql.Setting>, at: u64) -> Option<Mount> needs { std.sys.Env } fails { sql.SyntaxError } {
     let found: Option<(str, SourceKind)> = .None
+    let has_type: bool = false
     for s in settings {
         if s.name != "type" { continue }
+        has_type = true
         let typ: str = std.text.lower(text_of(s)?)
         if source_called("read_$typ") is .Some(k) { found = .Some((typ, k)) }
+    }
+    if !has_type && std.text.lower(place).starts_with("ducklake:") {
+        found = .Some(("ducklake", .DuckLake))
     }
     let .Some((typ, kind)) = found else { return .None }
     let m = Mount { name: if name.len() > 0 { name.clone() } else { place_name(place) }, typ: typ, kind: kind, call: scan.SourceCall { url: place.clone() }, space: [scan.ROOT_SCHEMA.clone()] }

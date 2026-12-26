@@ -1,0 +1,229 @@
+/// Encodes DuckLake inlined data rows into in-memory Parquet buffers via `pqwrite`.
+///
+/// Supports both DuckLake 1.0 (`row_id`/`begin_snapshot`/`end_snapshot`) and 1.1
+/// (`_ducklake_row_id`/`_ducklake_begin_snapshot`/`_ducklake_end_snapshot`) inlined tables,
+/// including PostgreSQL `BYTEA` encoding for `VARCHAR`/`JSON`/`BLOB` columns.
+namespace ducklake
+
+/// A single inlined cell value normalized from either SQLite or PostgreSQL.
+@derive(Eq, Show)
+pub enum InlineCell {
+    Null
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// Decodes a PostgreSQL text-format `BYTEA` string (`\x...` hex or legacy escape) into raw bytes.
+pub fn decode_pg_bytea(s: str) -> Vec<u8> {
+    if s.starts_with("\\x") || s.starts_with("\\X") {
+        if (try std.text.from_hex(s[2..s.len()])) is .Ok(b) { return move b }
+    }
+    std.bytes.of_str(s)
+}
+
+/// Converts a normalized `InlineCell` (from SQLite or Postgres) into `(is_null, low_i64, high_i64, bytes)`
+/// matching `pqwrite.Entries` expectations for `typ`.
+priv fn encode_inline_cell(cell: InlineCell, typ: tabular.Type, from_pg: bool) -> (bool, i64, i64, Vec<u8>) {
+    if cell is .Null { return (true, 0, 0, []) }
+    match typ {
+        .Bool => {
+            let v: i64 = match cell {
+                .Int(x) => if x != 0 { 1 } else { 0 },
+                .Text(s) => match std.text.lower(s.trim()) { "t" | "true" | "1" => 1, _ => 0 },
+                _ => 0,
+            }
+            (false, v, 0, [])
+        }
+        .Int | .Long => {
+            let v: i64 = match cell {
+                .Int(x) => x,
+                .Float(x) => x.to_i64(),
+                .Text(s) => (try std.text.parse_i64(s.trim())).ok() ?? 0,
+                _ => 0,
+            }
+            (false, v, 0, [])
+        }
+        .Float => {
+            let x: f64 = match cell {
+                .Float(f) => f,
+                .Int(n) => n.to_f64(),
+                .Text(s) => (try std.num.parse_f64(s.trim())).ok() ?? 0.0,
+                _ => 0.0,
+            }
+            (false, x.to_f32().to_f64().to_bits().to_i64(), 0, [])
+        }
+        .Double => {
+            let x: f64 = match cell {
+                .Float(f) => f,
+                .Int(n) => n.to_f64(),
+                .Text(s) => (try std.num.parse_f64(s.trim())).ok() ?? 0.0,
+                _ => 0.0,
+            }
+            (false, x.to_bits().to_i64(), 0, [])
+        }
+        .Text | .Json => {
+            let b: Vec<u8> = match cell {
+                .Blob(raw) => raw.clone(),
+                .Text(s) => if from_pg && (s.starts_with("\\x") || s.starts_with("\\X")) { decode_pg_bytea(s) } else { std.bytes.of_str(s) },
+                .Int(x) => std.bytes.of_str("$x"),
+                .Float(x) => std.bytes.of_str("$x"),
+                .Null => [],
+            }
+            (false, 0, 0, move b)
+        }
+        .Binary => {
+            let b: Vec<u8> = match cell {
+                .Blob(raw) => raw.clone(),
+                .Text(s) => if from_pg { decode_pg_bytea(s) } else { std.bytes.of_str(s) },
+                _ => [],
+            }
+            (false, 0, 0, move b)
+        }
+        .Uuid => {
+            let b: Vec<u8> = match cell {
+                .Blob(raw) => raw.clone(),
+                .Text(s) => {
+                    let h: str = s.trim().replace("-", "")
+                    match (try std.text.from_hex(h)) { .Ok(v) => move v, .Err(_) => [] }
+                }
+                _ => [],
+            }
+            if b.len() != 16 { return (true, 0, 0, []) }
+            (false, 0, 0, move b)
+        }
+        .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => {
+            match cell {
+                .Int(x) => (false, x, 0, []),
+                .Text(s) => match parse_ducklake_datum(s, typ) {
+                    .Some(.Int(v)) => (false, v, 0, []),
+                    _ => (true, 0, 0, []),
+                },
+                _ => (true, 0, 0, []),
+            }
+        }
+        .Decimal { precision, .. } => {
+            let text: str = match cell {
+                .Text(s) => s.clone(),
+                .Int(x) => "$x",
+                .Float(x) => "$x",
+                _ => return (true, 0, 0, []),
+            }
+            let .Some(d) = parse_ducklake_datum(text, typ) else { return (true, 0, 0, []) }
+            match d {
+                .Int(v) => {
+                    let hi: i64 = if v < 0 { -1 } else { 0 }
+                    (false, v, if precision > 18 { hi } else { 0 }, [])
+                }
+                .Raw(be) => {
+                    if be.len() != 16 { return (true, 0, 0, []) }
+                    let hi: i64 = be_u64(be, 0).to_i64()
+                    let lo: i64 = be_u64(be, 8).to_i64()
+                    (false, lo, hi, [])
+                }
+                _ => (true, 0, 0, []),
+            }
+        }
+        _ => (true, 0, 0, []),
+    }
+}
+
+/// Builds an in-memory Parquet file for inlined rows of `table`.
+/// `col_names` and `rows` are the user columns (excluding system columns) of one inlined data table.
+pub fn encode_inlined_parquet(
+    t: tabular.Table,
+    col_names: Vec<str>,
+    rows: Vec<Vec<InlineCell>>,
+    from_pg: bool,
+    url: str,
+) -> Option<Vec<u8>> fails { scan.ScanError } {
+    if rows.len() == 0 { return .None }
+    // Match each column present in the inlined table to a top-level field of `t`.
+    let matched_fields: Vec<tabular.Field> = []
+    let matched_idx: Vec<u64> = []
+    for i in 0..col_names.len() {
+        let name: str = col_names[i].clone()
+        let found: Option<tabular.Field> = .None
+        for f in t.fields {
+            if !f.inside && std.text.eq_ignore_ascii_case(f.name, name) {
+                found = .Some(f.clone())
+                break
+            }
+        }
+        let .Some(f) = found else { continue }
+        // Skip nested or unknown types inlined as text if not directly primitive; refuse clearly if present and non-null.
+        if f.nested.len() > 0 || f.typ is .Other | .Variant | .Geometry | .Geography | .Unknown {
+            // If all values in this column are NULL we can safely omit it from the inline Parquet file so scan fills NULL.
+            let any_non_null: bool = for r in rows {
+                if i < r.len() && !(r[i] is .Null) { break true }
+            } else { false }
+            if any_non_null {
+                fail dl_unsupported(url, "inlined data for column '${f.name}' of type '${f.label}'")
+            }
+            continue
+        }
+        // Inlined tables may contain NULLs even if column metadata changed; keep nullable for pqwrite.
+        let mf: tabular.Field = f.clone()
+        mf.required = false
+        matched_fields.push(move mf)
+        matched_idx.push(i)
+    }
+    if matched_fields.len() == 0 {
+        // Table has inlined rows, all columns either dropped or all-null; emit a 1-column dummy Parquet with row count.
+        let dummy = tabular.Field { id: -999_999, name: "__ducklake_empty", typ: .Bool, required: false, initial: .Null }
+        let schema: pqwrite.Schema = pqwrite.Schema.new([move dummy]) catch { e => fail dl_corrupt(url, "inline parquet schema failed: $e") }
+        let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+        let words: parquet.StrTable = parquet.StrTable.new()
+        let ent = pqwrite.Entries { rows: rows.len(), defs: Vec.filled<u32>(rows.len(), 0) }
+        let opt = pqwrite.Options { codec: .None, deltas: false }
+        let chunk: pqwrite.Chunk = pqwrite.encode_chunk(schema.leaves[0], ent, words, opt, mut sc) catch { e => fail dl_corrupt(url, "inline parquet encode failed: $e") }
+        let file: pqwrite.File = pqwrite.File.new(schema)
+        file.add_group(schema, rows.len(), [move chunk], opt)
+        file.finish(schema, opt)
+        return .Some(file.take())
+    }
+
+    let schema: pqwrite.Schema = pqwrite.Schema.new(matched_fields) catch { e => fail dl_corrupt(url, "inline parquet schema failed: $e") }
+    let opt = pqwrite.Options { codec: .None, deltas: false }
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let chunks: Vec<pqwrite.Chunk> = Vec.with_capacity(schema.leaves.len())
+    for c in 0..matched_fields.len() {
+        let f: view tabular.Field = matched_fields[c]
+        let src_col: u64 = matched_idx[c]
+        let ent = pqwrite.Entries {
+            rows: rows.len(),
+            defs: Vec.with_capacity(rows.len()),
+            vals: Vec.with_capacity(rows.len()),
+            high: [],
+        }
+        let words: parquet.StrTable = parquet.StrTable.new()
+        let wide: bool = f.typ is .Decimal { precision, .. } && precision > 18
+        if wide { ent.high = Vec.with_capacity(rows.len()) }
+        let is_bytes: bool = f.typ.is_bytes()
+        for r in rows {
+            let cell: InlineCell = if src_col < r.len() { r[src_col].clone() } else { .Null }
+            let (is_null, lo, hi, bytes) = encode_inline_cell(cell, f.typ, from_pg)
+            if is_null {
+                ent.defs.push(0)
+            } else {
+                ent.defs.push(1)
+                if is_bytes {
+                    let id: u32 = words.intern(bytes)
+                    ent.vals.push(id.to_i64())
+                } else {
+                    ent.vals.push(lo)
+                    if wide { ent.high.push(hi) }
+                }
+            }
+        }
+        let chunk: pqwrite.Chunk = pqwrite.encode_chunk(schema.leaves[c], ent, words, opt, mut sc) catch {
+            e => fail dl_corrupt(url, "inline parquet encode failed for '${f.name}': $e")
+        }
+        chunks.push(move chunk)
+    }
+    let file: pqwrite.File = pqwrite.File.new(schema)
+    file.add_group(schema, rows.len(), chunks, opt)
+    file.finish(schema, opt)
+    .Some(file.take())
+}

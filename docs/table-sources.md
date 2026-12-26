@@ -140,7 +140,9 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `inline_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `no_version`, `Cell`, `ScanError` |
+
+Sources that know a Parquet file's exact footer size (such as DuckLake's `footer_size`) can set `Entry.footer_size` so the scheduler reads the exact footer in one request instead of estimating. In-memory Parquet fragments (such as DuckLake inlined data tables) can be emitted with `scan.inline_file`.
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 

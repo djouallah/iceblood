@@ -1,0 +1,846 @@
+/// Pure-Blood PostgreSQL wire protocol v3 client.
+///
+/// Supports TCP and TLS (via SSLRequest + pkg/tls), cleartext, MD5, and SCRAM-SHA-256 authentication,
+/// URI and libpq key=value connection strings, and multi-statement Simple Query pipelining (multiple
+/// metadata queries in a single network round trip).
+namespace ducklake
+
+/// Cached RFC 5802 `SaltedPassword` for a specific `(password, salt, iterations)` tuple.
+@derive(Eq, Show)
+pub struct ScramCache {
+    pub salt_b64: str,
+    pub iters: u64,
+    pub salted: Vec<u8>,
+}
+
+/// Parsed PostgreSQL connection parameters.
+@derive(Eq, Show)
+pub struct PgConfig {
+    pub host: str = "localhost",
+    pub port: u16 = 5432,
+    pub user: str = "postgres",
+    pub password: str = "",
+    pub database: str = "postgres",
+    /// One of: `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`.
+    pub sslmode: str = "prefer",
+    pub connect_timeout_ms: u64 = 15_000,
+    pub application_name: str = "iceblood",
+    pub scram_cache: Option<ScramCache> = .None,
+}
+
+/// One result set returned by a PostgreSQL query.
+@derive(Eq, Show)
+pub struct PgResult {
+    pub columns: Vec<str> = [],
+    pub rows: Vec<Vec<Option<str>>> = [],
+}
+
+@derive(Eq, Show)
+pub enum PgError {
+    BadConfig { what: str }
+    Connect { what: str }
+    Tls { what: str }
+    Auth { what: str }
+    Protocol { what: str }
+    Server { code: str, message: str }
+}
+
+pub fn PgError.message(e: PgError) -> str {
+    match e {
+        .BadConfig { what } => "invalid PostgreSQL connection string: $what",
+        .Connect { what } => "PostgreSQL connection failed: $what",
+        .Tls { what } => "PostgreSQL TLS failed: $what",
+        .Auth { what } => "PostgreSQL authentication failed: $what",
+        .Protocol { what } => "PostgreSQL protocol error: $what",
+        .Server { code, message } => if code.len() > 0 { "PostgreSQL ($code): $message" } else { "PostgreSQL: $message" },
+    }
+}
+
+/// Parses a PostgreSQL URI (`postgres://...` or `postgresql://...`) or libpq `key=value` string.
+pub fn PgConfig.parse(raw: str) -> PgConfig fails { PgError } {
+    let s: str = raw.trim()
+    if s.starts_with("postgresql://") {
+        return parse_pg_uri(s[13..s.len()])?
+    }
+    if s.starts_with("postgres://") {
+        return parse_pg_uri(s[11..s.len()])?
+    }
+    parse_pg_kv(s)?
+}
+
+priv fn parse_pg_uri(rest: str) -> PgConfig fails { PgError } {
+    let cfg = PgConfig {}
+    let (main_part, query_part): (str, str) = match (try rest.find("?")) {
+        .Ok(q) => (rest[0..q].clone(), rest[q + 1..rest.len()].clone()),
+        .Err(_) => (rest.clone(), ""),
+    }
+    let (authority, path_part): (str, str) = match (try main_part.find("/")) {
+        .Ok(sl) => (main_part[0..sl].clone(), main_part[sl + 1..main_part.len()].clone()),
+        .Err(_) => (main_part.clone(), ""),
+    }
+    let hostport: str = match (try authority.rfind("@")) {
+        .Ok(at) => {
+            let userinfo: str = authority[0..at].clone()
+            match (try userinfo.find(":")) {
+                .Ok(col) => {
+                    cfg.user = pct_decode(userinfo[0..col])
+                    cfg.password = pct_decode(userinfo[col + 1..userinfo.len()])
+                }
+                .Err(_) => {
+                    cfg.user = pct_decode(userinfo)
+                }
+            }
+            authority[at + 1..authority.len()].clone()
+        }
+        .Err(_) => authority.clone(),
+    }
+    if hostport.len() > 0 {
+        if hostport.starts_with("[") {
+            let end_br: u64 = hostport.find("]") catch { std.NotFound => fail .BadConfig { what: "unclosed IPv6 host" } }
+            cfg.host = hostport[1..end_br].clone()
+            if end_br + 1 < hostport.len() && hostport.byte(end_br + 1) == ':' {
+                cfg.port = parse_pg_port(hostport[end_br + 2..hostport.len()])?
+            }
+        } else {
+            match (try hostport.rfind(":")) {
+                .Ok(col) => {
+                    let h: str = pct_decode(hostport[0..col])
+                    if h.len() > 0 { cfg.host = move h }
+                    let p_str: str = hostport[col + 1..hostport.len()].clone()
+                    if p_str.len() > 0 { cfg.port = parse_pg_port(p_str)? }
+                }
+                .Err(_) => {
+                    cfg.host = pct_decode(hostport)
+                }
+            }
+        }
+    }
+    if path_part.len() > 0 {
+        cfg.database = pct_decode(path_part)
+    } else {
+        cfg.database = cfg.user.clone()
+    }
+    if query_part.len() > 0 {
+        for pair in query_part.split("&") {
+            if pair.len() == 0 { continue }
+            let (k, v): (str, str) = match (try pair.find("=")) {
+                .Ok(eq) => (pct_decode(pair[0..eq]), pct_decode(pair[eq + 1..pair.len()])),
+                .Err(_) => (pct_decode(pair), ""),
+            }
+            apply_pg_param(mut cfg, k, v)?
+        }
+    }
+    cfg
+}
+
+priv fn parse_pg_kv(s: str) -> PgConfig fails { PgError } {
+    let cfg = PgConfig {}
+    let saw_db: bool = false
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+        if i >= b.len() { break }
+        let k_start: u64 = i
+        while i < b.len() && b[i] != '=' && b[i] != ' ' && b[i] != '\t' { i += 1 }
+        let key: str = s[k_start..i].clone()
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        if i >= b.len() || b[i] != '=' { fail .BadConfig { what: "expected '=' after '$key'" } }
+        i += 1
+        while i < b.len() && (b[i] == ' ' || b[i] == '\t') { i += 1 }
+        let val: str = ""
+        if i < b.len() && b[i] == '\'' {
+            i += 1
+            let out: Vec<u8> = []
+            while i < b.len() {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    out.push(b[i + 1])
+                    i += 2
+                    continue
+                }
+                if b[i] == '\'' { i += 1; break }
+                out.push(b[i])
+                i += 1
+            }
+            val = std.text.from_utf8_lossy(out)
+        } else {
+            let v_start: u64 = i
+            while i < b.len() && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' { i += 1 }
+            val = s[v_start..i].clone()
+        }
+        if std.text.lower(key) == "dbname" || std.text.lower(key) == "database" { saw_db = true }
+        apply_pg_param(mut cfg, key, val)?
+    }
+    if !saw_db { cfg.database = cfg.user.clone() }
+    cfg
+}
+
+priv fn apply_pg_param(mut cfg: PgConfig, key: str, val: str) fails { PgError } {
+    match std.text.lower(key) {
+        "host" | "hostaddr" => if val.len() > 0 { cfg.host = val.clone() },
+        "port" => if val.len() > 0 { cfg.port = parse_pg_port(val)? },
+        "user" => if val.len() > 0 { cfg.user = val.clone() },
+        "password" => { cfg.password = val.clone() },
+        "dbname" | "database" => if val.len() > 0 { cfg.database = val.clone() },
+        "sslmode" => {
+            let m: str = std.text.lower(val)
+            if !(m is "disable" | "allow" | "prefer" | "require" | "verify-ca" | "verify-full") {
+                fail .BadConfig { what: "unsupported sslmode '$val'" }
+            }
+            cfg.sslmode = move m
+        }
+        "connect_timeout" => {
+            let secs: u64 = std.num.parse_u64(val) catch { _ => fail .BadConfig { what: "invalid connect_timeout '$val'" } }
+            cfg.connect_timeout_ms = if secs == 0 { 15_000 } else { secs * 1000 }
+        }
+        "application_name" => if val.len() > 0 { cfg.application_name = val.clone() },
+        _ => {}
+    }
+}
+
+priv fn parse_pg_port(s: str) -> u16 fails { PgError } {
+    let p: u64 = std.num.parse_u64(s) catch { _ => fail .BadConfig { what: "invalid port '$s'" } }
+    if p == 0 || p > 65535 { fail .BadConfig { what: "port out of range: $s" } }
+    p.to_u16()
+}
+
+priv fn pct_decode(s: str) -> str {
+    let b: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if hex_nibble(b[i + 1]) is .Some(hi) && hex_nibble(b[i + 2]) is .Some(lo) {
+                out.push(((hi << 4) | lo).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a' + 10).to_u32()) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A' + 10).to_u32()) }
+    .None
+}
+
+// ---- Connection transport ----
+
+priv enum PgLink {
+    Plain { fd: std.os.Fd }
+    Tls { stream: tls.io.Stream }
+    Closed
+}
+
+pub struct PgConn {
+    priv link: PgLink,
+    priv rx: Vec<u8>,
+    priv rx_at: u64,
+    pub scram_cache: Option<ScramCache>,
+}
+
+priv fn connect_first_addr(addrs: Vec<std.sys.SocketAddr>, cfg: PgConfig) -> std.os.Fd needs { std.sys.Net } fails { PgError } {
+    for addr in addrs {
+        if (try std.sys.Net.connect(addr, .None)) is .Ok(fd) { return move fd }
+    }
+    fail .Connect { what: "could not connect to ${cfg.host}:${cfg.port}" }
+}
+
+/// Connects to PostgreSQL, negotiates optional TLS, and completes startup authentication.
+pub fn PgConn.connect(config: PgConfig) -> PgConn needs { objstore.Host } fails { PgError } {
+    let ips: Vec<str> = std.sys.Dns.resolve(config.host) catch { _ => fail .Connect { what: "cannot resolve host '${config.host}'" } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, config.port) catch { _ => fail .Connect { what: "invalid address '${config.host}:${config.port}'" } }
+    if addrs.len() == 0 { fail .Connect { what: "no addresses for '${config.host}'" } }
+    let fd: std.os.Fd = connect_first_addr(addrs, config)?
+    let link: PgLink = negotiate_ssl(move fd, config)?
+    let conn = PgConn { link: move link, rx: [], rx_at: 0, scram_cache: config.scram_cache.clone() }
+    let authed: Result<(), PgError> = try pg_startup(mut conn, config)
+    if authed is .Err(e) {
+        conn.close()
+        fail e
+    }
+    conn
+}
+
+/// Closes the connection cleanly, sending Terminate ('X') when open.
+pub fn PgConn.close(move c: PgConn) needs { std.sys.Net } {
+    let PgConn { link, .. } = move c
+    match move link {
+        .Plain { fd } => {
+            let term: [u8; 5] = ['X', 0, 0, 0, 4]
+            if (try std.sys.Net.send(fd, term)) is .Ok(_) {
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        .Tls { stream } => {
+            let term: [u8; 5] = ['X', 0, 0, 0, 4]
+            let (s2, _) = stream.write(term)
+            s2.close()
+        }
+        .Closed => {}
+    }
+}
+
+priv fn negotiate_ssl(move fd: std.os.Fd, cfg: PgConfig) -> PgLink needs { objstore.Host } fails { PgError } {
+    if cfg.sslmode == "disable" {
+        return .Plain { fd: move fd }
+    }
+    // PostgreSQL SSLRequest: length 8, code 80877103 (0x04d2162f).
+    let req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+    if (try send_plain_all(fd, req)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let resp = std.bytes.Bytes.new()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut resp, 1)
+    let reply: u8 = match got {
+        .Ok(1) => resp.view_of()[0],
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Tls { what: "connection closed during SSL negotiation" }
+        }
+    }
+    if reply == 'N' {
+        if cfg.sslmode is "require" | "verify-ca" | "verify-full" {
+            std.sys.Net.close_quiet(move fd)
+            fail .Tls { what: "server does not support SSL (sslmode=${cfg.sslmode})" }
+        }
+        return .Plain { fd: move fd }
+    }
+    if reply != 'S' {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { what: "unexpected SSLRequest response byte $reply" }
+    }
+    let seed: Vec<u8> = std.sys.Random.bytes(32) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { what: "failed to obtain randomness for TLS" }
+    } }
+    let name: tls.ServerName = tls.ServerName.parse(cfg.host) catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { what: "invalid TLS server name '${cfg.host}'" }
+    } }
+    let roots: tls.TrustStore = tls.TrustStore.system() catch { _ => {
+        std.sys.Net.close_quiet(move fd)
+        fail .Tls { what: "failed to load system TLS root certificates" }
+    } }
+    let tcfg = tls.ClientConfig { server_name: move name, roots: move roots, alpn: [] }
+    let hs: tls.io.Handshake = tls.io.Handshake.client_manual(tcfg, move fd, tls.array32(seed), std.sys.Clock.wall())
+    let stream: tls.io.Stream = drive_tls_handshake(move hs)?
+    .Tls { stream: move stream }
+}
+
+priv fn drive_tls_handshake(move start: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net } fails { PgError } {
+    loop (hs: tls.io.Handshake = move start) {
+        let step: tls.io.Drive = hs.advance() catch { e => fail .Tls { what: "TLS handshake failed: $e" } }
+        match move step {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => continue(move next),
+        }
+    }
+}
+
+priv fn send_plain_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { PgError } {
+    std.sys.Net.send(fd, data) catch { _ => fail .Connect { what: "socket write failed" } }
+}
+
+priv fn PgLink.dispose(move l: PgLink) needs { std.sys.Net } {
+    match move l {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Tls { stream } => stream.close(),
+        .Closed => {}
+    }
+}
+
+priv fn PgConn.put_link(mut c: PgConn, move next: PgLink) needs { std.sys.Net } {
+    let old: PgLink = std.mem.replace<PgLink>(mut c.link, move next)
+    old.dispose()
+}
+
+priv fn PgConn.write_all(mut c: PgConn, data: [u8]) needs { std.sys.Net } fails { PgError } {
+    let link: PgLink = std.mem.replace<PgLink>(mut c.link, .Closed)
+    match move link {
+        .Plain { fd } => {
+            let res: Result<(), PgError> = try send_plain_all(fd, data)
+            c.put_link(.Plain { fd: move fd })
+            res?
+        }
+        .Tls { stream } => {
+            let (s2, flow) = stream.write(data)
+            match flow {
+                .Moved { .. } => {
+                    let fl = s2.flush()
+                    c.put_link(.Tls { stream: move s2 })
+                    if fl is .Failed { .. } { fail .Tls { what: "TLS flush failed" } }
+                }
+                _ => {
+                    c.put_link(.Tls { stream: move s2 })
+                    fail .Tls { what: "TLS write failed" }
+                }
+            }
+        }
+        .Closed => fail .Connect { what: "connection is closed" },
+    }
+}
+
+/// Ensures at least `need` unread bytes are buffered in `c.rx[c.rx_at..]`.
+priv fn PgConn.fill(mut c: PgConn, need: u64) needs { std.sys.Net } fails { PgError } {
+    if c.rx.len() - c.rx_at >= need { return }
+    if c.rx_at > 0 {
+        let rem: u64 = c.rx.len() - c.rx_at
+        let next: Vec<u8> = Vec.with_capacity(std.num.max(rem + need, 4096))
+        if rem > 0 { next.push_bytes(c.rx[c.rx_at..c.rx.len()]) }
+        c.rx = move next
+        c.rx_at = 0
+    }
+    while c.rx.len() - c.rx_at < need {
+        let chunk = std.bytes.Bytes.new()
+        let link: PgLink = std.mem.replace<PgLink>(mut c.link, .Closed)
+        match move link {
+            .Plain { fd } => {
+                let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut chunk, 65_536)
+                c.put_link(.Plain { fd: move fd })
+                let .Ok(n) = got else { fail .Connect { what: "socket read failed" } }
+                if n == 0 { fail .Protocol { what: "unexpected EOF from PostgreSQL server" } }
+            }
+            .Tls { stream } => {
+                let (s2, flow) = stream.read(mut chunk)
+                c.put_link(.Tls { stream: move s2 })
+                match flow {
+                    .Moved { .. } => {}
+                    .Ended => fail .Protocol { what: "unexpected TLS EOF from PostgreSQL server" },
+                    _ => fail .Tls { what: "TLS read failed" },
+                }
+            }
+            .Closed => fail .Connect { what: "connection is closed" },
+        }
+        c.rx.push_bytes(chunk.view_of())
+    }
+}
+
+/// Reads one PostgreSQL backend message `(tag, body_bytes)`.
+priv fn PgConn.read_msg(mut c: PgConn) -> (u8, Vec<u8>) needs { std.sys.Net } fails { PgError } {
+    c.fill(5)?
+    let tag: u8 = c.rx[c.rx_at]
+    let len: u32 = be_u32(c.rx, c.rx_at + 1)
+    if len < 4 { fail .Protocol { what: "invalid PostgreSQL message length $len" } }
+    let body_len: u64 = len.to_u64() - 4
+    c.rx_at += 5
+    if body_len == 0 { return (tag, []) }
+    c.fill(body_len)?
+    let body: Vec<u8> = c.rx[c.rx_at..c.rx_at + body_len].to_vec()
+    c.rx_at += body_len
+    (tag, move body)
+}
+
+// ---- Startup & Authentication ----
+
+priv fn pg_startup(mut c: PgConn, cfg: PgConfig) needs { objstore.Host } fails { PgError } {
+    let msg: Vec<u8> = []
+    push_be_u32(mut msg, 0) // placeholder length
+    push_be_u32(mut msg, 196_608) // protocol 3.0
+    push_cstr(mut msg, "user")
+    push_cstr(mut msg, cfg.user)
+    push_cstr(mut msg, "database")
+    push_cstr(mut msg, cfg.database)
+    push_cstr(mut msg, "client_encoding")
+    push_cstr(mut msg, "UTF8")
+    push_cstr(mut msg, "DateStyle")
+    push_cstr(mut msg, "ISO, YMD")
+    push_cstr(mut msg, "TimeZone")
+    push_cstr(mut msg, "UTC")
+    if cfg.application_name.len() > 0 {
+        push_cstr(mut msg, "application_name")
+        push_cstr(mut msg, cfg.application_name)
+    }
+    msg.push(0)
+    patch_be_u32(mut msg, 0, msg.len().to_u32())
+    c.write_all(msg)?
+
+    let scram_nonce: str = ""
+    let scram_first_bare: str = ""
+    let scram_expected_sig: Vec<u8> = []
+    loop {
+        let (tag, body) = c.read_msg()?
+        match tag {
+            'R' => {
+                if body.len() < 4 { fail .Protocol { what: "truncated Authentication message" } }
+                let code: u32 = be_u32(body, 0)
+                match code {
+                    0 => {} // AuthenticationOk
+                    3 => {
+                        // CleartextPassword
+                        let pw: Vec<u8> = []
+                        push_cstr(mut pw, cfg.password)
+                        c.send_msg('p', pw)?
+                    }
+                    5 => {
+                        // MD5Password
+                        if body.len() < 8 { fail .Protocol { what: "truncated MD5 salt" } }
+                        let inner_in: Vec<u8> = std.bytes.of_str(cfg.password)
+                        inner_in.push_bytes(std.bytes.of_str(cfg.user))
+                        let inner_hex: str = md5_hex(inner_in)
+                        let outer_in: Vec<u8> = std.bytes.of_str(inner_hex)
+                        outer_in.push_bytes(body[4..8])
+                        let resp: str = "md5${md5_hex(outer_in)}"
+                        let pw: Vec<u8> = []
+                        push_cstr(mut pw, resp)
+                        c.send_msg('p', pw)?
+                    }
+                    10 => {
+                        // AuthenticationSASL
+                        let mechs: Vec<str> = parse_cstr_list(body[4..body.len()])
+                        if !mechs.contains("SCRAM-SHA-256") {
+                            fail .Auth { what: "server SASL mechanisms do not include SCRAM-SHA-256" }
+                        }
+                        let raw_nonce: Vec<u8> = std.sys.Random.bytes(18) catch { _ => fail .Auth { what: "randomness failed" } }
+                        scram_nonce = std.enc.base64_str(raw_nonce, .Standard)
+                        scram_first_bare = "n=,r=$scram_nonce"
+                        let client_first: str = "n,,$scram_first_bare"
+                        let cf_bytes: [u8] = client_first
+                        let payload: Vec<u8> = []
+                        push_cstr(mut payload, "SCRAM-SHA-256")
+                        push_be_u32(mut payload, cf_bytes.len().to_u32())
+                        payload.push_bytes(cf_bytes)
+                        c.send_msg('p', payload)?
+                    }
+                    11 => {
+                        // AuthenticationSASLContinue
+                        let server_first: str = std.text.from_utf8_slice(body[4..body.len()]) catch { _ => fail .Auth { what: "non-UTF8 SCRAM server-first" } }
+                        let (client_final, expected_sig, learned) = scram_step2(ScramChallenge {
+                            password: cfg.password.clone(),
+                            client_nonce: scram_nonce.clone(),
+                            client_first_bare: scram_first_bare.clone(),
+                            server_first: move server_first,
+                            cached: c.scram_cache.clone(),
+                        })?
+                        c.scram_cache = .Some(move learned)
+                        scram_expected_sig = move expected_sig
+                        c.send_msg('p', std.bytes.of_str(client_final))?
+                    }
+                    12 => {
+                        // AuthenticationSASLFinal
+                        let server_final: str = std.text.from_utf8_slice(body[4..body.len()]) catch { _ => fail .Auth { what: "non-UTF8 SCRAM server-final" } }
+                        scram_verify_final(server_final, scram_expected_sig)?
+                    }
+                    _ => fail .Auth { what: "unsupported PostgreSQL authentication type $code" },
+                }
+            }
+            'S' | 'K' | 'N' => {} // ParameterStatus, BackendKeyData, NoticeResponse
+            'E' => fail parse_pg_error(body),
+            'Z' => break, // ReadyForQuery
+            _ => {}
+        }
+    }
+}
+
+priv fn PgConn.send_msg(mut c: PgConn, tag: u8, body: [u8]) needs { std.sys.Net } fails { PgError } {
+    let out: Vec<u8> = Vec.with_capacity(5 + body.len())
+    out.push(tag)
+    push_be_u32(mut out, (body.len() + 4).to_u32())
+    out.push_bytes(body)
+    c.write_all(out)?
+}
+
+// ---- Query execution ----
+
+/// Executes one or more semicolon-separated SQL queries in a single round trip.
+pub fn PgConn.query_multi(mut c: PgConn, sql: str) -> Vec<PgResult> needs { std.sys.Net } fails { PgError } {
+    let payload: Vec<u8> = []
+    push_cstr(mut payload, sql)
+    c.send_msg('Q', payload)?
+
+    let results: Vec<PgResult> = []
+    let cur = PgResult {}
+    let has_cur: bool = false
+    let first_err: Option<PgError> = .None
+    loop {
+        let (tag, body) = c.read_msg()?
+        match tag {
+            'T' => {
+                // RowDescription
+                cur = PgResult { columns: parse_row_desc(body)?, rows: [] }
+                has_cur = true
+            }
+            'D' => {
+                // DataRow
+                cur.rows.push(parse_data_row(body)?)
+                has_cur = true
+            }
+            'C' | 'I' => {
+                // CommandComplete / EmptyQueryResponse
+                if has_cur {
+                    results.push(std.mem.replace<PgResult>(mut cur, PgResult {}))
+                    has_cur = false
+                }
+            }
+            'E' => {
+                if first_err is .None { first_err = .Some(parse_pg_error(body)) }
+            }
+            'Z' => break, // ReadyForQuery
+            _ => {}
+        }
+    }
+    if first_err is .Some(e) { fail e }
+    if has_cur { results.push(move cur) }
+    results
+}
+
+/// Executes a single SQL query and returns its result set.
+pub fn PgConn.query(mut c: PgConn, sql: str) -> PgResult needs { std.sys.Net } fails { PgError } {
+    let all: Vec<PgResult> = c.query_multi(sql)?
+    if all.len() == 0 { return PgResult {} }
+    all[0].clone()
+}
+
+priv fn parse_row_desc(body: [u8]) -> Vec<str> fails { PgError } {
+    if body.len() < 2 { fail .Protocol { what: "truncated RowDescription" } }
+    let count: u64 = be_u16(body, 0)
+    let cols: Vec<str> = Vec.with_capacity(count)
+    let at: u64 = 2
+    for _ in 0..count {
+        let start: u64 = at
+        while at < body.len() && body[at] != 0 { at += 1 }
+        if at >= body.len() { fail .Protocol { what: "unterminated column name in RowDescription" } }
+        cols.push(std.text.from_utf8_lossy(body[start..at]))
+        at += 1 + 18 // NUL + 18 bytes of field metadata
+        if at > body.len() { fail .Protocol { what: "truncated field metadata in RowDescription" } }
+    }
+    cols
+}
+
+priv fn parse_data_row(body: [u8]) -> Vec<Option<str>> fails { PgError } {
+    if body.len() < 2 { fail .Protocol { what: "truncated DataRow" } }
+    let count: u64 = be_u16(body, 0)
+    let row: Vec<Option<str>> = Vec.with_capacity(count)
+    let at: u64 = 2
+    for _ in 0..count {
+        if at + 4 > body.len() { fail .Protocol { what: "truncated column length in DataRow" } }
+        let raw_len: i32 = be_u32(body, at).to_i32()
+        at += 4
+        if raw_len < 0 {
+            row.push(.None)
+        } else {
+            let n: u64 = raw_len.to_u64()
+            if at + n > body.len() { fail .Protocol { what: "truncated column value in DataRow" } }
+            row.push(.Some(std.text.from_utf8_lossy(body[at..at + n])))
+            at += n
+        }
+    }
+    row
+}
+
+priv fn parse_pg_error(body: [u8]) -> PgError {
+    let code: str = ""
+    let msg: str = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let field: u8 = body[at]
+        if field == 0 { break }
+        at += 1
+        let start: u64 = at
+        while at < body.len() && body[at] != 0 { at += 1 }
+        let val: str = std.text.from_utf8_lossy(body[start..at])
+        if field == 'C' { code = move val } else if field == 'M' { msg = move val }
+        if at < body.len() { at += 1 }
+    }
+    .Server { code: move code, message: move msg }
+}
+
+// ---- SQL escaping helpers ----
+
+/// Double-quotes a PostgreSQL identifier safely.
+pub fn pg_quote_ident(name: str) -> str {
+    "\"${name.replace("\"", "\"\"")}\""
+}
+
+/// Single-quotes a PostgreSQL string literal safely.
+pub fn pg_quote_str(val: str) -> str {
+    "'${val.replace("'", "''")}'"
+}
+
+// ---- SCRAM-SHA-256 (RFC 5802 / RFC 7677) ----
+
+priv struct ScramChallenge {
+    priv password: str,
+    priv client_nonce: str,
+    priv client_first_bare: str,
+    priv server_first: str,
+    priv cached: Option<ScramCache>,
+}
+
+priv fn scram_step2(ch: ScramChallenge) -> (str, Vec<u8>, ScramCache) fails { PgError } {
+    let r_val: str = ""
+    let s_b64: str = ""
+    let iters: u64 = 0
+    for part in ch.server_first.split(",") {
+        if part.starts_with("r=") { r_val = part[2..part.len()].clone() }
+        else if part.starts_with("s=") { s_b64 = part[2..part.len()].clone() }
+        else if part.starts_with("i=") {
+            iters = std.num.parse_u64(part[2..part.len()]) catch { _ => fail .Auth { what: "invalid SCRAM iteration count" } }
+        }
+    }
+    if !r_val.starts_with(ch.client_nonce) || s_b64.len() == 0 || iters == 0 || iters > 1_000_000 {
+        fail .Auth { what: "invalid SCRAM server-first-message" }
+    }
+    let salted: [u8; 32] = match ch.cached {
+        .Some(c) if c.salt_b64 == s_b64 && c.iters == iters && c.salted.len() == 32 => {
+            let arr: [u8; 32] = [0u8; 32]
+            for k in 0..32u64 { arr[k] = c.salted[k] }
+            arr
+        }
+        _ => {
+            let salt: Vec<u8> = std.enc.base64_decode_vec(s_b64, .Standard) catch { _ => fail .Auth { what: "invalid SCRAM salt" } }
+            pbkdf2_hmac_sha256(std.bytes.of_str(ch.password), salt, iters)
+        }
+    }
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, std.bytes.of_str("Client Key"))
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let client_final_no_proof: str = "c=biws,r=$r_val"
+    let auth_msg: str = "${ch.client_first_bare},${ch.server_first},$client_final_no_proof"
+    let auth_bytes: Vec<u8> = std.bytes.of_str(auth_msg)
+    let client_sig: [u8; 32] = std.crypto.hmac_sha256(stored_key, auth_bytes)
+    let proof: Vec<u8> = [client_key[k] ^ client_sig[k] for k in 0..32u64]
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, std.bytes.of_str("Server Key"))
+    let server_sig: [u8; 32] = std.crypto.hmac_sha256(server_key, auth_bytes)
+    let proof_b64: str = std.enc.base64_str(proof, .Standard)
+    let learned = ScramCache { salt_b64: move s_b64, iters: iters, salted: salted.to_vec() }
+    ("$client_final_no_proof,p=$proof_b64", server_sig.to_vec(), move learned)
+}
+
+priv fn scram_verify_final(server_final: str, expected_sig: [u8]) fails { PgError } {
+    for part in server_final.split(",") {
+        if part.starts_with("v=") {
+            let got: Vec<u8> = std.enc.base64_decode_vec(part[2..part.len()], .Standard) catch { _ => fail .Auth { what: "invalid SCRAM server signature" } }
+            if !std.slice.eq<u8>(got, expected_sig) {
+                fail .Auth { what: "SCRAM server signature mismatch" }
+            }
+            return
+        }
+    }
+    fail .Auth { what: "missing SCRAM server signature" }
+}
+
+priv fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u64) -> [u8; 32] {
+    let first_msg: Vec<u8> = Vec.with_capacity(salt.len() + 4)
+    first_msg.push_bytes(salt)
+    first_msg.push(0)
+    first_msg.push(0)
+    first_msg.push(0)
+    first_msg.push(1)
+    let u: [u8; 32] = std.crypto.hmac_sha256(password, first_msg)
+    let out: [u8; 32] = u
+    for _ in 1..iterations {
+        u = std.crypto.hmac_sha256(password, u)
+        for k in 0..32u64 { out[k] = out[k] ^ u[k] }
+    }
+    out
+}
+
+// ---- Pure-Blood MD5 (RFC 1321) for PostgreSQL md5 auth ----
+
+priv const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+
+priv const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+]
+
+@overflow(wrap)
+pub fn md5_hex(data: [u8]) -> str {
+    let msg: Vec<u8> = data.to_vec()
+    let bit_len: u64 = data.len() * 8
+    msg.push(0x80)
+    while (msg.len() % 64) != 56 { msg.push(0) }
+    for k in 0..8u64 { msg.push(((bit_len >> (k * 8)) & 0xff).to_u8()) }
+
+    let a0: u32 = 0x67452301
+    let b0: u32 = 0xefcdab89
+    let c0: u32 = 0x98badcfe
+    let d0: u32 = 0x10325476
+    let chunk: u64 = 0
+    while chunk < msg.len() {
+        let m: [u32; 16] = [0; 16]
+        for j in 0..16u64 { m[j] = std.bytes.load_u32_le(msg, chunk + j * 4) }
+        let (a, b, c, d): (u32, u32, u32, u32) = (a0, b0, c0, d0)
+        for i in 0..64u64 {
+            let (f, g): (u32, u64) = if i < 16 {
+                ((b & c) | ((~b) & d), i)
+            } else if i < 32 {
+                ((d & b) | ((~d) & c), (5 * i + 1) % 16)
+            } else if i < 48 {
+                (b ^ c ^ d, (3 * i + 5) % 16)
+            } else {
+                (c ^ (b | (~d)), (7 * i) % 16)
+            }
+            let sum: u32 = a + f + MD5_K[i] + m[g]
+            let s: u32 = MD5_S[i]
+            let rot: u32 = (sum << s) | (sum >> (32 - s))
+            a = d
+            d = c
+            c = b
+            b = b + rot
+        }
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += d
+        chunk += 64
+    }
+    let out: Vec<u8> = []
+    for w in [a0, b0, c0, d0] {
+        for k in 0..4u32 { out.push(((w >> (k * 8)) & 0xff).to_u8()) }
+    }
+    objstore.hex(out)
+}
+
+// ---- Wire encoding helpers ----
+
+priv fn push_be_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+priv fn patch_be_u32(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = ((v >> 24) & 0xff).to_u8()
+    out[at + 1] = ((v >> 16) & 0xff).to_u8()
+    out[at + 2] = ((v >> 8) & 0xff).to_u8()
+    out[at + 3] = (v & 0xff).to_u8()
+}
+
+priv fn push_cstr(mut out: Vec<u8>, s: str) {
+    out.push_bytes(std.bytes.of_str(s))
+    out.push(0)
+}
+
+priv fn parse_cstr_list(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let start: u64 = at
+        while at < b.len() && b[at] != 0 { at += 1 }
+        if at == start { break }
+        out.push(std.text.from_utf8_lossy(b[start..at]))
+        if at < b.len() { at += 1 }
+    }
+    out
+}
