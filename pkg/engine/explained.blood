@@ -49,7 +49,7 @@ priv fn plan_told(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool)
         .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } => {
             let (p, _): (Prepared, u64) = prepare_change(j, s, mut lake, pool)?
             let (word, name): (str, Vec<str>) = match s {
-                .Insert { name, .. } => ("insert into", name.clone()),
+                .Insert { name, overwrite, .. } => (if overwrite { "insert overwrite" } else { "insert into" }, name.clone()),
                 .Delete { name, .. } => ("delete from", name.clone()),
                 .Update { name, .. } => ("update", name.clone()),
                 _ => ("merge into", target_of(s)?),

@@ -355,12 +355,13 @@ priv fn change_rows(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Poo
 
 /// Carries out an INSERT, DELETE, UPDATE or MERGE without trigger wrapping (called after triggers are checked or inside the trigger turn).
 priv fn change_rows_bare(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool, capture: Capture = Capture {}, opened: Option<ledger.Open> = .None) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if s is .Insert { name, columns, by_name, query, .. } {
+    if s is .Insert { name, columns, by_name, query, overwrite, .. } {
         let o: ledger.Open = if opened is .Some(have) { have.clone() } else { open_rows(name, mut lake, pool)? }
         if lake.turn is .None && changes_keys(s, o.table) {
             let a: Answer = change_keyed(j, s, o, mut lake, pool)?
             return Done { count: 0, rows: [move a] }
         }
+        if overwrite { return overwrite_rows(j, name, columns, by_name, query, mut lake, pool, capture.new, .Some(o))? }
         return fill(j, mut o, name, columns, by_name, query, mut lake, pool, capture.new)?
     }
     let keyed: Option<ledger.Open> = .None

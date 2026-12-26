@@ -9,7 +9,7 @@ Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET (
 | Append rows | [`INSERT`](#loading-data), or `COPY table FROM 'files.parquet'` |
 | Modify or remove rows | [`UPDATE`, `DELETE`](#update-delete-merge-and-truncate) |
 | Upsert or sync by key | [`MERGE`](#upserts-with-merge) |
-| Replace part of a table | [`DELETE` and `INSERT` in a transaction](#replacing-a-partition) |
+| Replace a table or partitions | [`INSERT OVERWRITE`](#overwriting-data), or [`DELETE` and `INSERT` in a transaction](#replacing-a-partition) |
 | Delete all rows | `TRUNCATE` |
 | Rebuild a table from a query | `CREATE OR REPLACE TABLE ... AS` |
 | Change columns or partitioning (metadata only) | [`ALTER TABLE`](#schema-and-partition-evolution) |
@@ -23,6 +23,7 @@ An Iceberg table is a set of immutable files. Each commit writes a new metadata 
 | Statement | Data files | Delete files | Snapshot operation |
 |---|---|---|---|
 | `INSERT`, `COPY ... FROM` | Adds files | | `append` |
+| `INSERT OVERWRITE` | Drops replaced files, adds new ones | Drops those that only apply to replaced files | `overwrite` |
 | `DELETE` | Drops files whose rows are all deleted | Marks the other deleted rows | `delete` |
 | `UPDATE`, `MERGE` | Adds files with the new row versions | Marks the old row versions | `overwrite` |
 | `rewrite_data_files` | Replaces files, applying deletes | Drops those that no longer apply | `replace` |
@@ -301,6 +302,24 @@ COMMIT;
 
 If the filter covers whole partitions, the `DELETE` drops their files from the metadata without reading them.
 
+### Overwriting data
+
+`INSERT OVERWRITE` atomically replaces rows in one `overwrite` snapshot, preserving table UUID, schema, partition spec, properties, and snapshot history for time travel:
+
+```sql
+INSERT OVERWRITE sales.regions SELECT region, count(*) FROM sales.orders GROUP BY region;
+
+SET iceberg_partition_overwrite_mode = 'dynamic';
+INSERT OVERWRITE TABLE sales.orders BY NAME SELECT * FROM staging.orders_february;
+```
+
+- **Syntax**: `INSERT OVERWRITE [INTO | TABLE] name [(columns)] [BY NAME | BY POSITION] query [RETURNING ...]`, with optional leading `WITH`, in prepared statements, on branches (`t.branch_dev`), and in `EXPLAIN`. `OVERWRITE` is not a reserved keyword. `ON CONFLICT`, `OR REPLACE`, `OR IGNORE`, `DEFAULT VALUES`, and `PARTITION (...)` clauses are refused.
+- **Overwrite mode (`iceberg_partition_overwrite_mode`)**:
+  - `static` (default) replaces every live data and delete file in the table. An empty query leaves an empty table.
+  - `dynamic` replaces only the partitions of the current default spec that receive at least one row (an unpartitioned table is treated as one partition), dropping delete files that only apply to the replaced files. An empty query changes nothing. If live data files of an older partition spec remain, the statement fails until `CALL rewrite_data_files(...)` moves them to the current spec.
+- **Self-reads and concurrency**: A query reading the target table sees the snapshot before the overwrite; old files remain in storage. Commits are pinned to the snapshot read and retry from the new snapshot on conflict.
+- **Constraints and triggers**: `NOT NULL`, `CHECK`, defaults, and generated columns work as in `INSERT`; `PRIMARY KEY` and `UNIQUE` are checked among new rows and surviving rows. `INSERT` triggers fire; tables with `DELETE` triggers are refused.
+
 ## Concurrent writers
 
 Any number of sessions and engines can write to a table at once. A commit succeeds only if the table hasn't changed since the statement read it; otherwise iceblood checks what changed:
@@ -345,7 +364,7 @@ COMMIT;
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
-Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
+Transactions support `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
 
 > [!NOTE]
 > Apache Polaris 1.7 can't create a table and change others in one commit. A transaction that only creates and fills one table works.
