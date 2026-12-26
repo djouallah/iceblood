@@ -121,6 +121,14 @@ runs:
         grep -Eq 'sdk (2[6-9]|[3-9][0-9])' build.txt
         rm build.txt
 
+    - name: Check notebook layout and editing without a window
+      if: ${{ !cancelled() && runner.os == 'macOS' }}
+      shell: bash
+      run: |
+        cd target/notebook
+        unset BLOOD_DB
+        blood test apps/notebook
+
     - name: Open the notebook window
       if: ${{ !cancelled() && runner.os == 'macOS' }}
       shell: bash

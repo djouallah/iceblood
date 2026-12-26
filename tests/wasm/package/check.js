@@ -24,6 +24,9 @@ async function connected(options, work) {
 }
 
 const checks = {
+  // Run once before any other connection. Include worker startup, loading, compilation and decoding.
+  firstQuery: () => connected({}, async (c) => same(await one(c, 'SELECT 42::int'), [42])),
+
   types: () =>
     connected({}, async (c) => {
       same(

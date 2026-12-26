@@ -298,6 +298,14 @@ export class Host {
   waitHere(ms) {
     const next = this.connections.find((c) => c?.asked)
     if (next) return next.ask()
+    if (!(ms > 0)) return
+    // A synchronous worker cannot run a timer while the module is on the stack. Isolated pages
+    // allow this worker to park instead of polling the clock during retry backoff.
+    if (typeof SharedArrayBuffer === 'function' && typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
+      this.timerWord ??= new Int32Array(new SharedArrayBuffer(4))
+      Atomics.wait(this.timerWord, 0, 0, ms)
+      return
+    }
     const end = performance.now() + ms
     while (performance.now() < end);
   }

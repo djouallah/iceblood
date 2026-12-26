@@ -1,0 +1,64 @@
+name: Browser
+
+on:
+  pull_request:
+    paths:
+      - apps/web/**
+      - apps/notebook/**
+      - pkg/notebook/**
+      - pkg/desk/**
+      - pkg/results/**
+      - node/src/**
+      - wasm/**
+      - tests/wasm/**
+      - tests/notebook/**
+      - workspace.blood
+      - package.lock
+      - .github/actions/blood/**
+      - .github/workflows/browser.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    name: WebAssembly engine and notebook
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CHROMIUM: /usr/bin/google-chrome
+      BLOOD_WASM_LD: /usr/bin/wasm-ld-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - name: Install the WebAssembly linker and browser test dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends lld-18
+          grep -E '^(duckdb==|duckdb-core-ext-tpch==|pyiceberg|playwright$)' tests/requirements.txt > "$RUNNER_TEMP/browser.txt"
+          python -m pip install -q -r "$RUNNER_TEMP/browser.txt"
+      - name: Build one engine for the package and notebook
+        run: |
+          tests/wasm/all.sh --no-check
+          node wasm/build.mjs apps/web/js/iceblood.wasm browser-package
+          ICEBLOOD_WASM="$PWD/apps/web/js/iceblood.wasm" apps/notebook/web/build.sh dist/demo
+          python tests/wasm/sizes.py dist/demo/iceblood.wasm dist/demo/window.wasm
+      - name: Query with the published package layout
+        run: python tests/wasm/package.py browser-package/iceblood-wasm-*.tgz
+      - name: Check remote and local reads with and without JSPI
+        run: |
+          python tests/wasm/make.py h0_01
+          python tests/wasm/features.py apps/web/js/iceblood.wasm h0_01
+      - name: Check the notebook window and retained results
+        run: python tests/notebook/page.py dist/demo
