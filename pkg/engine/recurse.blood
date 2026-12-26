@@ -71,8 +71,12 @@ priv fn turn_values(mut r: Runner, c: Cycle, shared: Vec<Plan>, known: Vec<exec.
         r.shared[c.shared[i]] = shared[i].clone()
     }
     let values: Vec<exec.Ex> = known.clone()
-    for k in c.params { values[k] = param_value(mut r, k, values, c.shared, pool)? }
-    fill_shared(mut r, c.shared, values)?
+    for k in c.params {
+        let query: Plan = r.params[k].plan.with_params(values)?
+        fill_shared(mut r.shared, r.made, c.shared, values)?
+        values[k] = param_value(mut r, k, query, pool)?
+    }
+    fill_shared(mut r.shared, r.made, c.shared, values)?
     // For recursive queries inside the step.
     if c.within.len() > 0 { r.values = values.clone() }
     values

@@ -386,52 +386,90 @@ pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
 
 /// `p` with the values of scalar subqueries put in, and what that makes constant folded.
 pub fn Plan.with_params(p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Error } {
-    let below: Vec<Plan> = []
-    for i in p.inputs() { below.push(i.with_params(values)?) }
-    let q: Plan = p.over(below)
-    match q {
-        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => q.clone(),
-        .Scan { table, ids, fields, filter, extra } => Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: filled(filter, values, true)?, extra: extra.clone() },
-        .Filter { input, all } => Plan.Filter { input: input.clone(), all: filled(all, values, true)? },
-        .Cut { input, keys, limit, offset, percent } => settled_cut(input, keys, refold(limit.with_params(values))?, refold(offset.with_params(values))?, percent)?,
+    substitute(p.clone(), values)?
+}
+
+/// Rebuild each operator once, taking its children with it. Even an empty set of parameters can settle a limit.
+priv fn substitute(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Error } {
+    match move p {
+        .One => .One,
+        .Shared { query, ids, from } => .Shared { query: query, ids: move ids, from: move from },
+        .Stored { table, ids, keys } => .Stored { table: table, ids: move ids, keys: move keys },
+        .Rows { ids, rows } => .Rows { ids: move ids, rows: move rows },
+        .Held { table, ids, fields } => .Held { table: table, ids: move ids, fields: move fields },
+        .Scan { table, ids, fields, filter, extra } => .Scan { table: table, ids: move ids, fields: move fields, filter: filled(filter, values, true)?, extra: move extra },
+        .Filter { input, all } => .Filter { input: substitute(move input, values)?, all: filled(all, values, true)? },
+        .Sort { input, keys, limit, offset } => .Sort { input: substitute(move input, values)?, keys: move keys, limit: limit, offset: offset },
+        .Cut { input, keys, limit, offset, percent } => {
+            let below: Plan = substitute(move input, values)?
+            settled_cut(move below, move keys, refold(limit.with_params(values))?, refold(offset.with_params(values))?, percent)?
+        }
+        .Window { input, calls } => .Window { input: substitute(move input, values)?, calls: move calls },
+        .Secure { name, input } => .Secure { name: move name, input: substitute(move input, values)? },
         .Match { input, spec } => {
-            let m: exec.Matching = spec.clone()
-            for i in 0..m.tests.len() { m.tests[i] = filled(spec.tests[i], values)? }
-            for i in 0..m.later.len() { m.later[i] = filled(spec.later[i], values)? }
-            Plan.Match { input: input.clone(), spec: move m }
+            let below: Plan = substitute(move input, values)?
+            for all in mut spec.tests { all = filled(all, values)? }
+            for all in mut spec.later { all = filled(all, values)? }
+            .Match { input: move below, spec: move spec }
         }
         .Unnest { input, lists, ids, place, keep } => {
-            let out: Vec<exec.Ex> = []
-            for e in lists { out.push(refold(e.with_params(values))?) }
-            Plan.Unnest { input: input.clone(), lists: move out, ids: ids.clone(), place: place, keep: keep }
+            let below: Plan = substitute(move input, values)?
+            for e in mut lists { e = refold(e.with_params(values))? }
+            .Unnest { input: move below, lists: move lists, ids: move ids, place: place, keep: keep }
         }
         .Project { input, items } => {
-            let out: Vec<(u64, exec.Ex)> = []
-            for (id, e) in items { out.push((id, refold(e.with_params(values))?)) }
-            Plan.Project { input: input.clone(), items: move out }
+            let below: Plan = substitute(move input, values)?
+            for item in mut items { item.1 = refold(item.1.with_params(values))? }
+            .Project { input: move below, items: move items }
         }
         .Join { left, right, join } => {
-            let j: JoinInfo = join.clone()
-            j.on = filled(join.on, values)?
-            Plan.Join { left: left.clone(), right: right.clone(), join: move j }
+            let a: Plan = substitute(move left, values)?
+            let b: Plan = substitute(move right, values)?
+            join.on = filled(join.on, values)?
+            .Join { left: move a, right: move b, join: move join }
         }
+        .Set { kind, left, right, ids, left_ids, right_ids } => .Set {
+            kind: kind, left: substitute(move left, values)?, right: substitute(move right, values)?,
+            ids: move ids, left_ids: move left_ids, right_ids: move right_ids,
+        },
         .Region { inner } => {
-            let r: Region = inner.clone()
-            r.all = filled(inner.all, values, true)?
-            if r.all != inner.all { push_equal(mut r) }
-            for i in 0..r.hung.len() { r.hung[i].join.on = filled(inner.hung[i].join.on, values)? }
-            Plan.Region { inner: move r }
+            for part in mut inner.parts { substitute_in(mut part, values)? }
+            for h in mut inner.hung { substitute_in(mut h.plan, values)? }
+            let all: Vec<exec.Ex> = filled(inner.all, values, true)?
+            let changed: bool = all != inner.all
+            inner.all = move all
+            if changed { push_equal(mut inner) }
+            for h in mut inner.hung { h.join.on = filled(h.join.on, values)? }
+            .Region { inner: move inner }
         }
         .Aggregate { input, agg } => {
-            let a: AggInfo = agg.clone()
-            for i in 0..a.keys.len() { a.keys[i].1 = refold(agg.keys[i].1.with_params(values))? }
-            for i in 0..a.aggs.len() {
-                a.aggs[i].filter = filled(agg.aggs[i].filter, values)?
-                for k in 0..a.aggs[i].arg.len() { a.aggs[i].arg[k] = refold(agg.aggs[i].arg[k].with_params(values))? }
+            let below: Plan = substitute(move input, values)?
+            for key in mut agg.keys { key.1 = refold(key.1.with_params(values))? }
+            for a in mut agg.aggs {
+                a.filter = filled(a.filter, values)?
+                for e in mut a.arg { e = refold(e.with_params(values))? }
             }
-            Plan.Aggregate { input: input.clone(), agg: move a }
+            .Aggregate { input: move below, agg: move agg }
+        }
+        .Recurse { base, step, ids, step_ids, cycle } => {
+            let first: Plan = substitute(move base, values)?
+            let next: Plan = substitute(move step, values)?
+            if std.mem.take(mut cycle.keyed) is .Some(boxed) {
+                let k: Keyed = boxed.take()
+                substitute_in(mut k.fold, values)?
+                substitute_in(mut k.merge, values)?
+                boxed.set(move k)
+                cycle.keyed = .Some(move boxed)
+            }
+            for q in mut cycle.unseen { substitute_in(mut q, values)? }
+            .Recurse { base: move first, step: move next, ids: move ids, step_ids: move step_ids, cycle: move cycle }
         }
     }
+}
+
+priv fn substitute_in(mut p: Plan, values: Vec<exec.Ex>) fails { exec.Error } {
+    let old: Plan = std.mem.replace<Plan>(mut p, .One)
+    p = substitute(move old, values)?
 }
 
 /// Filters each part of `r` by the equalities that make columns of its own equal. The joins only see to those between parts, as

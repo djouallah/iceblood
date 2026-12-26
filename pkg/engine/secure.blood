@@ -36,7 +36,7 @@ priv fn lower_secure(mut r: Runner, p: Plan, pool: objstore.Pool) -> Pipe
 }
 
 /// Evaluates scalar subquery `k` hidden inside a secure view without recording its profile, scans, or stats.
-priv fn param_value_hidden(mut r: Runner, k: u64, values: Vec<exec.Ex>, shared: Vec<u64>, pool: objstore.Pool) -> exec.Ex
+priv fn param_value_hidden(mut r: Runner, k: u64, plan: Plan, pool: objstore.Pool) -> exec.Ex
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let first: u64 = r.profile.len()
@@ -46,7 +46,7 @@ priv fn param_value_hidden(mut r: Runner, k: u64, values: Vec<exec.Ex>, shared: 
     let known: Map<u64, tabular.ColumnStats> = std.mem.replace(mut r.known, Map.new())
     let kept: Vec<Kept> = std.mem.replace(mut r.kept, [])
     let twins: Vec<Twin> = std.mem.replace(mut r.twins, [])
-    let ran: Result<exec.Ex, exec.Error> = try param_value(mut r, k, values, shared, pool)
+    let ran: Result<exec.Ex, exec.Error> = try param_value(mut r, k, plan, pool)
     r.within = outer
     r.known = move known
     r.kept = move kept
