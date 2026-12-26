@@ -9,15 +9,28 @@ namespace engine
 /// The name of those tables in the session's list, which nobody can write. Queries read them by their places.
 priv const STEP_TABLE: str = "\0with"
 
+/// The statement must finish the transaction it starts. A caller's transaction stays open.
+priv linear struct StepTransaction { priv owned: bool }
+
+priv fn step_transaction(mut lake: Lake) -> StepTransaction needs { objstore.Host } fails { Error } {
+    let owned = !lake.in_turn()
+    if owned { lake.begin(false)? }
+    StepTransaction { owned: owned }
+}
+
+priv fn StepTransaction.finish(move t: StepTransaction, mut lake: Lake, pool: objstore.Pool, commit: bool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let StepTransaction { owned } = move t
+    if owned { lake.end(commit, pool)? }
+}
+
 /// Carries out `steps`, and then `of`, which reads their answers.
 priv fn run_steps(j: Job, steps: Vec<sql.Step>, of: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if steps.all(|s: sql.Step| -> bool { s.of is .Copy { .. } }) && of is .Query { .. } | .Copy { .. } { return take_steps(j, steps, of, mut lake, pool)? }
-    let own: bool = lake.turn is .None
-    if own { lake.begin(false)? }
+    let turn = step_transaction(mut lake)?
     let done: Result<Answer, Error> = try take_steps(j, steps, of, mut lake, pool)
     let cleared: Result<(), Error> = try drop_step_tables(mut lake, pool)
     // An implicit transaction belongs to this statement through cleanup. Keep the first error even if rollback fails.
-    let ended: Result<(), Error> = if own { try lake.end(done is .Ok(_) && cleared is .Ok(_), pool) } else { .Ok(()) }
+    let ended: Result<(), Error> = try turn.finish(mut lake, pool, done is .Ok(_) && cleared is .Ok(_))
     let a: Answer = (move done)?
     errdefer a.close()
     cleared?
