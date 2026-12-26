@@ -391,10 +391,11 @@ test "what is on its way takes as long as the link needs for it" {
 }
 
 test "names are read out of a listing" {
-    let page: str = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>a&amp;lt;b</NextContinuationToken><Contents><Key>t/metadata/v1.metadata.json</Key></Contents><Contents><Key>t/metadata/&lt;x&gt; &amp;.avro</Key></Contents></ListBucketResult>"
-    assert [plain_xml(k) for k in between(page, "<Key>", "</Key>")] == ["t/metadata/v1.metadata.json", "t/metadata/<x> &.avro"]
-    assert plain_xml(between(page, "<NextContinuationToken>", "</NextContinuationToken>")[0]) == "a&lt;b"
-    assert between("", "<Key>", "</Key>").len() == 0
+    let page: str = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>a&amp;lt;b</NextContinuationToken><Contents><Key>t/metadata/v1.metadata.json</Key><Size>1</Size></Contents><Contents><Key>t/metadata/&lt;x&gt; &amp;.avro</Key><Size>2</Size></Contents></ListBucketResult>"
+    let got = listing_page(page, false, "s3://b/t", "")?
+    assert [f.url.clone() for f in got.files] == ["t/metadata/v1.metadata.json", "t/metadata/<x> &.avro"]
+    assert got.next == "a&lt;b"
+    assert (try listing_xml("", false)).is_err()
 }
 
 test "a lease is renewed ahead of its end, and not too often" {

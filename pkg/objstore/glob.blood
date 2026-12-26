@@ -298,9 +298,9 @@ fn Pool.globs_on(p: Pool, beside: bool, patterns: Vec<str>) -> Vec<Vec<Found>> n
             let parts: view Vec<str> = all[e.of]
             let azure: bool = shelves[e.of].azure
             if got[i].status != 200 { fail .Http { url: "${roots[e.of]}${e.prefix}", status: got[i].status } }
-            let page: str = std.text.from_utf8_lossy(got[i].body)
-            let next: str = shelves[e.of].rest(page)
-            let found: Vec<Found> = files_in(page, azure)
+            let page = listing_page(got[i].body, azure, patterns[e.of], e.from)?
+            let next: str = move page.next
+            let found: Vec<Found> = move page.files
             let hits: Vec<Found> = [f.clone() for f in found if path_matches(parts, 0, f.url.split("/"), 0)]
             if e.how == .First && next.len() > 0 && e.may_spread && e.level + 1 < parts.len() && spreads(found, hits.len(), e.prefix) {
                 waiting.push(Errand { of: e.of, prefix: e.prefix.clone(), level: e.level, how: .Level, from: "", may_spread: false })
@@ -309,9 +309,7 @@ fn Pool.globs_on(p: Pool, beside: bool, patterns: Vec<str>) -> Vec<Vec<Found>> n
             if next.len() > 0 { waiting.push(Errand { of: e.of, prefix: e.prefix.clone(), level: e.level, how: if e.how == .Level { .Level } else { .Flat }, from: move next, may_spread: false }) }
             for f in move hits { out[e.of].push(move f) }
             if e.how != .Level { continue }
-            for d in between(page, if azure { "<BlobPrefix>" } else { "<CommonPrefixes>" }, if azure { "</BlobPrefix>" } else { "</CommonPrefixes>" }) {
-                let dir: str = plain_xml(first_between(d, if azure { "<Name>" } else { "<Prefix>" }))
-                if !dir.ends_with("/") { continue }
+            for dir in move page.dirs {
                 if parts[e.level] == "**" {
                     waiting.push(Errand { of: e.of, prefix: move dir, level: e.level, how: .First, from: "", may_spread: false })
                     continue
