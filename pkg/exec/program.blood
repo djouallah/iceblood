@@ -210,12 +210,18 @@ pub struct JoinRun {
 
 /// Small numbers for the distinct values that some columns take in a store.
 pub struct Codes {
+    /// Branches and their ends borrow the same numbering from the context. A lone program owns its vectors.
+    priv shared: Option<u64> = .None,
     priv codes: Vec<i64>,
     /// A row with each code.
     priv rows: Vec<i64>,
     /// The store and columns whose rows they number.
     priv store: u64,
     priv cols: Vec<u64>,
+}
+
+pub fn Codes.numbering(c: Codes, cx: Context) -> view Codes from { c, cx } {
+    if c.shared is .Some(i) { cx.branch_codes[i] } else { c }
 }
 
 /// Where the value of a key column of the result comes from.
@@ -2107,7 +2113,7 @@ pub fn unfolded(p: Prog, cx: Context, keys: Vec<Vec<i64>>, was: Vec<u64>, from: 
             match p.unfold[i] {
                 .Row { k, store, col, codes } => {
                     if of != .Some((k, codes)) {
-                        if codes is .Some(q) { pick_vals(p.codes[q].rows, keys[k][at..at + n], mut rows.slice_mut(0, n)) } else { let _ = std.slice.copy_from<i64>(mut rows.slice_mut(0, n), keys[k][at..at + n]) }
+                        if codes is .Some(q) { pick_vals(p.codes[q].numbering(cx).rows, keys[k][at..at + n], mut rows.slice_mut(0, n)) } else { let _ = std.slice.copy_from<i64>(mut rows.slice_mut(0, n), keys[k][at..at + n]) }
                         of = .Some((k, codes))
                     }
                     let c: view Col = cx.stores[store].cols[col]

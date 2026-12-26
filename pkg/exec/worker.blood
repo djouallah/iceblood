@@ -979,7 +979,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 d.blame(regs[a])
             }
             .Reg(r) => { d.pick(regs[r.to_u64()], regs[a], n) }
-            .Codes(k) => { d.fetch(cx.progs[w.branch].codes[k].codes, false, [], regs[a], n, false) }
+            .Codes(k) => { d.fetch(cx.progs[w.branch].codes[k].numbering(cx).codes, false, [], regs[a], n, false) }
         },
         .Arith(op) => {
             d.arith(op, regs[a], regs[z], n)

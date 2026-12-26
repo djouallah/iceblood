@@ -87,7 +87,7 @@ priv fn together_once(mut cx: Context, groups: Vec<Vec<Pipeline>>, pool: objstor
         }
         if !ends_alike(ends[first..]) { return cx.stay_apart(why) }
     }
-    number_together(cx, mut progs, mut ends)
+    number_together(mut cx, mut progs, mut ends)
     cx.took("prepare branches", began)
     cx.progs = move progs
     cx.share_told()
@@ -95,13 +95,14 @@ priv fn together_once(mut cx: Context, groups: Vec<Vec<Pipeline>>, pool: objstor
     let sets: DistinctSets = DistinctSets.new(cx, of)
     let r: Result<(Vec<u64>, Vec<scan.ScanStats>), Error> = try end_together(mut cx, all, lead, groups, of, from, mut ends, pool, opt, sets, outlet)
     sets.close()
+    cx.branch_codes = []
     cx.told = []
     .Some(r?)
 }
 
 /// [[Prog.number_rows]] for programs that run at once: those that group by the same columns of a store share one pass
-/// over it. Merging what workers gathered needs only the first row of each number, so `ends` get no others.
-priv fn number_together(cx: Context, mut progs: Vec<Prog>, mut ends: Vec<Prog>) needs { std.tasks.Tasks } {
+/// over it. Workers fetch the codes and their ends look up representative rows in the same table.
+priv fn number_together(mut cx: Context, mut progs: Vec<Prog>, mut ends: Vec<Prog>) needs { std.tasks.Tasks } {
     let made: Vec<Codes> = []
     for i in 0..progs.len() {
         for k in 0..progs[i].codes.len() {
@@ -112,10 +113,11 @@ priv fn number_together(cx: Context, mut progs: Vec<Prog>, mut ends: Vec<Prog>) 
                 c.number(cx)
                 made.push(move c)
             }
-            progs[i].codes[k] = made[at].clone()
-            ends[i].codes[k].rows = made[at].rows.clone()
+            progs[i].codes[k].shared = .Some(at)
+            ends[i].codes[k].shared = .Some(at)
         }
     }
+    cx.branch_codes = move made
 }
 
 /// Notes why branches run one after the other, for the profile.
@@ -193,6 +195,8 @@ priv fn end_together(mut cx: Context, all: Vec<Pipeline>, lead: Vec<u64>, groups
     if outlet is .Some(o) { cx.hand_last(mut done, o) }
     check_all(done)?
     cx.tally(done, sets)
+    // Merging only needs the representative rows.
+    for c in mut cx.branch_codes { c.codes = [] }
     let apart: Vec<Vec<Worker>> = [[] for _ in groups]
     for x in move done {
         let g: u64 = of[x.branch]
