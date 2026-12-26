@@ -63,24 +63,35 @@ test "refused spans are counted from the answer" {
     assert refused_spans("") == 0 && refused_spans([10, 0]) == 0 && refused_spans([10, 3, 8, 172, 2]) == 300 && refused_spans([10, 9, 8]) == 0 && refused_spans(std.bytes.of_str("<html>")) == 0
 }
 
+/// Choose which side of the sampling threshold the low half of the trace ID falls on.
+priv layer TraceBytes(high: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        let b: Vec<u8> = Vec.filled<u8>(n, 0)
+        if n > 8 { b[8] = high }
+        b
+    }
+}
+
 test "sampling follows the client, or the trace's number" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { TraceBytes(128) } {
         let e: Exporter = Exporter.new(Settings { url: "", sampler: .Share { of: 0.5, follow: true } }, "1")
         let from = trace.Remote { trace_id: "0af7651916cd43dd8448eb211c80319c", span_id: "b7ad6b7169203331", sampled: false }
         assert e.place(.Some(from.clone())) is .None
         from.sampled = true
         assert e.place(.Some(from.clone())) is .Some(p) && p.parent == from.span_id && p.trace_id == from.trace_id
-        let n: u64 = 0
-        for _ in 0..1000 { if e.place(.None) is .Some(_) { n += 1 } }
-        assert n > 350 && n < 650
+        assert e.place(.None) is .None
+        provide { TraceBytes(127) } {
+            assert e.place(.None) is .Some(p) && p.trace_id == "00000000000000007f00000000000000"
+        }
         e.close()
     }
 }
 
 test "spans are dropped once too many wait" {
-    provide { std.sys.Random.Live, std.sys.Clock.Live } {
+    provide { TraceBytes(1), std.sys.Clock.Fixed } {
         let e: Exporter = Exporter.new(Settings { url: "", queue: 5 }, "1")
         let p: Place = e.place(.None) ?? Place { trace_id: "", base: 0 }
+        assert p.trace_id == "00000000000000000100000000000000"
         let r = trace.Recording { spans: [trace.Span { id: 1, name: "a" }, trace.Span { id: 2, name: "b" }, trace.Span { id: 3, name: "c" }] }
         e.send(p, r)
         e.send(p, r)
