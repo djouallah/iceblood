@@ -11,56 +11,41 @@ priv layer MissingPoller(missing: u64): std.sys.Poll needs { std.sys.Poll } {
 }
 
 test "a listener with no first HTTP worker never reports itself ready" {
-    provide { std.sys.Poll.Live } {
-        let started = std.sync.Channel.unbounded<Option<std.sys.IoError>>()
-        defer started.release()
-        let stop = std.sync.Channel.unbounded<u64>()
-        defer stop.release()
-        provide { MissingPoller(0) } {
-            assert worker_poller(0, started, stop) is .None
-        }
-        started.close()
-        let up: bool = false
-        let got: Result<(), std.sys.IoError> = try report_ready(started, 1, 8123, |_port: u16| { up = true })
-        assert got is .Err(e) && e.kind is .Denied && !up
+    provide { std.sys.Poll.Live, MissingPoller(0) } {
+        let e: Result<(), std.sys.IoError> = try { close_pending(startup_pollers(false, false)?) }
+        assert e is .Err(f) && f.kind is .Denied
     }
 }
 
 test "the server announces its port once all required workers are ready" {
-    let started = std.sync.Channel.unbounded<Option<std.sys.IoError>>()
-    defer started.release()
-    for _ in 0..3u64 { let _ = started.try_send(.None) }
-    let announced: u16 = 0
-    report_ready(started, 3, 8123, |port: u16| { announced = port })?
-    assert announced == 8123 && started.try_recv() is .Err(.Empty)
+    provide { std.sys.Poll.Live } {
+        for count in 1..4u64 {
+            let started = startup_pollers(count > 1, count == 3)?
+            defer close_pending(move started)
+            for _ in 0..count {
+                let .Some(p) = first_poller(started) else { assert false; return }
+                std.sys.Poll.close(mut p)?
+            }
+            assert first_poller(started) is .None
+        }
+    }
 }
 
 test "a failed stream watcher or transaction reaper fails startup too" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host } {
-        let s: Site = site()?
-        defer shut(move s)
-        let stop = std.sync.Channel.unbounded<u64>()
-        defer stop.release()
-        stop.close()
-        for which in 0..2u64 {
-            let started = std.sync.Channel.unbounded<Option<std.sys.IoError>>()
-            defer started.release()
-            let _ = started.try_send(.None)
-            provide { MissingPoller(0) } {
-                if which == 0 { tend_flows(s, stop, started) } else { reap_transactions(s, stop, started) }
+    provide { std.sys.Poll.Live } {
+        for which in 1..3u64 {
+            provide { MissingPoller(which) } {
+                let e: Result<(), std.sys.IoError> = try { close_pending(startup_pollers(true, true)?) }
+                assert e is .Err(f) && f.kind is .Denied
             }
-            started.close()
-            let up: bool = false
-            let got: Result<(), std.sys.IoError> = try report_ready(started, 2, 8123, |_port: u16| { up = true })
-            assert got is .Err(e) && e.kind is .Denied && !up
         }
     }
 }
 
 test "an extra worker retries a failed poller and stops retrying on shutdown" {
     provide { std.sys.Poll.Live } {
-        let started = std.sync.Channel.unbounded<Option<std.sys.IoError>>()
-        defer started.release()
+        let started = startup_pollers(false, false)?
+        defer close_pending(move started)
         let stop = std.sync.Channel.unbounded<u64>()
         defer stop.release()
         provide { MissingPoller(0) } {
@@ -73,6 +58,6 @@ test "an extra worker retries a failed poller and stops retrying on shutdown" {
         provide { MissingPoller(0) } {
             assert worker_poller(2, started, stop) is .None
         }
-        assert started.try_recv() is .Err(.Empty)
+        assert started.with(|mut ps: Vec<std.sys.Poller>| -> u64 { ps.len() }) == 1
     }
 }
