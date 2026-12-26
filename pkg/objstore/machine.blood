@@ -188,7 +188,11 @@ priv const WORKER_MEMORY: u64 = 250_000_000
 priv const FEW_WORKERS: u64 = 4
 
 /// How many of `n` workers to run by default when a query may gather `memory` bytes.
-pub fn workers_within(n: u64, memory: u64) -> u64 { std.num.min(n, std.num.max(memory / WORKER_MEMORY, FEW_WORKERS)) }
+pub fn workers_within(n: u64, memory: u64) -> u64
+    ensures { count => count <= n && (n == 0 || count > 0) }
+{
+    std.num.min(n, std.num.max(memory / WORKER_MEMORY, FEW_WORKERS))
+}
 
 /// The directories below /sys/fs/cgroup of the cgroups in `mine`, the text of /proc/self/cgroup, that have controller `name`, and of those
 /// above them, each with whether it is of version 2. In a container the paths may be the host's, and then only the mounted root is there.
