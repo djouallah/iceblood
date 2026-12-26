@@ -473,7 +473,6 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/objstore` | Non-blocking HTTP/S3/GCS/Azure client, per-worker event loop, request coalescing, retries, hedging, caching, and signing |
-| `pkg/http2` | Sans-I/O HTTP/2 client framing, HPACK, and flow control (RFC 9113, RFC 7541; pure, no I/O) |
 | `pkg/tls`, `pkg/tls/io` | TLS stack from Blood 0.0.19 with bulk-read optimizations and RS256 support |
 
 ### Server, clients, and tracing
