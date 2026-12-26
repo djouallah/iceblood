@@ -21,3 +21,13 @@ python tests/file-skipping/repeat.py ./iceblood [--questions N] [--seed N]
 Asks random questions of two small tables with many manifests, nulls, a later column and deletes, three times each in one process:
 first manifests are read as they are, then in the packed form that the cache keeps. What is skipped and the answers must be the same
 each time, and the same as without skipping and counting from metadata. 300 questions take about 15 seconds.
+
+```sh
+python tests/file-skipping/ends_told.py ./iceblood [SEED [ROUNDS]]
+```
+
+Writes random Iceberg tables with PyIceberg and with iceblood covering all types that metadata bounds may answer, types and shapes
+that must fall back (strings differing past 16 bytes, binaries, UUIDs, floats with NaN, booleans, wide decimals, nested fields,
+`none` and `counts` metrics, added columns, filters, and deletes removing the greatest row), all-null files, empty tables, widened
+columns, and time travel. Compares every column's `MIN` and `MAX` against DuckDB/PyArrow and `--without counts`, deleting data files
+for every case that must answer from metadata alone.
