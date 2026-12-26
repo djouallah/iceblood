@@ -549,3 +549,10 @@ test "a program knows its own path on Linux and macOS" {
         assert own_path() is .Some(p) && p.starts_with("/") && std.sys.Fs.exists(p)?
     }
 }
+
+test "signed paths preserve only literal slashes and unreserved bytes" {
+    assert encode_key("/é//a+b:c@!/%/") == "/%C3%A9//a%2Bb%3Ac%40%21/%25/"
+    assert encode_part("/é//a+b:c@!/%/") == "%2F%C3%A9%2F%2Fa%2Bb%3Ac%40%21%2F%25%2F"
+    assert encode_part("AZaz09-_.~") == "AZaz09-_.~"
+    assert decode_part("a+b%2F%3") == "a+b/%3"
+}

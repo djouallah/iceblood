@@ -310,28 +310,26 @@ fn StoreConfig.trust_file(mut c: StoreConfig, path: str) needs { std.sys.Fs } fa
     if !c.ca_pem.contains("-----BEGIN CERTIFICATE-----") { fail .Credentials { what: "$path, which AWS_CA_BUNDLE names, has no certificate in PEM form" } }
 }
 
-/// Percent-encodes an object key, keeping `/`.
-priv fn encode_key(k: str) -> str { encode(k, true) }
+/// Object keys preserve slashes, including empty segments. The Path set would also preserve
+/// punctuation that must be escaped for a signed request.
+priv fn encode_key(k: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < k.len() {
+        let end: u64 = std.bytes.find_byte(k, at, k.len(), '/')
+        std.enc.push_percent(mut out, k[at..end], .Component)
+        if end == k.len() { break }
+        out.push("/")
+        at = end + 1
+    }
+    out
+}
 
 /// Percent-encodes one path segment or query value.
-pub fn encode_part(k: str) -> str { encode(k, false) }
-
-priv fn encode(k: str, slash: bool) -> str {
-    let hex: [u8] = "0123456789ABCDEF"
-    let out = std.bytes.Bytes.with_capacity(k.len() + 16)
-    for i in 0..k.len() {
-        let c: u8 = k.byte(i)
-        let plain: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-            || c == '-' || c == '_' || c == '.' || c == '~' || (slash && c == '/')
-        if plain {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_byte(hex[(c >> 4).to_u64()])
-            out.push_byte(hex[(c & 15).to_u64()])
-        }
-    }
-    out.to_str() ?? ""
+pub fn encode_part(k: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, k, .Component)
+    out
 }
 
 /// Undoes [[encode_part]]. What isn't encoded right stays as it is.
@@ -341,7 +339,7 @@ pub fn decode_part(s: str) -> str {
     while i < s.len() {
         let c: u8 = s.byte(i)
         if c == '%' && i + 2 < s.len() {
-            if hex_value(s.byte(i + 1)) is .Some(h) && hex_value(s.byte(i + 2)) is .Some(l) {
+            if std.enc.hex_nibble(s.byte(i + 1)) is .Some(h) && std.enc.hex_nibble(s.byte(i + 2)) is .Some(l) {
                 out.push_byte(h * 16 + l)
                 i += 3
                 continue
@@ -351,11 +349,6 @@ pub fn decode_part(s: str) -> str {
         i += 1
     }
     out.to_str() ?? s.clone()
-}
-
-priv fn hex_value(c: u8) -> Option<u8> {
-    let d: u8 = std.text.ascii_lower(c)
-    if d >= '0' && d <= '9' { .Some(d - '0') } else if d >= 'a' && d <= 'f' { .Some(d - 'a' + 10) } else { .None }
 }
 
 /// Whether `url` names a file on this machine rather than an object to fetch.
