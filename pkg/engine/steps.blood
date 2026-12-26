@@ -87,7 +87,7 @@ priv fn start_region(mut r: Runner, given: Region, ks: Vec<Keys>, pool: objstore
     let w = Work { inputs: [], classes: equal_columns(pairs), others: [], keys: ks.clone(), late: late.clone(), ids: reg.ids.clone(), name: given.name(), renamed: [], made: reg.made.clone(), sizes: [], most_narrow: if r.opt.takes(.Turned) { r.ctx.memory().to_f64() / 32.0 } else { 0.0 } }
     for p in reg.parts {
         let (n, raw) = estimate(mut r, p)
-        w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: n, raw: raw, cuts: [1.0 for _ in w.classes], gone: false })
+        w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: n, raw: raw, cuts: [1.0 for _ in w.classes], gone: false, unproven: unproven_rows(r, p, raw) })
     }
     for h in reg.hung {
         let (n, raw) = estimate(mut r, h.plan)
