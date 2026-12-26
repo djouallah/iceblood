@@ -229,7 +229,6 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     let here: Map<str, Vec<u8>> = Map.new()
     let picked: Vec<Option<FromList>> = [.None for _ in tables]
     if lists.len() > 0 {
-        if pool.workers() == 0 { fail wrong("a scan needs workers") }
         let skip_ends: Vec<bool> = if at.all(|k: u64| -> bool { names_metadata(tables[k].path) }) {
             let (ahead, deferred) = ahead_wants_of(s, tables)
             [counted[k] || (deferred[k] && ahead[k].specs.len() == 0) for k in 0..tables.len()]

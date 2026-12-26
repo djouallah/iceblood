@@ -52,7 +52,7 @@ priv fn together_once(mut cx: Context, groups: Vec<Vec<Pipeline>>, pool: objstor
     let lead: Vec<u64> = if opt.takes(.Share) { share_reads(mut all, of) } else { [i for i in 0..all.len()] }
     for p in all {
         if stretch(p)?.0 > 0 { return cx.stay_apart("a join ends in its build side's rows") }
-        if p.source is .Scan { .. } { if pool.workers() == 0 || opt.part == 0 { fail wrong("a scan needs workers") } }
+        if p.source is .Scan { .. } { if opt.part == 0 { fail wrong("a scan needs a positive part size") } }
     }
     cx.make_dir()?
     cx.free_room_for(all)?
