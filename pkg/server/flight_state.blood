@@ -1,0 +1,108 @@
+/// Server-side state for Arrow Flight SQL prepared statements and query tickets.
+namespace server
+
+priv const MAX_PREPARED: u64 = 1024
+priv const MAX_TICKETS: u64 = 2048
+priv const PREPARED_TTL_NS: u64 = 600_000_000_000
+priv const TICKET_TTL_NS: u64 = 300_000_000_000
+
+pub struct PreparedStmt {
+    pub handle: str,
+    pub sql: str,
+    pub transaction_id: str,
+    pub params_ipc: Vec<u8>,
+    pub touched_ns: u64,
+}
+
+pub struct FlightTicket {
+    pub handle: str,
+    pub query_id: str,
+    pub sql: str,
+    pub transaction_id: str,
+    pub params_ipc: Vec<u8>,
+    pub precomputed_ipc: Option<Vec<u8>> = .None,
+    pub touched_ns: u64,
+}
+
+pub struct FlightState {
+    priv prepared: Vec<PreparedStmt>,
+    priv tickets: Vec<FlightTicket>,
+}
+
+pub fn FlightState.new() -> FlightState { FlightState { prepared: [], tickets: [] } }
+
+priv fn FlightState.find_prepared(fs: FlightState, handle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..fs.prepared.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(fs.prepared[i].handle), std.bytes.of_str(handle)) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn FlightState.find_ticket(fs: FlightState, handle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..fs.tickets.len() {
+        if std.crypto.ct_eq(std.bytes.of_str(fs.tickets[i].handle), std.bytes.of_str(handle)) { found = .Some(i) }
+    }
+    found
+}
+
+pub fn FlightState.sweep(mut fs: FlightState, now: u64) {
+    let i: u64 = 0
+    while i < fs.prepared.len() {
+        if now >= fs.prepared[i].touched_ns + PREPARED_TTL_NS { let _ = fs.prepared.try_remove(i) } else { i += 1 }
+    }
+    let k: u64 = 0
+    while k < fs.tickets.len() {
+        if now >= fs.tickets[k].touched_ns + TICKET_TTL_NS { let _ = fs.tickets.try_remove(k) } else { k += 1 }
+    }
+}
+
+pub fn FlightState.put_prepared(mut fs: FlightState, move stmt: PreparedStmt, now: u64) {
+    fs.sweep(now)
+    if fs.prepared.len() >= MAX_PREPARED {
+        // Evict oldest prepared statement when full.
+        let oldest: u64 = 0
+        for i in 1..fs.prepared.len() { if fs.prepared[i].touched_ns < fs.prepared[oldest].touched_ns { oldest = i } }
+        let _ = fs.prepared.try_remove(oldest)
+    }
+    fs.prepared.push(move stmt)
+}
+
+pub fn FlightState.get_prepared(mut fs: FlightState, handle: str, now: u64) -> Option<PreparedStmt> {
+    let .Some(i) = fs.find_prepared(handle) else { return .None }
+    fs.prepared[i].touched_ns = now
+    .Some(fs.prepared[i].clone())
+}
+
+pub fn FlightState.bind_prepared(mut fs: FlightState, handle: str, move params_ipc: Vec<u8>, now: u64) -> bool {
+    let .Some(i) = fs.find_prepared(handle) else { return false }
+    fs.prepared[i].params_ipc = move params_ipc
+    fs.prepared[i].touched_ns = now
+    true
+}
+
+pub fn FlightState.close_prepared(mut fs: FlightState, handle: str) {
+    if fs.find_prepared(handle) is .Some(i) { let _ = fs.prepared.try_remove(i) }
+}
+
+pub fn FlightState.put_ticket(mut fs: FlightState, move t: FlightTicket, now: u64) {
+    fs.sweep(now)
+    if fs.tickets.len() >= MAX_TICKETS {
+        let oldest: u64 = 0
+        for i in 1..fs.tickets.len() { if fs.tickets[i].touched_ns < fs.tickets[oldest].touched_ns { oldest = i } }
+        let _ = fs.tickets.try_remove(oldest)
+    }
+    fs.tickets.push(move t)
+}
+
+pub fn FlightState.get_ticket(mut fs: FlightState, handle: str, now: u64) -> Option<FlightTicket> {
+    let .Some(i) = fs.find_ticket(handle) else { return .None }
+    fs.tickets[i].touched_ns = now
+    .Some(fs.tickets[i].clone())
+}
+
+pub fn FlightState.take_ticket_query_id(fs: FlightState, handle: str) -> Option<str> {
+    let .Some(i) = fs.find_ticket(handle) else { return .None }
+    .Some(fs.tickets[i].query_id.clone())
+}

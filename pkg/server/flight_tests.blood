@@ -1,0 +1,136 @@
+/// Arrow Flight and Flight SQL over a real socket, multiplexed with HTTP/1.1 on the same listener.
+namespace server
+
+/// Sends an HTTP/2 connection preface + SETTINGS + one gRPC request on stream 1 and returns decoded response headers, gRPC messages, and trailers.
+priv fn flight_call(s: Site, method: str, payload: [u8], extra: [flight.Header]) -> (Vec<flight.Header>, Vec<Vec<u8>>, Vec<flight.Header>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { std.sys.IoError }
+{
+    let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move l)
+    let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str(flight.H2_PREFACE)
+    flight.write_frame(mut wire, flight.FRAME_SETTINGS, 0, 0, "")
+    let req_hdrs: Vec<flight.Header> = [
+        flight.Header { name: ":method", value: "POST" },
+        flight.Header { name: ":scheme", value: "http" },
+        flight.Header { name: ":path", value: "/arrow.flight.protocol.FlightService/$method" },
+        flight.Header { name: ":authority", value: "127.0.0.1:8123" },
+        flight.Header { name: "content-type", value: "application/grpc" },
+    ]
+    for h in extra { req_hdrs.push(h.clone()) }
+    flight.write_frame(mut wire, flight.FRAME_HEADERS, flight.FLAG_END_HEADERS, 1, flight.hpack_encode(req_hdrs))
+    let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    flight.grpc_frame(mut gbuf, payload)
+    flight.write_frame(mut wire, flight.FRAME_DATA, flight.FLAG_END_STREAM, 1, gbuf)
+    std.sys.Net.send(client, wire.view_of())?
+    std.sys.Net.shutdown_write(client)?
+
+    attend_one(l, s)?
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv(client, mut raw)? > 0 {}
+    parse_h2_response(raw.view_of())
+}
+
+priv fn parse_h2_response(raw: [u8]) -> (Vec<flight.Header>, Vec<Vec<u8>>, Vec<flight.Header>) {
+    let dec: flight.HpackDecoder = flight.HpackDecoder.new()
+    let resp_hdrs: Vec<flight.Header> = []
+    let trailers: Vec<flight.Header> = []
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    while pos + flight.H2_FRAME_HEAD <= raw.len() {
+        let len: u64 = (raw[pos].to_u64() << 16) | (raw[pos + 1].to_u64() << 8) | raw[pos + 2].to_u64()
+        let ftype: u8 = raw[pos + 3]
+        let flags: u8 = raw[pos + 4]
+        let sid: u32 = std.bytes.load_u32_be(raw, pos + 5) & 0x7fff_ffff
+        if pos + flight.H2_FRAME_HEAD + len > raw.len() { break }
+        let body: [u8] = raw[pos + flight.H2_FRAME_HEAD..pos + flight.H2_FRAME_HEAD + len]
+        pos += flight.H2_FRAME_HEAD + len
+        if sid != 1 { continue }
+        if ftype == flight.FRAME_HEADERS {
+            let decoded: Vec<flight.Header> = (try dec.decode(body)).ok() ?? []
+            if (flags & flight.FLAG_END_STREAM) != 0 {
+                if resp_hdrs.len() == 0 { resp_hdrs = decoded.clone() }
+                trailers = move decoded
+            } else {
+                resp_hdrs = move decoded
+            }
+        } else if ftype == flight.FRAME_DATA {
+            data.push_bytes(body)
+        }
+    }
+    let msgs: Vec<Vec<u8>> = []
+    let gpos: u64 = 0
+    loop {
+        let .Ok(.Some(m)) = (try flight.grpc_next_message(data.view_of(), mut gpos)) else { break }
+        msgs.push(move m)
+    }
+    (move resp_hdrs, move msgs, move trailers)
+}
+
+test "Arrow Flight GetFlightInfo and DoGet run SQL over multiplexed HTTP/2 on the server socket" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = site()?
+        defer shut(move s)
+        let auth: Vec<flight.Header> = [flight.Header { name: "authorization", value: "Bearer sesame" }]
+        let none: Vec<flight.Header> = []
+
+        // Unauthenticated request is refused with gRPC UNAUTHENTICATED (16).
+        let desc: std.bytes.Bytes = flight.encode_descriptor(flight.Descriptor { kind: flight.DESC_CMD, cmd: std.bytes.of_str("SELECT 40 + 2 AS ans"), path: [] })
+        let (_, _, denied) = flight_call(s, "GetFlightInfo", desc, none)?
+        assert flight.header_of(denied, "grpc-status") == "16"
+
+        // Authenticated GetFlightInfo succeeds and returns a FlightInfo with ticket.
+        let (h1, m1, t1) = flight_call(s, "GetFlightInfo", desc, auth)?
+        assert flight.header_of(h1, ":status") == "200"
+        assert flight.header_of(t1, "grpc-status") == "0"
+        assert m1.len() == 1
+        let tickets: Vec<Vec<u8>> = flight.decode_flight_info_tickets(m1[0]) catch { _ => { assert false; [] } }
+        assert tickets.len() == 1
+
+        // DoGet streams Schema + RecordBatch as FlightData messages.
+        let tk: std.bytes.Bytes = flight.encode_ticket(flight.Ticket { ticket: tickets[0].clone() })
+        let (_, m2, t2) = flight_call(s, "DoGet", tk, auth)?
+        assert flight.header_of(t2, "grpc-status") == "0"
+        assert m2.len() == 2
+        let fds: Vec<flight.Data> = [flight.decode_flight_data(x) catch { _ => { assert false; flight.Data {} } } for x in m2]
+        let ipc: std.bytes.Bytes = flight.flight_data_to_ipc_stream(fds)
+        let (sch, batches) = arrow.read_stream(ipc)?
+        assert [f.name.clone() for f in sch.fields] == ["ans"]
+        assert batches.len() == 1 && batches[0].num_rows() == 1
+    }
+}
+
+test "Arrow Flight SQL CommandStatementQuery and GetSqlInfo work end to end" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = site()?
+        defer shut(move s)
+        let auth: Vec<flight.Header> = [flight.Header { name: "authorization", value: "Bearer sesame" }]
+
+        // Flight SQL CommandStatementQuery
+        let stmt_pb: std.bytes.Bytes = std.bytes.Bytes.new()
+        flight.pb_str(mut stmt_pb, 1, "SELECT 'flight-sql' AS proto, 123 AS n")
+        let cmd_any: std.bytes.Bytes = flight.pack_any(flight.URL_CMD_STATEMENT_QUERY, stmt_pb)
+        let desc: std.bytes.Bytes = flight.encode_descriptor(flight.Descriptor { kind: flight.DESC_CMD, cmd: cmd_any.into_vec(), path: [] })
+        let (_, m1, t1) = flight_call(s, "GetFlightInfo", desc, auth)?
+        assert flight.header_of(t1, "grpc-status") == "0"
+        let tickets: Vec<Vec<u8>> = flight.decode_flight_info_tickets(m1[0]) catch { _ => { assert false; [] } }
+        assert tickets.len() == 1
+        let (_, m2, t2) = flight_call(s, "DoGet", flight.encode_ticket(flight.Ticket { ticket: tickets[0].clone() }), auth)?
+        assert flight.header_of(t2, "grpc-status") == "0"
+        assert m2.len() == 2
+
+        // Flight SQL CommandGetSqlInfo
+        let info_any: std.bytes.Bytes = flight.pack_any(flight.URL_CMD_GET_SQL_INFO, "")
+        let info_desc: std.bytes.Bytes = flight.encode_descriptor(flight.Descriptor { kind: flight.DESC_CMD, cmd: info_any.into_vec(), path: [] })
+        let (_, mi, ti) = flight_call(s, "GetFlightInfo", info_desc, auth)?
+        assert flight.header_of(ti, "grpc-status") == "0"
+        let itickets: Vec<Vec<u8>> = flight.decode_flight_info_tickets(mi[0]) catch { _ => { assert false; [] } }
+        let (_, md, td) = flight_call(s, "DoGet", flight.encode_ticket(flight.Ticket { ticket: itickets[0].clone() }), auth)?
+        assert flight.header_of(td, "grpc-status") == "0"
+        assert md.len() == 2
+    }
+}

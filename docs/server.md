@@ -29,6 +29,7 @@ print(pa.ipc.open_stream(reply).read_all())
 | Client | Use |
 |---|---|
 | [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
+| [Arrow Flight / Flight SQL](flight.md) | `pyarrow.flight`, ADBC Flight SQL, JDBC Flight SQL, and BI tools over HTTP/2 + gRPC on the same `--listen` port |
 | [Python](python.md) and [Node.js](node.md) packages | Don't connect to a server; they run the engine themselves |
 | [MCP](mcp.md) | AI models, at `/mcp` |
 | [HTTP](#http) | Any language with an Arrow library, including browsers |

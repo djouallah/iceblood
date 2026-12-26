@@ -220,7 +220,7 @@ priv fn open_tls(a: Args) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { 
         let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain, key, [])?
         let ids: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
         ids.push_linear(move id)
-        tls.TlsServer.from_config(tls.ServerConfig { identities: move ids, fallback: .Some(0), alpn: ["http/1.1"] })?
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move ids, fallback: .Some(0), alpn: ["h2", "http/1.1"] })?
     }
     match move made {
         .Ok(t) => .Some(move t),

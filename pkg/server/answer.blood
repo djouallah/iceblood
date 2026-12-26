@@ -45,6 +45,8 @@ pub struct Site {
     priv transaction_slots: std.sync.Semaphore,
     /// What models may do, and their calls.
     priv agent: Agent,
+    /// Prepared statements and query tickets for Arrow Flight / Flight SQL.
+    priv flight_state: std.sync.Mutex<FlightState>,
     /// Where traces go, if anywhere.
     priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }

@@ -1,0 +1,399 @@
+/// RFC 9113 HTTP/2 framing, stream multiplexing state, and flow control for gRPC / Arrow Flight.
+namespace flight
+
+/// Client connection preface (24 bytes): "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".
+pub const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+pub const H2_PREFACE_LEN: u64 = 24
+pub const H2_FRAME_HEAD: u64 = 9
+
+// Frame types
+pub const FRAME_DATA: u8 = 0x0
+pub const FRAME_HEADERS: u8 = 0x1
+pub const FRAME_PRIORITY: u8 = 0x2
+pub const FRAME_RST_STREAM: u8 = 0x3
+pub const FRAME_SETTINGS: u8 = 0x4
+pub const FRAME_PING: u8 = 0x6
+pub const FRAME_GOAWAY: u8 = 0x7
+pub const FRAME_WINDOW_UPDATE: u8 = 0x8
+pub const FRAME_CONTINUATION: u8 = 0x9
+
+// Frame flags
+pub const FLAG_ACK: u8 = 0x1
+pub const FLAG_END_STREAM: u8 = 0x1
+pub const FLAG_END_HEADERS: u8 = 0x4
+pub const FLAG_PADDED: u8 = 0x8
+pub const FLAG_PRIORITY: u8 = 0x20
+
+// Settings identifiers
+pub const SET_HEADER_TABLE_SIZE: u16 = 0x1
+pub const SET_MAX_CONCURRENT_STREAMS: u16 = 0x3
+pub const SET_INITIAL_WINDOW_SIZE: u16 = 0x4
+pub const SET_MAX_FRAME_SIZE: u16 = 0x5
+pub const SET_MAX_HEADER_LIST_SIZE: u16 = 0x6
+
+// HTTP/2 error codes
+pub const H2_NO_ERROR: u32 = 0x0
+pub const H2_PROTOCOL_ERROR: u32 = 0x1
+pub const H2_FLOW_CONTROL_ERROR: u32 = 0x3
+pub const H2_FRAME_SIZE_ERROR: u32 = 0x6
+pub const H2_CANCEL: u32 = 0x8
+pub const H2_COMPRESSION_ERROR: u32 = 0x9
+
+pub const H2_DEFAULT_WINDOW: i64 = 65_535
+pub const H2_SERVER_WINDOW: u32 = 4_194_304
+pub const H2_DEFAULT_FRAME_SIZE: u64 = 16_384
+pub const H2_MAX_ALLOWED_FRAME: u64 = 16_777_215
+/// Max buffered request body per stream (64 MiB).
+pub const H2_MAX_STREAM_BODY: u64 = 67_108_864
+/// Max header block bytes accepted on a stream (256 KiB).
+pub const H2_MAX_HEADER_BLOCK: u64 = 262_144
+
+@derive(Copy, Eq, Show)
+pub enum H2Error {
+    Protocol(u32)
+    GoAway
+}
+
+/// Checks whether `rx` starts with the HTTP/2 connection preface, or is still a valid prefix of it.
+@derive(Copy, Eq, Show)
+pub enum PrefaceCheck {
+    Match
+    Prefix
+    NotH2
+}
+
+pub fn check_preface(rx: [u8]) -> PrefaceCheck {
+    let want: Vec<u8> = std.bytes.of_str(H2_PREFACE)
+    let n: u64 = std.num.min(rx.len(), H2_PREFACE_LEN)
+    for i in 0..n {
+        if rx[i] != want[i] { return .NotH2 }
+    }
+    if rx.len() >= H2_PREFACE_LEN { .Match } else { .Prefix }
+}
+
+/// One active or buffered HTTP/2 stream on a connection.
+pub struct H2Stream {
+    pub id: u32,
+    pub headers: Vec<Header>,
+    pub body: std.bytes.Bytes,
+    pub headers_done: bool,
+    pub end_stream: bool,
+    pub reset: bool,
+    pub dispatched: bool,
+    pub send_window: i64,
+    pub recv_consumed: u32,
+    priv header_buf: std.bytes.Bytes,
+}
+
+/// Connection-level HTTP/2 state machine (no socket I/O inside: emits outgoing frames into `tx`).
+pub struct H2Conn {
+    pub hpack: HpackDecoder,
+    pub streams: Vec<H2Stream>,
+    pub tx: std.bytes.Bytes,
+    pub peer_max_frame: u64,
+    pub peer_initial_window: i64,
+    pub conn_send_window: i64,
+    pub conn_recv_consumed: u32,
+    pub last_stream_id: u32,
+    pub expecting_cont: u32,
+    pub goaway_received: bool,
+}
+
+pub fn H2Conn.new() -> H2Conn {
+    let c = H2Conn {
+        hpack: HpackDecoder.new(DEFAULT_TABLE_SIZE),
+        streams: [],
+        tx: std.bytes.Bytes.new(),
+        peer_max_frame: H2_DEFAULT_FRAME_SIZE,
+        peer_initial_window: H2_DEFAULT_WINDOW,
+        conn_send_window: H2_DEFAULT_WINDOW,
+        conn_recv_consumed: 0,
+        last_stream_id: 0,
+        expecting_cont: 0,
+        goaway_received: false,
+    }
+    // Advertise server settings and open a 4 MiB connection receive window.
+    let settings: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_setting(mut settings, SET_MAX_CONCURRENT_STREAMS, 128)
+    push_setting(mut settings, SET_INITIAL_WINDOW_SIZE, H2_SERVER_WINDOW)
+    push_setting(mut settings, SET_MAX_FRAME_SIZE, 65_536)
+    write_frame(mut c.tx, FRAME_SETTINGS, 0, 0, settings)
+    write_window_update(mut c.tx, 0, H2_SERVER_WINDOW - H2_DEFAULT_WINDOW.to_u32())
+    c
+}
+
+priv fn push_setting(mut out: std.bytes.Bytes, id: u16, val: u32) {
+    out.push_u16_be(id)
+    out.push_u32_be(val)
+}
+
+pub fn write_frame(mut out: std.bytes.Bytes, ftype: u8, flags: u8, stream_id: u32, payload: [u8]) {
+    let n: u64 = payload.len()
+    out.push_byte(((n >> 16) & 0xff).to_u8())
+    out.push_byte(((n >> 8) & 0xff).to_u8())
+    out.push_byte((n & 0xff).to_u8())
+    out.push_byte(ftype)
+    out.push_byte(flags)
+    out.push_u32_be(stream_id & 0x7fff_ffff)
+    out.push_bytes(payload)
+}
+
+pub fn write_window_update(mut out: std.bytes.Bytes, stream_id: u32, inc: u32) {
+    if inc == 0 { return }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(inc & 0x7fff_ffff)
+    write_frame(mut out, FRAME_WINDOW_UPDATE, 0, stream_id, b)
+}
+
+pub fn write_rst_stream(mut out: std.bytes.Bytes, stream_id: u32, code: u32) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(code)
+    write_frame(mut out, FRAME_RST_STREAM, 0, stream_id, b)
+}
+
+pub fn write_goaway(mut out: std.bytes.Bytes, last_stream_id: u32, code: u32) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    b.push_u32_be(last_stream_id & 0x7fff_ffff)
+    b.push_u32_be(code)
+    write_frame(mut out, FRAME_GOAWAY, 0, 0, b)
+}
+
+/// Writes an HPACK header block as HEADERS (+ CONTINUATION if larger than `peer_max_frame`).
+pub fn H2Conn.write_headers(mut c: H2Conn, stream_id: u32, block: [u8], end_stream: bool) {
+    let max_f: u64 = std.num.max(c.peer_max_frame, H2_DEFAULT_FRAME_SIZE)
+    let at: u64 = 0
+    let first: bool = true
+    loop {
+        let take: u64 = std.num.min(block.len() - at, max_f)
+        let last: bool = at + take >= block.len()
+        let flags: u8 = if last { FLAG_END_HEADERS } else { 0 }
+        if first && end_stream { flags = flags | FLAG_END_STREAM }
+        let ftype: u8 = if first { FRAME_HEADERS } else { FRAME_CONTINUATION }
+        write_frame(mut c.tx, ftype, flags, stream_id, block[at..at + take])
+        at += take
+        first = false
+        if last { break }
+    }
+}
+
+/// Available flow-control send window for `stream_id` (minimum of connection and stream window).
+pub fn H2Conn.send_allowance(c: H2Conn, stream_id: u32) -> u64 {
+    let sw: i64 = match c.find_stream(stream_id) { .Some(i) => c.streams[i].send_window, .None => 0 }
+    let w: i64 = std.num.min(c.conn_send_window, sw)
+    if w > 0 { w.to_u64() } else { 0 }
+}
+
+/// Writes up to `send_allowance` bytes of `data` as DATA frames, returning bytes written.
+pub fn H2Conn.write_data_chunk(mut c: H2Conn, stream_id: u32, data: [u8], end_stream: bool) -> u64 {
+    if data.len() == 0 {
+        if end_stream { write_frame(mut c.tx, FRAME_DATA, FLAG_END_STREAM, stream_id, "") }
+        return 0
+    }
+    let avail: u64 = c.send_allowance(stream_id)
+    if avail == 0 { return 0 }
+    let limit: u64 = std.num.min(data.len(), avail)
+    let max_f: u64 = std.num.max(c.peer_max_frame, H2_DEFAULT_FRAME_SIZE)
+    let at: u64 = 0
+    while at < limit {
+        let take: u64 = std.num.min(limit - at, max_f)
+        let is_end: bool = end_stream && (at + take == data.len())
+        write_frame(mut c.tx, FRAME_DATA, if is_end { FLAG_END_STREAM } else { 0 }, stream_id, data[at..at + take])
+        at += take
+    }
+    c.conn_send_window -= limit.to_i64()
+    if c.find_stream(stream_id) is .Some(i) { c.streams[i].send_window -= limit.to_i64() }
+    limit
+}
+
+pub fn H2Conn.find_stream(c: H2Conn, stream_id: u32) -> Option<u64> {
+    for i in 0..c.streams.len() { if c.streams[i].id == stream_id { return .Some(i) } }
+    .None
+}
+
+pub fn H2Conn.is_reset(c: H2Conn, stream_id: u32) -> bool {
+    match c.find_stream(stream_id) { .Some(i) => c.streams[i].reset, .None => true }
+}
+
+pub fn H2Conn.remove_stream(mut c: H2Conn, stream_id: u32) {
+    if c.find_stream(stream_id) is .Some(i) { let _ = c.streams.try_remove(i) }
+}
+
+/// Parses and processes all complete HTTP/2 frames currently in `rx`, consuming them.
+pub fn H2Conn.feed(mut c: H2Conn, mut rx: std.bytes.Bytes) fails { H2Error } {
+    loop {
+        if rx.len() < H2_FRAME_HEAD { return }
+        let b: [u8] = rx.view_of()
+        let len: u64 = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
+        let ftype: u8 = b[3]
+        let flags: u8 = b[4]
+        let stream_id: u32 = std.bytes.load_u32_be(b, 5) & 0x7fff_ffff
+        if len > 65_536 {
+            write_goaway(mut c.tx, c.last_stream_id, H2_FRAME_SIZE_ERROR)
+            fail .Protocol(H2_FRAME_SIZE_ERROR)
+        }
+        if rx.len() < H2_FRAME_HEAD + len { return }
+        let payload: Vec<u8> = rx.view_range(H2_FRAME_HEAD, H2_FRAME_HEAD + len).to_vec()
+        rx.consume(H2_FRAME_HEAD + len)
+        c.handle_frame(ftype, flags, stream_id, payload)?
+    }
+}
+
+priv fn H2Conn.handle_frame(mut c: H2Conn, ftype: u8, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if c.expecting_cont != 0 && (ftype != FRAME_CONTINUATION || stream_id != c.expecting_cont) {
+        write_goaway(mut c.tx, c.last_stream_id, H2_PROTOCOL_ERROR)
+        fail .Protocol(H2_PROTOCOL_ERROR)
+    }
+    match ftype {
+        0x4 => c.on_settings(flags, stream_id, payload)?,
+        0x6 => c.on_ping(flags, stream_id, payload)?,
+        0x8 => c.on_window_update(stream_id, payload)?,
+        0x1 => c.on_headers(flags, stream_id, payload)?,
+        0x9 => c.on_continuation(flags, stream_id, payload)?,
+        0x0 => c.on_data(flags, stream_id, payload)?,
+        0x3 => c.on_rst_stream(stream_id, payload)?,
+        0x7 => { c.goaway_received = true }
+        0x2 => {} // PRIORITY is advisory and ignored.
+        _ => {}   // Unknown extension frames are ignored per RFC 9113 §4.1.
+    }
+}
+
+priv fn H2Conn.on_settings(mut c: H2Conn, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if stream_id != 0 { fail .Protocol(H2_PROTOCOL_ERROR) }
+    if (flags & FLAG_ACK) != 0 {
+        if payload.len() != 0 { fail .Protocol(H2_FRAME_SIZE_ERROR) }
+        return
+    }
+    if payload.len() % 6 != 0 { fail .Protocol(H2_FRAME_SIZE_ERROR) }
+    let i: u64 = 0
+    while i < payload.len() {
+        let id: u16 = std.bytes.load_u16_be(payload, i)
+        let val: u32 = std.bytes.load_u32_be(payload, i + 2)
+        i += 6
+        if id == SET_INITIAL_WINDOW_SIZE {
+            if val > 0x7fff_ffff { fail .Protocol(H2_FLOW_CONTROL_ERROR) }
+            let delta: i64 = val.to_i64() - c.peer_initial_window
+            c.peer_initial_window = val.to_i64()
+            for st in mut c.streams { st.send_window += delta }
+        } else if id == SET_MAX_FRAME_SIZE {
+            if val.to_u64() < H2_DEFAULT_FRAME_SIZE || val.to_u64() > H2_MAX_ALLOWED_FRAME { fail .Protocol(H2_PROTOCOL_ERROR) }
+            c.peer_max_frame = val.to_u64()
+        }
+    }
+    write_frame(mut c.tx, FRAME_SETTINGS, FLAG_ACK, 0, "")
+}
+
+priv fn H2Conn.on_ping(mut c: H2Conn, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if stream_id != 0 || payload.len() != 8 { fail .Protocol(H2_FRAME_SIZE_ERROR) }
+    if (flags & FLAG_ACK) == 0 { write_frame(mut c.tx, FRAME_PING, FLAG_ACK, 0, payload) }
+}
+
+priv fn H2Conn.on_window_update(mut c: H2Conn, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if payload.len() != 4 { fail .Protocol(H2_FRAME_SIZE_ERROR) }
+    let inc: u32 = std.bytes.load_u32_be(payload, 0) & 0x7fff_ffff
+    if inc == 0 { fail .Protocol(H2_PROTOCOL_ERROR) }
+    if stream_id == 0 {
+        c.conn_send_window += inc.to_i64()
+        if c.conn_send_window > 0x7fff_ffff { fail .Protocol(H2_FLOW_CONTROL_ERROR) }
+    } else if c.find_stream(stream_id) is .Some(i) {
+        c.streams[i].send_window += inc.to_i64()
+        if c.streams[i].send_window > 0x7fff_ffff { fail .Protocol(H2_FLOW_CONTROL_ERROR) }
+    }
+}
+
+priv fn H2Conn.on_rst_stream(mut c: H2Conn, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if stream_id == 0 || payload.len() != 4 { fail .Protocol(H2_FRAME_SIZE_ERROR) }
+    if c.find_stream(stream_id) is .Some(i) { c.streams[i].reset = true }
+}
+
+priv fn strip_padding(flags: u8, payload: [u8]) -> [u8] from { payload } fails { H2Error } {
+    if (flags & FLAG_PADDED) == 0 { return payload }
+    if payload.len() == 0 { fail .Protocol(H2_PROTOCOL_ERROR) }
+    let pad: u64 = payload[0].to_u64()
+    if 1 + pad > payload.len() { fail .Protocol(H2_PROTOCOL_ERROR) }
+    payload[1..payload.len() - pad]
+}
+
+priv fn H2Conn.on_headers(mut c: H2Conn, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if stream_id == 0 || (stream_id & 1) == 0 { fail .Protocol(H2_PROTOCOL_ERROR) }
+    let body: [u8] = strip_padding(flags, payload)?
+    let frag: [u8] = if (flags & FLAG_PRIORITY) != 0 {
+        if body.len() < 5 { fail .Protocol(H2_PROTOCOL_ERROR) }
+        body[5..body.len()]
+    } else { body }
+    let end_s: bool = (flags & FLAG_END_STREAM) != 0
+    let end_h: bool = (flags & FLAG_END_HEADERS) != 0
+    let idx: u64 = match c.find_stream(stream_id) {
+        .Some(i) => i,
+        .None => {
+            if stream_id > c.last_stream_id { c.last_stream_id = stream_id }
+            c.streams.push(H2Stream {
+                id: stream_id, headers: [], body: std.bytes.Bytes.new(),
+                headers_done: false, end_stream: false, reset: false, dispatched: false,
+                send_window: c.peer_initial_window, recv_consumed: 0, header_buf: std.bytes.Bytes.new(),
+            })
+            c.streams.len() - 1
+        }
+    }
+    if end_s { c.streams[idx].end_stream = true }
+    if c.streams[idx].header_buf.len() + frag.len() > H2_MAX_HEADER_BLOCK { fail .Protocol(H2_PROTOCOL_ERROR) }
+    c.streams[idx].header_buf.push_bytes(frag)
+    if end_h {
+        c.finish_headers(idx)?
+    } else {
+        c.expecting_cont = stream_id
+    }
+}
+
+priv fn H2Conn.on_continuation(mut c: H2Conn, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    let .Some(idx) = c.find_stream(stream_id) else { fail .Protocol(H2_PROTOCOL_ERROR) }
+    if c.streams[idx].header_buf.len() + payload.len() > H2_MAX_HEADER_BLOCK { fail .Protocol(H2_PROTOCOL_ERROR) }
+    c.streams[idx].header_buf.push_bytes(payload)
+    if (flags & FLAG_END_HEADERS) != 0 {
+        c.expecting_cont = 0
+        c.finish_headers(idx)?
+    }
+}
+
+priv fn H2Conn.finish_headers(mut c: H2Conn, idx: u64) fails { H2Error } {
+    let decoded: Vec<Header> = c.hpack.decode(c.streams[idx].header_buf.view_of()) catch { _ => {
+        write_goaway(mut c.tx, c.last_stream_id, H2_COMPRESSION_ERROR)
+        fail .Protocol(H2_COMPRESSION_ERROR)
+    } }
+    c.streams[idx].header_buf.clear()
+    if !c.streams[idx].headers_done {
+        c.streams[idx].headers = move decoded
+        c.streams[idx].headers_done = true
+    }
+    // Trailers on an already-opened stream are ignored after HPACK decoding (state stays in sync).
+}
+
+priv fn H2Conn.on_data(mut c: H2Conn, flags: u8, stream_id: u32, payload: [u8]) fails { H2Error } {
+    if stream_id == 0 { fail .Protocol(H2_PROTOCOL_ERROR) }
+    let data: [u8] = strip_padding(flags, payload)?
+    let total_len: u32 = payload.len().to_u32()
+    // Replenish connection receive window promptly.
+    c.conn_recv_consumed += total_len
+    if c.conn_recv_consumed >= H2_SERVER_WINDOW / 2 {
+        write_window_update(mut c.tx, 0, c.conn_recv_consumed)
+        c.conn_recv_consumed = 0
+    }
+    let .Some(idx) = c.find_stream(stream_id) else { return }
+    if c.streams[idx].body.len() + data.len() > H2_MAX_STREAM_BODY {
+        write_rst_stream(mut c.tx, stream_id, H2_FLOW_CONTROL_ERROR)
+        c.streams[idx].reset = true
+        return
+    }
+    c.streams[idx].body.push_bytes(data)
+    if (flags & FLAG_END_STREAM) != 0 { c.streams[idx].end_stream = true }
+    c.streams[idx].recv_consumed += total_len
+    if !c.streams[idx].end_stream && c.streams[idx].recv_consumed >= H2_SERVER_WINDOW / 2 {
+        write_window_update(mut c.tx, stream_id, c.streams[idx].recv_consumed)
+        c.streams[idx].recv_consumed = 0
+    }
+}
+
+/// Finds a header value by lowercase name.
+pub fn header_of(headers: [Header], name: str) -> str {
+    for h in headers { if h.name == name { return h.value.clone() } }
+    ""
+}

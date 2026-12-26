@@ -1,0 +1,129 @@
+/// Unit tests for Protobuf, HPACK (incl. RFC 7541 Huffman), HTTP/2, gRPC, Arrow Flight, and Flight SQL codecs.
+namespace flight
+
+test "protobuf roundtrips FlightInfo, FlightData, and Any" {
+    let schema_bytes: Vec<u8> = schema_ipc_bytes(schema_get_table_types()) catch { _ => { assert false; [] } }
+    let ticket: std.bytes.Bytes = encode_ticket_statement_any(std.bytes.of_str("handle-42"))
+    let desc = Descriptor { kind: DESC_CMD, cmd: std.bytes.of_str("SELECT 1"), path: [] }
+    let info = Info {
+        schema: schema_bytes.clone(),
+        descriptor: .Some(desc),
+        endpoints: [Endpoint { ticket: Ticket { ticket: ticket.view_of().to_vec() } }],
+        total_records: -1,
+        total_bytes: -1,
+    }
+    let raw: std.bytes.Bytes = encode_flight_info(info)
+    let tickets: Vec<Vec<u8>> = decode_flight_info_tickets(raw) catch { _ => { assert false; [] } }
+    assert tickets.len() == 1
+    let .Some(any) = unpack_any(tickets[0]) else { assert false; return }
+    assert any.type_url == URL_TICKET_STATEMENT_QUERY
+    let handle: Vec<u8> = decode_ticket_statement(any.value) catch { _ => { assert false; [] } }
+    assert std.bytes.eq(handle, std.bytes.of_str("handle-42"))
+
+    let fd_bytes: std.bytes.Bytes = encode_flight_data(std.bytes.of_str("hdr"), std.bytes.of_str("body-payload"))
+    let fd: Data = decode_flight_data(fd_bytes) catch { _ => { assert false; Data {} } }
+    assert std.bytes.eq(fd.data_header, std.bytes.of_str("hdr"))
+    assert std.bytes.eq(fd.data_body, std.bytes.of_str("body-payload"))
+}
+
+test "HPACK decodes static, dynamic, and RFC 7541 Appendix C.4 Huffman headers" {
+    let dec: HpackDecoder = HpackDecoder.new()
+    // RFC 7541 C.4.1 First Request:
+    // :method: GET, :scheme: http, :path: /, :authority: www.example.com (Huffman)
+    let block1: Vec<u8> = [
+        0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+    ]
+    let h1: Vec<Header> = dec.decode(block1) catch { _ => { assert false; [] } }
+    assert h1.len() == 4
+    assert header_of(h1, ":method") == "GET"
+    assert header_of(h1, ":scheme") == "http"
+    assert header_of(h1, ":path") == "/"
+    assert header_of(h1, ":authority") == "www.example.com"
+
+    // RFC 7541 C.4.2 Second Request reuses dynamic entry 62 (:authority: www.example.com) + cache-control: no-cache (Huffman)
+    let block2: Vec<u8> = [
+        0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf,
+    ]
+    let h2: Vec<Header> = dec.decode(block2) catch { _ => { assert false; [] } }
+    assert header_of(h2, ":authority") == "www.example.com"
+    assert header_of(h2, "cache-control") == "no-cache"
+
+    // Roundtrip our own encoder
+    let encoded: std.bytes.Bytes = grpc_response_headers([Header { name: "authorization", value: "Bearer tok" }])
+    let dec2: HpackDecoder = HpackDecoder.new()
+    let h3: Vec<Header> = dec2.decode(encoded) catch { _ => { assert false; [] } }
+    assert header_of(h3, ":status") == "200"
+    assert header_of(h3, "content-type") == "application/grpc"
+    assert header_of(h3, "authorization") == "Bearer tok"
+}
+
+test "HTTP/2 connection parses preface, SETTINGS, PING, HEADERS, DATA, and WINDOW_UPDATE" {
+    assert check_preface(std.bytes.of_str("PRI * HTTP/2.0")) is .Prefix
+    assert check_preface(std.bytes.of_str(H2_PREFACE)) is .Match
+    assert check_preface(std.bytes.of_str("GET /v1/server HTTP/1.1\r\n")) is .NotH2
+
+    let conn: H2Conn = H2Conn.new()
+    assert conn.tx.len() > 0
+    conn.tx.clear()
+
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Client empty SETTINGS + PING + HEADERS + DATA on stream 1
+    write_frame(mut rx, FRAME_SETTINGS, 0, 0, "")
+    write_frame(mut rx, FRAME_PING, 0, 0, std.bytes.of_str("12345678"))
+    let req_hdrs: std.bytes.Bytes = hpack_encode([
+        Header { name: ":method", value: "POST" },
+        Header { name: ":path", value: "/arrow.flight.protocol.FlightService/GetFlightInfo" },
+        Header { name: "content-type", value: "application/grpc" },
+    ])
+    write_frame(mut rx, FRAME_HEADERS, FLAG_END_HEADERS, 1, req_hdrs)
+    let gmsg: std.bytes.Bytes = std.bytes.Bytes.new()
+    grpc_frame(mut gmsg, std.bytes.of_str("hello"))
+    write_frame(mut rx, FRAME_DATA, FLAG_END_STREAM, 1, gmsg)
+
+    conn.feed(mut rx) catch { _ => assert false }
+    assert rx.len() == 0
+    // Outgoing tx should contain SETTINGS ACK (9 bytes) + PING ACK (17 bytes) = 26 bytes
+    assert conn.tx.len() == 26
+    assert conn.streams.len() == 1
+    assert conn.streams[0].id == 1
+    assert conn.streams[0].end_stream
+    assert header_of(conn.streams[0].headers, ":path") == "/arrow.flight.protocol.FlightService/GetFlightInfo"
+    let pos: u64 = 0
+    let msg: Option<Vec<u8>> = grpc_next_message(conn.streams[0].body, mut pos) catch { _ => { assert false; .None } }
+    assert msg is .Some(m) && std.bytes.eq(m, std.bytes.of_str("hello"))
+}
+
+test "IPC stream converts to FlightData frames and back without loss" {
+    let ipc: std.bytes.Bytes = build_tables_ipc([
+        TableRow { catalog: .Some("main"), schema: "shop", name: "orders", kind: "TABLE", table_schema: [] },
+    ], false) catch { _ => { assert false; std.bytes.Bytes.new() } }
+    let frames: Vec<(Vec<u8>, Vec<u8>)> = ipc_stream_to_flight_frames(ipc) catch { _ => { assert false; [] } }
+    assert frames.len() == 2 // Schema + RecordBatch
+    let fds: Vec<Data> = [Data { data_header: h.clone(), data_body: b.clone() } for (h, b) in frames]
+    let rebuilt: std.bytes.Bytes = flight_data_to_ipc_stream(fds)
+    let empty_batches: Vec<arrow.RecordBatch> = []
+    let (sch, batches) = arrow.read_stream(rebuilt) catch { _ => { assert false; (arrow.Schema.new([]), empty_batches) } }
+    assert sch.fields.len() == 4
+    assert batches.len() == 1 && batches[0].num_rows() == 1
+}
+
+test "SQL LIKE matcher handles wildcards and escapes" {
+    assert sql_like_match("orders", "ord%")
+    assert sql_like_match("orders", "o_de_s")
+    assert !sql_like_match("orders", "ord_")
+    assert sql_like_match("a%b", "a\\%b")
+    assert !sql_like_match("axxb", "a\\%b")
+}
+
+test "GetSqlInfo builds well-formed encapsulated IPC schema and batch" {
+    let entries: Vec<SqlInfoEntry> = default_sql_info(SqlInfoConfig { version: "0.1.0", read_only: false, transactions: true }, [])
+    assert entries.len() == 18
+    let ipc: std.bytes.Bytes = build_sql_info_ipc(entries)
+    let frames: Vec<(Vec<u8>, Vec<u8>)> = ipc_stream_to_flight_frames(ipc) catch { _ => { assert false; [] } }
+    assert frames.len() == 2
+}
+
+test "gRPC percent encoding escapes non-ASCII and percent signs" {
+    assert grpc_percent_encode("ok 100%!") == "ok 100%25!"
+    assert grpc_percent_encode("line1\nline2") == "line1%0Aline2"
+}

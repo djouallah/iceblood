@@ -1,0 +1,1261 @@
+/// Apache Arrow Flight and Flight SQL over HTTP/2 + gRPC, multiplexed on the server's listener.
+namespace server
+
+priv const FLIGHT_SVC: str = "/arrow.flight.protocol.FlightService/"
+
+/// Serves an HTTP/2 Arrow Flight connection until it goes idle or closes.
+priv fn attend_flight(mut c: Conn, mut d: Desk, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    let .Some(h2) = std.mem.replace(mut c.h2, .None) else { return false }
+    let keep: bool = try {
+        h2_flush(mut c, mut d, mut h2)?
+        loop {
+            if c.rx.len() > 0 {
+                let ok: bool = (try h2.feed(mut c.rx)).is_ok()
+                h2_flush(mut c, mut d, mut h2)?
+                if !ok { break false }
+            }
+            if !flight_drive_streams(mut c, mut d, mut h2, s)? { break false }
+            if h2.goaway_received && h2.streams.len() == 0 { break false }
+            if !c.receive()? { break true }
+        }
+    } catch { Lost {} => false }
+    if keep { c.h2 = .Some(move h2) }
+    keep
+}
+
+/// Dispatches all ready streams in `h2`. Returns false if the connection should close.
+priv fn flight_drive_streams(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    loop {
+        let ready_idx: Option<u64> = .None
+        for i in 0..h2.streams.len() {
+            if h2.streams[i].reset {
+                let sid: u32 = h2.streams[i].id
+                h2.remove_stream(sid)
+                ready_idx = .None
+                break
+            }
+            if !h2.streams[i].headers_done || h2.streams[i].dispatched { continue }
+            let path: str = flight.header_of(h2.streams[i].headers, ":path")
+            let is_handshake: bool = path == "${FLIGHT_SVC}Handshake"
+            if h2.streams[i].end_stream || (is_handshake && flight.grpc_has_message(h2.streams[i].body.view_of())) {
+                ready_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = ready_idx else { return true }
+        let sid: u32 = h2.streams[idx].id
+        let hdrs: Vec<flight.Header> = h2.streams[idx].headers.clone()
+        let body: Vec<u8> = h2.streams[idx].body.view_of().to_vec()
+        h2.streams[idx].body.clear()
+        h2.streams[idx].dispatched = true
+        c.asked_ns = std.perf.now_ns()
+        c.pace = new_pace(PATIENCE_NS)
+        flight_dispatch(mut c, mut d, mut h2, s, sid, hdrs, body)?
+        h2.remove_stream(sid)
+        h2_flush(mut c, mut d, mut h2)?
+    }
+}
+
+priv fn h2_flush(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if h2.tx.len() == 0 { return }
+    c.send(mut d.poller, h2.tx.view_of(), "")?
+    h2.tx.clear()
+}
+
+/// Non-blockingly drains incoming HTTP/2 control frames (PING, WINDOW_UPDATE, RST_STREAM).
+priv fn h2_pump(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    while c.rx.len() < 131_072 {
+        match (try c.receive()) {
+            .Ok(true) => {}
+            _ => break,
+        }
+    }
+    if c.rx.len() > 0 {
+        let ok: bool = (try h2.feed(mut c.rx)).is_ok()
+        h2_flush(mut c, mut d, mut h2)?
+        if !ok { fail Lost {} }
+    }
+}
+
+/// Sends `data` on `stream_id` respecting HTTP/2 connection and stream flow-control windows.
+/// Returns false if the client cancelled or closed the stream.
+priv fn h2_send_data(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, data: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let at: u64 = 0
+    while at < data.len() {
+        if h2.is_reset(stream_id) || h2.goaway_received { return false }
+        let wrote: u64 = h2.write_data_chunk(stream_id, data[at..data.len()], false)
+        if wrote > 0 {
+            at += wrote
+            h2_flush(mut c, mut d, mut h2)?
+            continue
+        }
+        h2_flush(mut c, mut d, mut h2)?
+        // Wait for peer WINDOW_UPDATE / PING / RST_STREAM.
+        let until: u64 = std.sys.Clock.now() + 30_000_000_000
+        while h2.send_allowance(stream_id) == 0 {
+            if h2.is_reset(stream_id) || h2.goaway_received { return false }
+            if !c.receive()? { c.wait(mut d.poller, until)? }
+            if c.rx.len() > 0 {
+                let ok: bool = (try h2.feed(mut c.rx)).is_ok()
+                h2_flush(mut c, mut d, mut h2)?
+                if !ok { fail Lost {} }
+            }
+        }
+    }
+    true
+}
+
+priv fn h2_send_error(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, status: u32, msg: str, headers_sent: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let block: std.bytes.Bytes = if headers_sent { flight.grpc_trailers(status, msg) } else { flight.grpc_trailers_only(status, msg) }
+    h2.write_headers(stream_id, block, true)
+    h2_flush(mut c, mut d, mut h2)?
+}
+
+priv fn h2_send_fault(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, f: Fault, headers_sent: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    h2_send_error(mut c, mut d, mut h2, stream_id, flight.grpc_status_of(f.status, f.sqlstate), f.message, headers_sent)?
+}
+
+priv fn h2_send_unary(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, payload: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let empty: Vec<flight.Header> = []
+    h2_send_unary_headers(mut c, mut d, mut h2, stream_id, payload, empty)?
+}
+
+priv fn h2_send_unary_headers(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, payload: [u8], extra: [flight.Header])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    h2.write_headers(stream_id, flight.grpc_response_headers(extra), false)
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 5)
+    flight.grpc_frame(mut framed, payload)
+    let _ = h2_send_data(mut c, mut d, mut h2, stream_id, framed)?
+    h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+    h2_flush(mut c, mut d, mut h2)?
+}
+
+/// Streams a complete in-memory Arrow IPC stream as FlightData messages on `stream_id`.
+priv fn h2_stream_ipc(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32, ipc: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let frames: Vec<(Vec<u8>, Vec<u8>)> = flight.ipc_stream_to_flight_frames(ipc) catch { e => {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INTERNAL, "Arrow IPC encoding error: $e", false)?
+        return
+    } }
+    h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+    h2_flush(mut c, mut d, mut h2)?
+    let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (hdr, body) in frames {
+        let fd: std.bytes.Bytes = flight.encode_flight_data(hdr, body)
+        gbuf.clear()
+        flight.grpc_frame(mut gbuf, fd)
+        if !h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)? { return }
+    }
+    h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+    h2_flush(mut c, mut d, mut h2)?
+}
+
+// ---- Auth & RPC Dispatch ----
+
+priv fn flight_bearer(hdrs: [flight.Header]) -> str {
+    let auth: str = flight.header_of(hdrs, "authorization")
+    if lower(auth).starts_with("bearer ") { return auth[7..auth.len()].trim() }
+    ""
+}
+
+priv fn flight_basic_token(hdrs: [flight.Header]) -> Option<str> {
+    let auth: str = flight.header_of(hdrs, "authorization")
+    if !lower(auth).starts_with("basic ") { return .None }
+    let encoded: str = auth[6..auth.len()].trim()
+    let raw = std.buf.new<u8>()
+    let _ = std.enc.base64_decode(std.bytes.of_str(encoded), std.enc.Base64.Standard, mut raw) catch { std.Malformed { .. } => return .None }
+    let decoded: str = std.bytes.to_str(Vec { items: raw }) catch { std.Malformed { .. } => return .None }
+    let parts: Vec<str> = decoded.split(":")
+    if parts.len() >= 2 && parts[1].len() > 0 { return .Some(parts[1].clone()) }
+    if parts.len() >= 1 { return .Some(parts[0].clone()) }
+    .None
+}
+
+priv fn flight_token_ok(s: Site, tok: str) -> bool {
+    s.cfg.token.len() == 0 || std.crypto.ct_eq(std.bytes.of_str(tok), std.bytes.of_str(s.cfg.token))
+}
+
+priv fn flight_authorize(s: Site, hdrs: [flight.Header]) fails { Fault } {
+    if s.cfg.token.len() > 0 {
+        let tok: str = flight_bearer(hdrs)
+        if !flight_token_ok(s, tok) { fail fault(401, "28000", "the token is missing or wrong") }
+        return
+    }
+    if s.cfg.issuer.len() > 0 { fail fault(401, "28000", "set ICEBLOOD_TOKEN for Arrow Flight") }
+    let authority: str = flight.header_of(hdrs, ":authority")
+    if authority.len() > 0 && !is_local(authority) { fail fault(403, "28000", STRAY) }
+}
+
+priv fn flight_dispatch(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, hdrs: [flight.Header], body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let path: str = flight.header_of(hdrs, ":path")
+    if !path.starts_with(FLIGHT_SVC) {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_UNIMPLEMENTED, "unknown service method: $path", false)?
+        return
+    }
+    let method: str = path[FLIGHT_SVC.len()..path.len()].clone()
+    if method == "Handshake" {
+        rpc_handshake(mut c, mut d, mut h2, s, stream_id, hdrs, body)?
+        return
+    }
+    if (try flight_authorize(s, hdrs)) is .Err(f) {
+        h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?
+        return
+    }
+    c.known = true
+    match method {
+        "ListFlights" => rpc_list_flights(mut c, mut d, mut h2, s, stream_id, body)?,
+        "GetFlightInfo" => rpc_get_flight_info(mut c, mut d, mut h2, s, stream_id, body)?,
+        "GetSchema" => rpc_get_schema(mut c, mut d, mut h2, s, stream_id, body)?,
+        "DoGet" => rpc_do_get(mut c, mut d, mut h2, s, stream_id, body)?,
+        "DoPut" => rpc_do_put(mut c, mut d, mut h2, s, stream_id, body)?,
+        "DoAction" => rpc_do_action(mut c, mut d, mut h2, s, stream_id, body)?,
+        "ListActions" => rpc_list_actions(mut c, mut d, mut h2, stream_id)?,
+        "DoExchange" => h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_UNIMPLEMENTED, "DoExchange is not implemented", false)?,
+        _ => h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_UNIMPLEMENTED, "unknown Flight method: $method", false)?,
+    }
+}
+
+priv fn first_grpc_msg(body: [u8]) -> Vec<u8> fails { Fault } {
+    let pos: u64 = 0
+    let got: Option<Vec<u8>> = flight.grpc_next_message(body, mut pos) catch { _ => fail fault(400, "08P01", "malformed gRPC request frame") }
+    got ?? []
+}
+
+priv fn all_grpc_msgs(body: [u8]) -> Vec<Vec<u8>> fails { Fault } {
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    loop {
+        let got: Option<Vec<u8>> = flight.grpc_next_message(body, mut pos) catch { _ => fail fault(400, "08P01", "malformed gRPC request frame") }
+        let .Some(m) = got else { break }
+        out.push(move m)
+    }
+    out
+}
+
+priv fn rpc_handshake(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, hdrs: [flight.Header], body: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let req_bytes: Vec<u8> = first_grpc_msg(body) catch { f => { h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?; return } }
+    let req: flight.HandshakeRequest = flight.decode_handshake_request(req_bytes) catch { _ => {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INVALID_ARGUMENT, "invalid HandshakeRequest", false)?
+        return
+    } }
+    let extra: Vec<flight.Header> = []
+    if s.cfg.token.len() > 0 {
+        let supplied: str = flight_bearer(hdrs)
+        if supplied.len() == 0 {
+            if flight_basic_token(hdrs) is .Some(b) { supplied = b }
+        }
+        if supplied.len() == 0 && req.payload.len() > 0 {
+            if (try flight.decode_basic_auth(req.payload)) is .Ok(ba) {
+                supplied = if ba.password.len() > 0 { ba.password } else { ba.username }
+            }
+        }
+        if !flight_token_ok(s, supplied) {
+            h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_UNAUTHENTICATED, "invalid credentials", false)?
+            return
+        }
+        extra.push(flight.Header { name: "authorization", value: "Bearer ${s.cfg.token}" })
+    }
+    c.known = true
+    let resp: std.bytes.Bytes = flight.encode_handshake_response(flight.HandshakeResponse { protocol_version: req.protocol_version, payload: [] })
+    h2_send_unary_headers(mut c, mut d, mut h2, stream_id, resp, extra)?
+}
+
+// ---- Internal Engine / Local Execution Helpers ----
+
+priv fn flight_req(method: Method, path: Vec<str>, query: Vec<(str, str)>, tx_id: str, sql_len: Option<u64>, body_len: u64) -> Request {
+    Request {
+        method: method, path: path.clone(), query: query.clone(), token: "", stray: false, codecs: [], max_streams: 1, query_id: "",
+        transaction: tx_id.clone(), body_len: body_len, sql_len: sql_len, expects: false, old: false, close: false, size: 0,
+    }
+}
+
+priv fn pack_sql_body(sql: str, params_ipc: [u8]) -> (Vec<u8>, Option<u64>) {
+    let sql_bytes: Vec<u8> = std.bytes.of_str(sql)
+    if params_ipc.len() == 0 { return (move sql_bytes, .None) }
+    let n: u64 = sql_bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + params_ipc.len())
+    out.push_bytes(sql_bytes)
+    out.push_bytes(params_ipc)
+    (out.into_vec(), .Some(n))
+}
+
+/// Reads an entire engine HTTP response body into memory (for small schema/metadata/DML responses).
+priv fn read_reply_body(mut d: Desk, s: Site, at: Seat, move p: Reply) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault }
+{
+    let Reply { link, status, body, .. } = move p
+    if status != 200 { fail told(mut d, s, at, Reply { link: move link, status: status, lines: [], body: body, flows: false }) }
+    let l: Conn = move link
+    let f: Frames = body
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while !f.done {
+        let used: u64 = 0
+        while used < l.rx.len() && !f.done {
+            let (from, to) = f.next(l.rx.view_of(), mut used)
+            out.push_bytes(l.rx.view_range(from, to))
+        }
+        l.rx.consume(used)
+        if f.done { break }
+        if (try hear(mut l, mut d)).is_err() {
+            l.close()
+            fail hung_up(s, at)
+        }
+    }
+    put_link(s, at, move l)
+    out.into_vec()
+}
+
+/// Sends a non-streaming request to an engine in front mode and collects its body.
+priv fn front_collect(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let at: Seat = seat_for(mut c, mut d, s, r, "")?
+    let got: Result<Reply, Fault> = try {
+        let l: Conn = send_ask(mut d, s, at, r, "", body)?
+        reply(mut d, s, at, move l)?
+    }
+    release_seat(s, r, at, c.spare)
+    let p: Reply = got?
+    read_reply_body(mut d, s, at, move p)?
+}
+
+/// Strips the trailing 8-byte Arrow IPC EOS (`0xFFFFFFFF 0x00000000`) from a schema-only stream.
+priv fn strip_eos(raw: [u8]) -> Vec<u8> {
+    if raw.len() >= 8 {
+        let n: u64 = raw.len()
+        if std.bytes.load_u32_le(raw, n - 8) == 0xffff_ffffu32 && std.bytes.load_u32_le(raw, n - 4) == 0u32 {
+            return raw[0..n - 8].to_vec()
+        }
+    }
+    raw.to_vec()
+}
+
+/// Plans `sql` (with optional bound parameters and transaction) and returns its encapsulated Arrow IPC Schema message.
+priv fn flight_schema_ipc(mut c: Conn, mut d: Desk, s: Site, sql: str, params_ipc: [u8], tx_id: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Fault }
+{
+    if s.fronts() {
+        let (body, slen) = pack_sql_body(sql, params_ipc)
+        let r: Request = flight_req(.Post, ["v1", "schema"], [], tx_id, slen, body.len())
+        let raw: Vec<u8> = front_collect(mut c, mut d, s, r, body)?
+        return strip_eos(raw)
+    }
+    let r: Request = flight_req(.Post, ["v1", "schema"], [], tx_id, .None, 0)
+    let vals: Vec<engine.Value> = values_in(params_ipc)?
+    let (names, types, shapes) = plan_columns(d, s, r, sql, vals)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    results.write_schema(mut out, results.schema(names, types, shapes), .None) catch { e => fail fault(500, "XX000", "$e") }
+    out.into_vec()
+}
+
+/// Lists namespaces (`tables == false`) or tables (`tables == true`) under `parent`.
+priv fn flight_list_names(mut c: Conn, mut d: Desk, s: Site, parent: str, tables: bool, tx_id: str) -> Vec<Vec<str>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, objstore.Host } fails { Fault }
+{
+    if !s.fronts() {
+        let r: Request = flight_req(.Get, ["v1", if tables { "tables" } else { "namespaces" }], [], tx_id, .None, 0)
+        return list(d, s, r, parent, tables)?
+    }
+    let qp: Vec<(str, str)> = if parent.len() > 0 { [(if tables { "namespace" } else { "parent" }, parent.clone())] } else { [] }
+    let r: Request = flight_req(.Get, ["v1", if tables { "tables" } else { "namespaces" }], qp, tx_id, .None, 0)
+    let raw: Vec<u8> = front_collect(mut c, mut d, s, r, "")?
+    parse_names_json(raw, if tables { "tables" } else { "namespaces" })?
+}
+
+priv fn parse_names_json(raw: [u8], key: str) -> Vec<Vec<str>> fails { Fault } {
+    let out: Vec<Vec<str>> = []
+    try {
+        let cur: std.json.Cursor = std.json.Cursor.new(raw)
+        let arr: std.json.Cursor = cur.field(key)?
+        while arr.next_elem()? is .Some(p) {
+            let parts: std.json.Cursor = p
+            let path: Vec<str> = []
+            while parts.next_elem()? is .Some(part) { path.push(part.as_str()?) }
+            out.push(move path)
+        }
+    } catch { std.json.Bad { .. } => fail fault(500, "XX000", "engine returned malformed catalog JSON") }
+    out
+}
+
+priv fn quote_ident(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+priv fn path_to_sql(path: [str]) -> str fails { Fault } {
+    if path.len() == 0 { fail fault(400, "08P01", "empty FlightDescriptor path") }
+    let parts: Vec<str> = [quote_ident(p) for p in path]
+    "SELECT * FROM ${std.text.join(parts, ".")}"
+}
+
+priv fn register_ticket(s: Site, sql: str, params_ipc: [u8], tx_id: str, precomputed_ipc: Option<Vec<u8>> = .None) -> (str, Vec<u8>) needs { std.sys.Clock, std.sys.Random } fails { Fault } {
+    let handle: str = new_id()?
+    let qid: str = new_id()?
+    let now: u64 = std.sys.Clock.now()
+    s.flight_state.with(|mut fs: FlightState| {
+        fs.put_ticket(FlightTicket {
+            handle: handle.clone(), query_id: qid.clone(), sql: sql.clone(),
+            transaction_id: tx_id.clone(), params_ipc: params_ipc.to_vec(), precomputed_ipc: precomputed_ipc.clone(), touched_ns: now,
+        }, now)
+    })
+    let ticket_bytes: std.bytes.Bytes = flight.encode_ticket_statement_any(std.bytes.of_str(handle))
+    (move qid, ticket_bytes.into_vec())
+}
+
+/// Runs a statement and collects its complete Arrow IPC stream (used for eager DDL/DML execution in GetFlightInfo and DoPut).
+priv fn flight_run_collect_ipc(mut c: Conn, mut d: Desk, s: Site, sql: str, params_ipc: [u8], tx_id: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    let qid: str = new_id()?
+    let (body, slen) = pack_sql_body(sql, params_ipc)
+    let r: Request = flight_req(.Post, ["v1", "query"], [], tx_id, slen, body.len())
+    r.query_id = qid.clone()
+    if s.fronts() {
+        let now: u64 = std.sys.Clock.now()
+        if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(qid, now)).err() }) is .Some(f) { fail f.clone() }
+        let (at, p) = run_on_engine(mut c, mut d, s, r, qid, body) catch { f => {
+            let end: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.end(qid, f, end) })
+            fail f
+        } }
+        let flows: bool = p.flows
+        let streams: u64 = std.num.max(reply_number(p, "Iceblood-Streams"), 1)
+        let ready: u64 = std.sys.Clock.now()
+        if !s.queries.with(|mut q: Registry| -> bool { q.open(qid, streams, ready) }) {
+            let Reply { link, .. } = move p
+            link.close()
+            fail s.queries.with(|mut q: Registry| -> Fault { q.why(qid) })
+        }
+        let ipc: Vec<u8> = read_reply_body(mut d, s, at, move p)?
+        if flows { end_flow(mut d, s, at, qid, .Whole) }
+        let done_ns: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.finish(qid, true, done_ns) })
+        return move ipc
+    }
+    let vals: Vec<engine.Value> = values_in(params_ipc)?
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    let (a, _) = execute(d.place, s, k, r, qid, sql, vals, .None)?
+    let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_err: Option<Fault> = try {
+        let shape: results.Shape = results.Shape.of(a)
+        results.write_schema(mut ipc, results.schema(a.names, results.types_of(a), a.shapes()), .None) catch { e => fail fault(500, "XX000", "$e") }
+        let body_buf: arrow.BatchBody = arrow.BatchBody.new(.None)
+        let head_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        for b in 0..shape.batches() {
+            head_buf.clear()
+            results.encode(a, shape, b, mut body_buf, mut head_buf) catch { e => fail fault(500, "XX000", "$e") }
+            ipc.push_bytes(head_buf)
+            ipc.push_bytes(body_buf.bytes())
+        }
+        arrow.write_end_of_stream(mut ipc)
+        .None
+    } catch { f => .Some(f) }
+    a.close()
+    if enc_err is .Some(f) { fail f }
+    ipc.into_vec()
+}
+
+/// Extracts the first encapsulated IPC message (Schema) from a full IPC stream.
+priv fn first_ipc_schema(ipc: [u8]) -> Vec<u8> {
+    let parsed: Result<Option<arrow.EncapsulatedMessage>, arrow.Error> = try arrow.parse_encapsulated_message(ipc, 0, arrow.IpcReadOptions {})
+    match parsed {
+        .Ok(.Some(m)) => ipc[0..m.next_pos].to_vec(),
+        _ => strip_eos(ipc),
+    }
+}
+
+/// Builds `flight.Info` for a SQL statement; mutating DDL/DML executes eagerly so DB-API clients that
+/// skip `DoGet` still observe the side effect and schema matches `DoGet` exactly.
+priv fn flight_info_for_sql(mut c: Conn, mut d: Desk, s: Site, desc: flight.Descriptor, sql: str, params_ipc: [u8], tx_id: str, allow_eager: bool) -> flight.Info
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    if allow_eager && engine.may_change(sql) {
+        let ipc: Vec<u8> = flight_run_collect_ipc(mut c, mut d, s, sql, params_ipc, tx_id)?
+        let sch: Vec<u8> = first_ipc_schema(ipc)
+        let (_, tbytes) = register_ticket(s, sql, params_ipc, tx_id, .Some(move ipc))?
+        return make_info(move sch, desc, move tbytes)
+    }
+    let sch: Vec<u8> = flight_schema_ipc(mut c, mut d, s, sql, params_ipc, tx_id)?
+    let (_, tbytes) = register_ticket(s, sql, params_ipc, tx_id)?
+    make_info(move sch, desc, move tbytes)
+}
+
+// ---- GetFlightInfo / GetSchema / ListFlights ----
+
+priv fn flight_info_for_descriptor(mut c: Conn, mut d: Desk, s: Site, desc: flight.Descriptor, allow_eager: bool = true) -> flight.Info
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    if desc.kind == flight.DESC_PATH {
+        let sql: str = path_to_sql(desc.path)?
+        let sch: Vec<u8> = flight_schema_ipc(mut c, mut d, s, sql, "", "")?
+        let (_, tbytes) = register_ticket(s, sql, "", "")?
+        return make_info(move sch, desc, move tbytes)
+    }
+    if desc.kind != flight.DESC_CMD { fail fault(400, "08P01", "unsupported FlightDescriptor type") }
+    if flight.unpack_any(desc.cmd) is .Some(any) && any.type_url.starts_with(flight.SQL_PREFIX) {
+        return flight_sql_info(mut c, mut d, s, desc, any, allow_eager)?
+    }
+    // Plain Arrow Flight: raw UTF-8 SQL in FlightDescriptor.cmd.
+    let sql: str = text_of(desc.cmd)?
+    flight_info_for_sql(mut c, mut d, s, desc, sql, "", "", allow_eager)?
+}
+
+priv fn make_info(move schema: Vec<u8>, desc: flight.Descriptor, move ticket: Vec<u8>) -> flight.Info {
+    flight.Info {
+        schema: move schema,
+        descriptor: .Some(desc.clone()),
+        endpoints: [flight.Endpoint { ticket: flight.Ticket { ticket: move ticket } }],
+        total_records: -1,
+        total_bytes: -1,
+    }
+}
+
+priv fn flight_sql_info(mut c: Conn, mut d: Desk, s: Site, desc: flight.Descriptor, any: flight.AnyMsg, allow_eager: bool) -> flight.Info
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    match any.type_url {
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandStatementQuery" => {
+            let cmd: flight.CmdStatementQuery = flight.decode_cmd_statement(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandStatementQuery") }
+            let tx: str = text_of(cmd.transaction_id)?
+            flight_info_for_sql(mut c, mut d, s, desc, cmd.query, "", tx, allow_eager)?
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandPreparedStatementQuery" => {
+            let cmd: flight.CmdPreparedQuery = flight.decode_cmd_prepared(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandPreparedStatementQuery") }
+            let handle: str = text_of(cmd.handle)?
+            let now: u64 = std.sys.Clock.now()
+            let .Some(stmt) = s.flight_state.with(|mut fs: FlightState| -> Option<PreparedStmt> { fs.get_prepared(handle, now) }) else {
+                fail fault(404, "02000", "unknown prepared statement handle")
+            }
+            flight_info_for_sql(mut c, mut d, s, desc, stmt.sql, stmt.params_ipc, stmt.transaction_id, allow_eager)?
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetCatalogs" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_catalogs()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetDbSchemas" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_db_schemas()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetTables" => {
+            let cmd: flight.CmdGetTables = flight.decode_cmd_get_tables(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandGetTables") }
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_tables(cmd.include_schema)) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetTableTypes" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_table_types()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetSqlInfo" => {
+            make_info(flight.sql_info_schema_ipc(), desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetPrimaryKeys" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_primary_keys()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetImportedKeys"
+        | "type.googleapis.com/arrow.flight.protocol.sql.CommandGetExportedKeys"
+        | "type.googleapis.com/arrow.flight.protocol.sql.CommandGetCrossReference" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_foreign_keys()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetXdbcTypeInfo" => {
+            let sch: Vec<u8> = flight.schema_ipc_bytes(flight.schema_get_xdbc_type_info()) catch { e => fail fault(500, "XX000", "$e") }
+            make_info(move sch, desc, desc.cmd.clone())
+        }
+        u => fail fault(501, "0A000", "unsupported Flight SQL command: $u"),
+    }
+}
+
+priv fn rpc_get_flight_info(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let got: Result<flight.Info, Fault> = try {
+        let msg: Vec<u8> = first_grpc_msg(body)?
+        let desc: flight.Descriptor = flight.decode_descriptor(msg) catch { _ => fail fault(400, "08P01", "invalid FlightDescriptor") }
+        flight_info_for_descriptor(mut c, mut d, s, desc, true)?
+    }
+    match move got {
+        .Ok(info) => h2_send_unary(mut c, mut d, mut h2, stream_id, flight.encode_flight_info(info))?,
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+    }
+}
+
+priv fn rpc_get_schema(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let got: Result<flight.Info, Fault> = try {
+        let msg: Vec<u8> = first_grpc_msg(body)?
+        let desc: flight.Descriptor = flight.decode_descriptor(msg) catch { _ => fail fault(400, "08P01", "invalid FlightDescriptor") }
+        flight_info_for_descriptor(mut c, mut d, s, desc, false)?
+    }
+    match move got {
+        .Ok(info) => h2_send_unary(mut c, mut d, mut h2, stream_id, flight.encode_schema_result(info.schema))?,
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+    }
+}
+
+priv fn rpc_list_flights(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let crit_expr: str = ""
+    if (try first_grpc_msg(body)) is .Ok(msg) {
+        if (try flight.decode_criteria(msg)) is .Ok(cr) {
+            crit_expr = std.text.from_utf8_lossy(cr.expression)
+        }
+    }
+    let infos: Result<Vec<flight.Info>, Fault> = try {
+        let out: Vec<flight.Info> = []
+        let spaces: Vec<Vec<str>> = [[]]
+        for ns in flight_list_names(mut c, mut d, s, "", false, "")? { spaces.push(ns.clone()) }
+        for ns in spaces {
+            let ns_key: str = std.text.join(ns, "\u{1f}")
+            for tbl in flight_list_names(mut c, mut d, s, ns_key, true, "")? {
+                let dotted: str = std.text.join(tbl, ".")
+                if crit_expr.len() > 0 && !dotted.contains(crit_expr) { continue }
+                let desc = flight.Descriptor { kind: flight.DESC_PATH, cmd: [], path: tbl.clone() }
+                if (try flight_info_for_descriptor(mut c, mut d, s, desc, false)) is .Ok(info) { out.push(move info) }
+            }
+        }
+        out
+    }
+    match move infos {
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+        .Ok(list_infos) => {
+            h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+            let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for info in list_infos {
+                gbuf.clear()
+                flight.grpc_frame(mut gbuf, flight.encode_flight_info(info))
+                if !h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)? { return }
+            }
+            h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+            h2_flush(mut c, mut d, mut h2)?
+        }
+    }
+}
+
+// ---- DoGet ----
+
+priv fn rpc_do_get(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let ticket_bytes: Vec<u8> = try {
+        let msg: Vec<u8> = first_grpc_msg(body)?
+        let t: flight.Ticket = flight.decode_ticket(msg) catch { _ => fail fault(400, "08P01", "invalid Ticket") }
+        t.ticket
+    } catch { f => { h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?; return } }
+
+    if flight.unpack_any(ticket_bytes) is .Some(any) && any.type_url.starts_with(flight.SQL_PREFIX) {
+        if any.type_url == flight.URL_TICKET_STATEMENT_QUERY {
+            let handle_bytes: Vec<u8> = flight.decode_ticket_statement(any.value) catch { _ => {
+                h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INVALID_ARGUMENT, "invalid TicketStatementQuery", false)?
+                return
+            } }
+            let handle: str = std.bytes.to_str(handle_bytes) catch { _ => {
+                h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INVALID_ARGUMENT, "ticket handle is not UTF-8", false)?
+                return
+            } }
+            let now: u64 = std.sys.Clock.now()
+            let .Some(tk) = s.flight_state.with(|mut fs: FlightState| -> Option<FlightTicket> { fs.get_ticket(handle, now) }) else {
+                h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_NOT_FOUND, "unknown or expired Flight ticket", false)?
+                return
+            }
+            if tk.precomputed_ipc is .Some(ipc) {
+                h2_stream_ipc(mut c, mut d, mut h2, stream_id, ipc)?
+                return
+            }
+            flight_stream_query(mut c, mut d, mut h2, s, stream_id, tk.query_id, tk.sql, tk.params_ipc, tk.transaction_id)?
+            return
+        }
+        // Flight SQL metadata tickets.
+        let ipc: Result<std.bytes.Bytes, Fault> = try flight_sql_metadata_ipc(mut c, mut d, s, any)
+        match move ipc {
+            .Ok(bytes) => h2_stream_ipc(mut c, mut d, mut h2, stream_id, bytes)?,
+            .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+        }
+        return
+    }
+    // Raw SQL ticket fallback (direct DoGet with SQL bytes).
+    let sql: str = std.bytes.to_str(ticket_bytes) catch { _ => {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INVALID_ARGUMENT, "ticket is not valid UTF-8 SQL", false)?
+        return
+    } }
+    let qid: str = new_id() catch { f => { h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?; return } }
+    flight_stream_query(mut c, mut d, mut h2, s, stream_id, qid, sql, "", "")?
+}
+
+priv fn flight_sql_metadata_ipc(mut c: Conn, mut d: Desk, s: Site, any: flight.AnyMsg) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Fault }
+{
+    match any.type_url {
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetCatalogs" => {
+            flight.build_catalogs_ipc([""]) catch { e => fail fault(500, "XX000", "$e") }
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetDbSchemas" => {
+            let cmd: flight.CmdGetDbSchemas = flight.decode_cmd_get_db_schemas(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandGetDbSchemas") }
+            let rows: Vec<(Option<str>, str)> = []
+            let cat_ok: bool = match cmd.catalog { .Some(pat) => pat.len() == 0 || flight.sql_like_match("", pat), .None => true }
+            if cat_ok {
+                let top_tables: Vec<Vec<str>> = flight_list_names(mut c, mut d, s, "", true, "")?
+                if top_tables.len() > 0 && like_opt("", cmd.schema_pattern) { rows.push((.Some(""), "")) }
+                for ns in flight_list_names(mut c, mut d, s, "", false, "")? {
+                    let dotted: str = std.text.join(ns, ".")
+                    if like_opt(dotted, cmd.schema_pattern) { rows.push((.Some(""), move dotted)) }
+                }
+            }
+            flight.build_db_schemas_ipc(rows) catch { e => fail fault(500, "XX000", "$e") }
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetTables" => {
+            let cmd: flight.CmdGetTables = flight.decode_cmd_get_tables(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandGetTables") }
+            let rows: Vec<flight.TableRow> = []
+            let cat_ok: bool = match cmd.catalog { .Some(pat) => pat.len() == 0 || flight.sql_like_match("", pat), .None => true }
+            let type_ok: bool = cmd.table_types.len() == 0 || cmd.table_types.any(|t: str| -> bool { lower(t) == "table" })
+            if cat_ok && type_ok {
+                let spaces: Vec<Vec<str>> = [[]]
+                for ns in flight_list_names(mut c, mut d, s, "", false, "")? { spaces.push(ns.clone()) }
+                for ns in spaces {
+                    let dotted: str = std.text.join(ns, ".")
+                    if !like_opt(dotted, cmd.schema_pattern) { continue }
+                    let ns_key: str = std.text.join(ns, "\u{1f}")
+                    for tbl in flight_list_names(mut c, mut d, s, ns_key, true, "")? {
+                        if tbl.len() == 0 { continue }
+                        let tname: str = tbl[tbl.len() - 1].clone()
+                        if !like_opt(tname, cmd.table_pattern) { continue }
+                        let tsch: Vec<u8> = if cmd.include_schema {
+                            flight_schema_ipc(mut c, mut d, s, path_to_sql(tbl)?, "", "") catch { Fault { .. } => [] }
+                        } else { [] }
+                        rows.push(flight.TableRow { catalog: .Some(""), schema: dotted.clone(), name: move tname, kind: "TABLE", table_schema: move tsch })
+                    }
+                }
+            }
+            flight.build_tables_ipc(rows, cmd.include_schema) catch { e => fail fault(500, "XX000", "$e") }
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetTableTypes" => {
+            flight.build_table_types_ipc(["TABLE"]) catch { e => fail fault(500, "XX000", "$e") }
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetSqlInfo" => {
+            let cmd: flight.CmdGetSqlInfo = flight.decode_cmd_get_sql_info(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandGetSqlInfo") }
+            let info_cfg = flight.SqlInfoConfig {
+                version: version.NUMBER.clone(),
+                read_only: s.cfg.max_transactions == 0,
+                transactions: s.fronts() && s.cfg.max_transactions > 0,
+            }
+            let entries: Vec<flight.SqlInfoEntry> = flight.default_sql_info(info_cfg, cmd.info)
+            flight.build_sql_info_ipc(entries)
+        }
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetPrimaryKeys" => empty_stream_of(flight.schema_get_primary_keys())?,
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetImportedKeys"
+        | "type.googleapis.com/arrow.flight.protocol.sql.CommandGetExportedKeys"
+        | "type.googleapis.com/arrow.flight.protocol.sql.CommandGetCrossReference" => empty_stream_of(flight.schema_get_foreign_keys())?,
+        "type.googleapis.com/arrow.flight.protocol.sql.CommandGetXdbcTypeInfo" => empty_stream_of(flight.schema_get_xdbc_type_info())?,
+        u => fail fault(501, "0A000", "unsupported Flight SQL ticket: $u"),
+    }
+}
+
+priv fn like_opt(val: str, pat: Option<str>) -> bool {
+    match pat { .Some(p) => flight.sql_like_match(val, p), .None => true }
+}
+
+priv fn empty_stream_of(s: arrow.Schema) -> std.bytes.Bytes fails { Fault } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut out, s, arrow.IpcWriteOptions {}) catch { e => fail fault(500, "XX000", "$e") }
+    arrow.write_end_of_stream(mut out)
+    out
+}
+
+// ---- Query Streaming (DoGet) in Front+Engine and In-Process Modes ----
+
+priv fn flight_stream_query(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, qid: str, sql: str, params_ipc: [u8], tx_id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    if s.fronts() {
+        flight_stream_front(mut c, mut d, mut h2, s, stream_id, qid, sql, params_ipc, tx_id)?
+    } else {
+        flight_stream_local(mut c, mut d, mut h2, s, stream_id, qid, sql, params_ipc, tx_id)?
+    }
+}
+
+priv fn reply_number(p: Reply, name: str) -> u64 {
+    for l in p.lines { if l.starts_with("$name: ") { return (try std.text.parse_u64(l[name.len() + 2..l.len()])).ok() ?? 0 } }
+    0
+}
+
+priv fn flight_open_front(mut c: Conn, mut d: Desk, s: Site, r: Request, qid: str, body: [u8]) -> (Seat, Reply)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(qid, now)).err() }) is .Some(f) { fail f.clone() }
+    let (at, p) = run_on_engine(mut c, mut d, s, r, qid, body) catch { f => {
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.end(qid, f, end) })
+        fail f
+    } }
+    let streams: u64 = reply_number(p, "Iceblood-Streams")
+    let ready: u64 = std.sys.Clock.now()
+    if !s.queries.with(|mut q: Registry| -> bool { q.open(qid, streams, ready) }) {
+        let Reply { link, .. } = move p
+        link.close()
+        fail s.queries.with(|mut q: Registry| -> Fault { q.why(qid) })
+    }
+    (at, move p)
+}
+
+/// Streams a query result from an engine subprocess directly into HTTP/2 FlightData frames.
+priv fn flight_stream_front(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, qid: str, sql: str, params_ipc: [u8], tx_id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost }
+{
+    let (body, slen) = pack_sql_body(sql, params_ipc)
+    let r: Request = flight_req(.Post, ["v1", "query"], [], tx_id, slen, body.len())
+    r.query_id = qid.clone()
+    let got: Result<(Seat, Reply), Fault> = try flight_open_front(mut c, mut d, s, r, qid, body)
+    match move got {
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+        .Ok(pair) => {
+            let (at, p) = move pair
+            let flows: bool = p.flows
+            // Stream incremental Arrow IPC messages from engine `Reply.link` as FlightData frames.
+            let how: Passed = stream_reply_as_flight(mut c, mut d, mut h2, s, at, stream_id, qid, move p)?
+            if flows { end_flow(mut d, s, at, qid, how) }
+            if how == .Engine { let _ = hung_up(s, at) }
+            let done_ns: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.finish(qid, how == .Whole, done_ns) })
+            if how == .Whole {
+                h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+                h2_flush(mut c, mut d, mut h2)?
+            } else if how == .Engine {
+                h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INTERNAL, "query stream interrupted by engine", true)?
+            }
+        }
+    }
+}
+
+/// Incrementally parses encapsulated Arrow IPC messages from an engine `Reply` and sends them as FlightData.
+priv fn stream_reply_as_flight(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, at: Seat, stream_id: u32, qid: str, move p: Reply) -> Passed
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost }
+{
+    let Reply { link, body, .. } = move p
+    let l: Conn = move link
+    let f: Frames = body
+    let ipc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let opts = arrow.IpcReadOptions {}
+    let outcome: Option<Passed> = .None
+    let client_lost: bool = false
+    h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+    if (try h2_flush(mut c, mut d, mut h2)).is_err() {
+        front_cancel(mut d, s, qid)
+        client_lost = true
+        outcome = .Some(.Client)
+    }
+    while outcome is .None {
+        let used: u64 = 0
+        while used < l.rx.len() && !f.done {
+            let (from, to) = f.next(l.rx.view_of(), mut used)
+            ipc.push_bytes(l.rx.view_range(from, to))
+        }
+        l.rx.consume(used)
+        // Drain every complete Arrow IPC message currently buffered in `ipc`.
+        loop {
+            let need: Option<(u64, u64, u64, u64, u64)> = peek_complete_ipc(ipc.view_of(), opts)
+            let .Some((fb_s, fb_l, body_s, body_l, next_pos)) = need else { break }
+            if fb_l == 0 {
+                // EOS marker reached.
+                ipc.consume(next_pos)
+                break
+            }
+            let fd: std.bytes.Bytes = flight.encode_flight_data(ipc.view_range(fb_s, fb_s + fb_l), ipc.view_range(body_s, body_s + body_l))
+            ipc.consume(next_pos)
+            gbuf.clear()
+            flight.grpc_frame(mut gbuf, fd)
+            let sent: Result<bool, Lost> = try {
+                h2_pump(mut c, mut d, mut h2)?
+                if h2.is_reset(stream_id) { false } else { h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)? }
+            }
+            match sent {
+                .Ok(true) => {}
+                .Ok(false) => {
+                    front_cancel(mut d, s, qid)
+                    outcome = .Some(.Client)
+                    break
+                }
+                .Err(_) => {
+                    front_cancel(mut d, s, qid)
+                    client_lost = true
+                    outcome = .Some(.Client)
+                    break
+                }
+            }
+        }
+        if outcome is .Some(_) { break }
+        if f.done {
+            outcome = .Some(.Whole)
+            break
+        }
+        if (try h2_pump(mut c, mut d, mut h2)).is_err() {
+            front_cancel(mut d, s, qid)
+            client_lost = true
+            outcome = .Some(.Client)
+            break
+        }
+        if h2.is_reset(stream_id) {
+            front_cancel(mut d, s, qid)
+            outcome = .Some(.Client)
+            break
+        }
+        let ok: bool = try {
+            if l.rx.len() == 0 { hear(mut l, mut d)? }
+            while l.rx.len() < GATHER && l.receive()? {}
+            true
+        } catch { Lost {} => l.rx.len() > 0 }
+        if !ok { outcome = .Some(.Engine) }
+    }
+    if outcome == .Some(.Whole) { put_link(s, at, move l) } else { l.close() }
+    if client_lost { fail Lost {} }
+    outcome ?? .Engine
+}
+
+/// Checks if `buf` starts with a complete encapsulated Arrow IPC message.
+/// Returns `.Some((fb_start, fb_len, body_start, body_len, next_pos))`, with `fb_len == 0` on EOS,
+/// or `.None` if more bytes are needed.
+priv fn peek_complete_ipc(buf: [u8], opts: arrow.IpcReadOptions) -> Option<(u64, u64, u64, u64, u64)> {
+    if buf.len() < 8 { return .None }
+    if std.bytes.load_u32_le(buf, 0) == 0xffff_ffffu32 && std.bytes.load_u32_le(buf, 4) == 0u32 {
+        return .Some((0, 0, 0, 0, 8))
+    }
+    let parsed: Result<Option<arrow.EncapsulatedMessage>, arrow.Error> = try arrow.parse_encapsulated_message(buf, 0, opts)
+    match parsed {
+        .Ok(.Some(m)) => .Some((m.fb_start, m.fb_len, m.body_start, m.body_len, m.next_pos)),
+        .Ok(.None) => .Some((0, 0, 0, 0, 4)),
+        .Err(_) => .None,
+    }
+}
+
+/// Streams a query result from an in-process slot directly into HTTP/2 FlightData frames.
+priv fn flight_stream_local(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, qid: str, sql: str, params_ipc: [u8], tx_id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let r: Request = flight_req(.Post, ["v1", "query"], [], tx_id, .None, 0)
+    r.query_id = qid.clone()
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(qid, now)).err() }) is .Some(f) {
+        h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?
+        return
+    }
+    let vals: Vec<engine.Value> = values_in(params_ipc) catch { f => {
+        note_failure(s, qid, f)
+        h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?
+        return
+    } }
+    let ran: Result<Option<std.sync.Shared<Rows>>, Fault> = try run(d.place, s, r, qid, sql, vals, .None)
+    let found: Option<std.sync.Shared<Rows>> = match move ran {
+        .Ok(x) => move x,
+        .Err(f) => {
+            note_failure(s, qid, f)
+            h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?
+            return
+        }
+    }
+    let .Some(rows) = move found else {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INTERNAL, "query produced no rows handle", false)?
+        return
+    }
+    let at: u64 = std.sys.Clock.now()
+    if !s.queries.with(|mut q: Registry| -> bool { q.offer(qid, rows, 1, at) }) {
+        rows.release()
+        let why: Fault = s.queries.with(|mut q: Registry| -> Fault { q.why(qid) })
+        h2_send_fault(mut c, mut d, mut h2, stream_id, why, false)?
+        return
+    }
+    let sent: Result<bool, Lost> = try flight_stream_rows(mut c, mut d, mut h2, s, stream_id, qid, rows)
+    rows.release()
+    let ok: bool = sent is .Ok(true)
+    let done_ns: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(qid, ok, done_ns) })
+    let _ = sent?
+}
+
+priv fn flight_stream_rows(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, qid: str, rows: std.sync.Shared<Rows>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let (batches, sch_bytes) = rows.with(|x: Rows| -> (u64, Option<std.bytes.Bytes>) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if (try results.write_schema(mut out, x.schema, .None)).is_ok() { (x.shape.batches(), .Some(move out)) } else { (0, .None) }
+    })
+    let .Some(enc_sch) = move sch_bytes else {
+        h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INTERNAL, "failed to encode schema", false)?
+        return false
+    }
+    h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+    let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sch_fd: std.bytes.Bytes = flight.encode_flight_data(flight.strip_ipc_encapsulation(enc_sch.view_of()), "")
+    flight.grpc_frame(mut gbuf, sch_fd)
+    let ok: bool = h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)?
+    let batch_buf = Batch { head: std.bytes.Bytes.new(), body: arrow.BatchBody.new(.None), failed: false }
+    let b: u64 = 0
+    while ok && b < batches {
+        h2_pump(mut c, mut d, mut h2)?
+        if h2.is_reset(stream_id) || s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(qid) }) {
+            ok = false
+            break
+        }
+        rows.with(|x: Rows| { encode(x, b, mut batch_buf) })
+        if batch_buf.failed {
+            h2_send_error(mut c, mut d, mut h2, stream_id, flight.GRPC_INTERNAL, "failed to encode record batch", true)?
+            return false
+        }
+        let fd: std.bytes.Bytes = flight.encode_flight_data(flight.strip_ipc_encapsulation(batch_buf.head.view_of()), batch_buf.body.bytes())
+        gbuf.clear()
+        flight.grpc_frame(mut gbuf, fd)
+        ok = h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)?
+        b += 1
+    }
+    if ok {
+        h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+        h2_flush(mut c, mut d, mut h2)?
+    }
+    ok
+}
+
+// ---- DoPut (DML Updates & Prepared Statement Parameter Binding) ----
+
+priv fn rpc_do_put(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
+    let res: Result<Vec<u8>, Fault> = try {
+        let raw_msgs: Vec<Vec<u8>> = all_grpc_msgs(body)?
+        if raw_msgs.len() == 0 { fail fault(400, "08P01", "empty DoPut stream") }
+        let fds: Vec<flight.Data> = []
+        for m in raw_msgs {
+            fds.push(flight.decode_flight_data(m) catch { _ => fail fault(400, "08P01", "invalid FlightData") })
+        }
+        let .Some(desc) = fds[0].descriptor else { fail fault(400, "08P01", "missing FlightDescriptor in DoPut") }
+        let .Some(any) = flight.unpack_any(desc.cmd) else { fail fault(501, "0A000", "DoPut requires a Flight SQL command") }
+        let param_ipc: Vec<u8> = collect_do_put_ipc(fds)
+        match any.type_url {
+            "type.googleapis.com/arrow.flight.protocol.sql.CommandStatementUpdate" => {
+                let cmd: flight.CmdStatementQuery = flight.decode_cmd_statement(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandStatementUpdate") }
+                let tx: str = text_of(cmd.transaction_id)?
+                let count: i64 = flight_exec_update(mut c, mut d, s, cmd.query, "", tx)?
+                flight.encode_do_put_update_result(count).into_vec()
+            }
+            "type.googleapis.com/arrow.flight.protocol.sql.CommandPreparedStatementQuery" => {
+                let cmd: flight.CmdPreparedQuery = flight.decode_cmd_prepared(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandPreparedStatementQuery") }
+                let handle: str = text_of(cmd.handle)?
+                if param_ipc.len() > 0 { let _ = values_in(param_ipc)? }
+                let now: u64 = std.sys.Clock.now()
+                let ok: bool = s.flight_state.with(|mut fs: FlightState| -> bool { fs.bind_prepared(handle, move param_ipc, now) })
+                if !ok { fail fault(404, "02000", "unknown prepared statement handle") }
+                flight.encode_do_put_prepared_result(std.bytes.of_str(handle)).into_vec()
+            }
+            "type.googleapis.com/arrow.flight.protocol.sql.CommandPreparedStatementUpdate" => {
+                let cmd: flight.CmdPreparedQuery = flight.decode_cmd_prepared(any.value) catch { _ => fail fault(400, "08P01", "invalid CommandPreparedStatementUpdate") }
+                let handle: str = text_of(cmd.handle)?
+                let now: u64 = std.sys.Clock.now()
+                if param_ipc.len() > 0 {
+                    let _ = values_in(param_ipc)?
+                    let _ = s.flight_state.with(|mut fs: FlightState| -> bool { fs.bind_prepared(handle, param_ipc.clone(), now) })
+                }
+                let .Some(stmt) = s.flight_state.with(|mut fs: FlightState| -> Option<PreparedStmt> { fs.get_prepared(handle, now) }) else {
+                    fail fault(404, "02000", "unknown prepared statement handle")
+                }
+                let count: i64 = flight_exec_update(mut c, mut d, s, stmt.sql, stmt.params_ipc, stmt.transaction_id)?
+                flight.encode_do_put_update_result(count).into_vec()
+            }
+            u => fail fault(501, "0A000", "unsupported DoPut command: $u"),
+        }
+    }
+    match move res {
+        .Ok(meta) => h2_send_unary(mut c, mut d, mut h2, stream_id, flight.encode_put_result(meta))?,
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+    }
+}
+
+priv fn collect_do_put_ipc(fds: [flight.Data]) -> Vec<u8> {
+    let has_data: bool = for fd in fds { if fd.data_header.len() > 0 { break true } } else { false }
+    if !has_data { return [] }
+    flight.flight_data_to_ipc_stream(fds).into_vec()
+}
+
+/// Executes a DML/DDL update statement and returns affected row count (or -1 if unknown).
+priv fn flight_exec_update(mut c: Conn, mut d: Desk, s: Site, sql: str, params_ipc: [u8], tx_id: str) -> i64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
+    let ipc: Vec<u8> = flight_run_collect_ipc(mut c, mut d, s, sql, params_ipc, tx_id)?
+    extract_update_count(ipc)
+}
+
+priv fn extract_update_count(ipc: [u8]) -> i64 {
+    let .Ok((sch, batches)) = (try arrow.read_stream(ipc)) else { return -1 }
+    if sch.fields.len() != 1 || sch.fields[0].name != "Count" || batches.len() == 0 || batches[0].num_rows() == 0 { return -1 }
+    match batches[0].column(0) {
+        .Primitive(p) => {
+            if p.null_count() > 0 { return -1 }
+            let raw: [u8] = p.raw_values()
+            if raw.len() >= 8 { return std.bytes.load_i64_le(raw, 0) }
+            if raw.len() >= 4 { return std.bytes.load_i32_le(raw, 0).to_i64() }
+            -1
+        }
+        _ => -1,
+    }
+}
+
+// ---- DoAction & ListActions ----
+
+priv fn rpc_list_actions(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, stream_id: u32)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
+{
+    let actions: Vec<(str, str)> = [
+        ("CreatePreparedStatement", "Creates a reusable Flight SQL prepared statement."),
+        ("ClosePreparedStatement", "Closes a Flight SQL prepared statement."),
+        ("BeginTransaction", "Starts a multi-statement transaction."),
+        ("EndTransaction", "Commits or rolls back a transaction."),
+        ("CancelFlightInfo", "Cancels a running Flight query."),
+        ("CancelQuery", "Cancels a running Flight SQL query."),
+    ]
+    h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+    let gbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for (k, desc) in actions {
+        gbuf.clear()
+        flight.grpc_frame(mut gbuf, flight.encode_action_type(k, desc))
+        if !h2_send_data(mut c, mut d, mut h2, stream_id, gbuf)? { return }
+    }
+    h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+    h2_flush(mut c, mut d, mut h2)?
+}
+
+priv fn rpc_do_action(mut c: Conn, mut d: Desk, mut h2: flight.H2Conn, s: Site, stream_id: u32, body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
+{
+    let res: Result<Option<Vec<u8>>, Fault> = try {
+        let msg: Vec<u8> = first_grpc_msg(body)?
+        let act: flight.Action = flight.decode_action(msg) catch { _ => fail fault(400, "08P01", "invalid Action") }
+        let out: Option<Vec<u8>> = match act.kind {
+            "CreatePreparedStatement" => .Some(action_create_prepared(mut c, mut d, s, act.body)?),
+            "ClosePreparedStatement" => { action_close_prepared(s, act.body)?; .None }
+            "BeginTransaction" => .Some(action_begin_tx(mut c, mut d, s)?),
+            "EndTransaction" => { action_end_tx(mut c, mut d, s, act.body)?; .None }
+            "CancelFlightInfo" => .Some(action_cancel(mut d, s, act.body, false)?),
+            "CancelQuery" => .Some(action_cancel(mut d, s, act.body, true)?),
+            k => fail fault(501, "0A000", "unknown Flight action: $k"),
+        }
+        .Ok(move out)
+    } catch {
+        Lost {} => fail Lost {},
+        f => .Err(f),
+    }
+    match move res {
+        .Err(f) => h2_send_fault(mut c, mut d, mut h2, stream_id, f, false)?,
+        .Ok(.Some(result_body)) => h2_send_unary(mut c, mut d, mut h2, stream_id, flight.encode_action_result(result_body))?,
+        .Ok(.None) => {
+            h2.write_headers(stream_id, flight.grpc_ok_headers(), false)
+            h2.write_headers(stream_id, flight.grpc_trailers(flight.GRPC_OK), true)
+            h2_flush(mut c, mut d, mut h2)?
+        }
+    }
+}
+
+priv fn unwrap_action_any(raw: [u8]) -> Vec<u8> {
+    if flight.unpack_any(raw) is .Some(a) { a.value } else { raw.to_vec() }
+}
+
+priv fn action_create_prepared(mut c: Conn, mut d: Desk, s: Site, raw_body: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Fault }
+{
+    let inner: Vec<u8> = unwrap_action_any(raw_body)
+    let req: flight.CmdStatementQuery = flight.decode_cmd_statement(inner) catch { _ => fail fault(400, "08P01", "invalid CreatePreparedStatementRequest") }
+    let tx: str = text_of(req.transaction_id)?
+    let (_, param_count) = sql.parse_statement(req.query) catch { sql.SyntaxError { what, .. } => fail fault(400, "42601", what) }
+    let dataset_schema: Vec<u8> = if param_count == 0 {
+        flight_schema_ipc(mut c, mut d, s, req.query, "", tx)?
+    } else {
+        // Parameters aren't bound yet; schema will be planned with concrete values in GetFlightInfo.
+        []
+    }
+    let param_schema: Vec<u8> = if param_count > 0 {
+        let fields: Vec<arrow.Field> = [arrow.Field.new("$${i + 1}", .Null, true) for i in 0..param_count]
+        (try flight.schema_ipc_bytes(arrow.Schema.new(move fields))).ok() ?? []
+    } else { [] }
+    let handle: str = new_id()?
+    let now: u64 = std.sys.Clock.now()
+    s.flight_state.with(|mut fs: FlightState| {
+        fs.put_prepared(PreparedStmt { handle: handle.clone(), sql: req.query.clone(), transaction_id: tx.clone(), params_ipc: [], touched_ns: now }, now)
+    })
+    flight.encode_create_prepared_result_any(std.bytes.of_str(handle), dataset_schema, param_schema).into_vec()
+}
+
+priv fn action_close_prepared(s: Site, raw_body: [u8]) fails { Fault } {
+    let inner: Vec<u8> = unwrap_action_any(raw_body)
+    let req: flight.CmdPreparedQuery = flight.decode_cmd_prepared(inner) catch { _ => fail fault(400, "08P01", "invalid ClosePreparedStatementRequest") }
+    let handle: str = text_of(req.handle)?
+    s.flight_state.with(|mut fs: FlightState| { fs.close_prepared(handle) })
+}
+
+priv fn action_begin_tx(mut c: Conn, mut d: Desk, s: Site) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault }
+{
+    if !s.fronts() { fail fault(501, "0A000", "transactions require engine processes") }
+    let (id, _) = begin_tx_id(mut c, mut d, s)?
+    flight.encode_begin_transaction_result_any(std.bytes.of_str(id)).into_vec()
+}
+
+priv fn action_end_tx(mut c: Conn, mut d: Desk, s: Site, raw_body: [u8])
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    if !s.fronts() { fail fault(501, "0A000", "transactions require engine processes") }
+    let inner: Vec<u8> = unwrap_action_any(raw_body)
+    let req: flight.ActEndTransaction = flight.decode_act_end_transaction(inner) catch { _ => fail fault(400, "08P01", "invalid EndTransactionRequest") }
+    let tx_id: str = text_of(req.transaction_id)?
+    if tx_id.len() == 0 { fail fault(400, "08P01", "missing transaction_id") }
+    let commit: bool = if req.action == flight.END_TX_COMMIT { true } else if req.action == flight.END_TX_ROLLBACK { false } else {
+        fail fault(400, "08P01", "invalid EndTransaction action")
+    }
+    if refusal_of(end_transaction(mut c, mut d, s, tx_id, commit)?, commit) is .Some(f) { fail f.clone() }
+}
+
+priv fn action_cancel(mut d: Desk, s: Site, raw_body: [u8], wrap_any: bool) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault }
+{
+    let inner: Vec<u8> = unwrap_action_any(raw_body)
+    let tickets: Vec<Vec<u8>> = flight.decode_cancel_flight_info_request(inner) catch { _ => fail fault(400, "08P01", "invalid cancel request") }
+    let cancelled_any: bool = false
+    for tb in tickets {
+        let handle_bytes: Vec<u8> = if flight.unpack_any(tb) is .Some(a) && a.type_url == flight.URL_TICKET_STATEMENT_QUERY {
+            (try flight.decode_ticket_statement(a.value)).ok() ?? []
+        } else { [] }
+        if handle_bytes.len() == 0 { continue }
+        let .Ok(handle) = (try std.bytes.to_str(handle_bytes)) else { continue }
+        let .Some(qid) = s.flight_state.with(|mut fs: FlightState| -> Option<str> { fs.take_ticket_query_id(handle) }) else { continue }
+        if s.fronts() {
+            front_cancel(mut d, s, qid)
+        } else {
+            let now: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| {
+                if q.cancel(qid, now) is .Some(k) { s.slots[k].pool.stop() }
+            })
+        }
+        cancelled_any = true
+    }
+    let status: u64 = if cancelled_any { flight.CANCEL_CANCELLED } else { flight.CANCEL_NOT_CANCELLABLE }
+    if wrap_any {
+        flight.encode_cancel_query_result_any(status).into_vec()
+    } else {
+        flight.encode_cancel_flight_info_result(status).into_vec()
+    }
+}

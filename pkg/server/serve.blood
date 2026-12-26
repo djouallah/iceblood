@@ -129,11 +129,13 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), line: std.sync.Mutex.new<Line>(Line.new(n, if fronts { cfg.trials } else { 0 })), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
         waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.trials, cfg.max_transactions) } else { 0 }, temp)),
-        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), out: move out,
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg),
+        flight_state: std.sync.Mutex.new<FlightState>(FlightState.new()), out: move out,
     }
     let end: Result<(), ServeError> = try { if cfg.stdio { chat(s)? } else { listen(s, secret, ready, parting)? } }
-    let Site { slots: old, out: traces, queries, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent } = move s
+    let Site { slots: old, out: traces, queries, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent, flight_state } = move s
     agent.close()
+    let _ = flight_state.into_inner()
     fleet.into_inner().close()
     crowd.release_mutex()
     close_traces(move traces)
@@ -237,6 +239,7 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut p
                 q.sweep(now)
                 q.held()
             })
+            s.flight_state.with(|mut fs: FlightState| { fs.sweep(now) })
             s.clear_litter()
             s.fleet.with(|mut f: Fleet| { f.tidy(s.cfg.queries, held, now) })
             for i in 0..conns.len_linear() {
@@ -392,6 +395,29 @@ priv const KEEP_BYTES: u64 = 4_194_304
 priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
 {
+    if c.h2 is .Some(_) { return attend_flight(mut c, mut d, s) }
+    if !c.http1 && !s.cfg.engine && c.asked is .None {
+        let detected: Option<bool> = try {
+            loop {
+                match flight.check_preface(c.rx.view_of()) {
+                    .Match => {
+                        c.rx.consume(flight.H2_PREFACE_LEN)
+                        c.h2 = .Some(flight.H2Conn.new())
+                        break .Some(true)
+                    }
+                    .Prefix => {
+                        if !c.receive()? { break .Some(false) }
+                    }
+                    .NotH2 => {
+                        c.http1 = true
+                        break .None
+                    }
+                }
+            }
+        } catch { Lost {} => return false }
+        if detected is .Some(true) { return attend_flight(mut c, mut d, s) }
+        if detected is .Some(false) { return true }
+    }
     try {
         loop {
             let missing: u64 = if c.asked is .Some(r) { r.body_len } else {
