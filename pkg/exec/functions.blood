@@ -149,6 +149,8 @@ pub enum Word {
     UuidMoment
     /// Always fails, with `a` as the error.
     Raise
+    /// An overflow discovered while folding a constant, deferred until a row uses it.
+    RaiseOverflow
     /// What takes or gives BIT values: see bits.blood.
     Bit(BitCall)
     /// What takes or gives BIGNUM values: see bignum.blood.
@@ -229,7 +231,7 @@ priv fn refusal(w: Word) -> str {
         .ReadWhole | .ReadVast | .ReadSingle | .ReadNanos | .ReadZoned | .NumberOf => "a value can't become the type it is cast to",
         .SameBytes => "a BLOB that is cast to a UUID has 16 bytes",
         .UuidMoment => "UUID_EXTRACT_TIMESTAMP takes UUIDs of version 7",
-        .Raise => "ERROR was called",
+        .Raise | .RaiseOverflow => "ERROR was called",
         .Stem => "STEM has the stemmers ${fts.stemmer_names()}",
         .ToBase => "TO_BASE takes a number from 0 up, a base from 2 to 36 and a length from 0 to 64",
         _ => "",
@@ -415,7 +417,7 @@ priv fn word_call(w: Word, a: [u8], b: [u8], c: [u8], x: [i64; 4], n: u64, mut o
         .Bit(f) => { return bits_call(f, a, b, x, mut out) }
         .Bignum(f) => { return bignum_call(f, a, b, x, mut out) }
         // [[Worker.call_row]] runs these.
-        .Regex(_) | .Zone(_) | .SortKey | .TagKey | .Raise | .Format | .Print | .JoinPaths => { return .Fail }
+        .Regex(_) | .Zone(_) | .SortKey | .TagKey | .Raise | .RaiseOverflow | .Format | .Print | .JoinPaths => { return .Fail }
     }
     .Text
 }
