@@ -158,7 +158,7 @@ priv fn secure(mut l: Line, c: Config, t: Trust, until: u64, stopped: || -> bool
     let cfg = tls.ClientConfig { server_name: move name, roots: t.roots.clone(), alpn: ["postgresql"], check: t.check }
     let hs: tls.io.Handshake = tls.io.Handshake.client_manual(cfg, move fd, tls.array32(seed), std.sys.Clock.wall())
     loop (now: tls.io.Handshake = move hs) {
-        let next: tls.io.Drive = now.advance() catch { e => fail .Tls { what: "$e" } }
+        let next: tls.io.Drive = now.advance() catch { e => fail .Tls { what: why(e, c.host) } }
         match move next {
             .Open { stream } => {
                 l.put(.Tls { s: move stream })
@@ -176,6 +176,19 @@ priv fn secure(mut l: Line, c: Config, t: Trust, until: u64, stopped: || -> bool
         }
     }
     true
+}
+
+priv fn why(e: tls.Error, host: str) -> str {
+    match e {
+        .Cert { fault, .. } => match fault {
+            .UnknownIssuer => "the certificate isn't from an authority that is trusted: name one with sslrootcert"
+            .NameMismatch => "the certificate isn't for ${plain(host)}"
+            .Expired => "the certificate has expired"
+            f => "the certificate was refused ($f)"
+        }
+        .Io { .. } | .Truncated { .. } => "the server closed the connection"
+        other => "the handshake failed ($other)"
+    }
 }
 
 /// The startup message and the login.
