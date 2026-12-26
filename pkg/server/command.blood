@@ -146,6 +146,7 @@ priv struct ServeOptions {
     @cli.Command(last_wins: true) pub public_url: Option<str>,
     pub oauth_audience: Vec<str>,
     @cli.Command(last_wins: true) pub temp: Option<str>,
+    @cli.Command(last_wins: true, hidden: true) pub keep_disk: Option<str>,
     @cli.Command(last_wins: true) pub cert: Option<str>,
     @cli.Command(last_wins: true) pub key: Option<str>,
 }
@@ -185,6 +186,7 @@ priv fn configure(o: ServeOptions, token: str) -> Args needs { std.sys.Fs, std.s
     if o.cache_memory is .Some(v) { a.cfg.cache = .Some(if v == "0" { 0 } else { number("--cache-memory", v, 1_000_000_000)? * 1_000_000 }) }
     if o.shared_cache_bytes is .Some(v) { a.cfg.shared_bytes = number("--shared-cache-bytes", v, std.u64.MAX)? }
     if o.disk_cache_size is .Some(v) { a.cfg.disk_bytes = number("--disk-cache-size", v, 1_000_000_000)? * 1_000_000 }
+    if o.keep_disk is .Some(v) { a.cfg.keep_disk = std.num.parse_u64(v) catch { _ => 0 } }
     if o.notebooks is .Some(v) {
         if !((try std.sys.Fs.stat(v)) is .Ok(st) && st.kind is .Dir) { fail BadArg { msg: "--notebooks takes a directory, which $v isn't" } }
         a.cfg.books = if v.len() > 1 && v.ends_with("/") { v[0..v.len() - 1].clone() } else { v.clone() }
@@ -302,6 +304,9 @@ priv fn most_conns(want: u64, files: Option<u64>, engines: u64) -> u64 {
 /// The first argument of an engine, which [[launch]] starts.
 priv const ENGINE: str = "--as-engine"
 
+/// How an engine is told [[Config.keep_disk]].
+priv const KEEP_DISK: str = "--keep-disk"
+
 /// Serves as an engine of the server that started it: the secret comes in on standard input, the port goes
 /// out, and the end of standard input ends it.
 priv fn run_engine(o: ServeOptions) -> u8
@@ -394,6 +399,8 @@ priv fn start(xs: Vec<str>, stdio: bool) -> u8 needs { std.sys.Fs, std.sys.Net, 
             a.cfg.engine_args.push(x.clone())
             a.cfg.engine_args.push("$n")
         }
+        // Results of slow readers may take half of what is free now.
+        if a.cfg.keep_disk == 0 { a.cfg.engine_args.append_cloned([KEEP_DISK, "${(objstore.Memory.free_disk(a.cfg.temp) ?? 0) / 2}"]) }
         a.cfg.max_conns = most_conns(a.cfg.max_conns, objstore.raise_files(), fleet_size(a.cfg.queries, a.cfg.trials + a.cfg.quick, a.cfg.max_transactions))
         let cache: u64 = a.cfg.cache ?? objstore.spare_memory()
         a.cfg.cache = .Some(cache)

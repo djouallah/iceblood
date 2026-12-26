@@ -192,6 +192,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
+| 503 | `53100` | The result was read too slowly, `--temp` has no room for more of it, and other queries waited. Seen as the reason of a stream that ended early |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those
@@ -209,7 +210,7 @@ responses carry `Connection: close`.
 | Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | Waiting for a turn to run | None, unless `--wait-timeout` sets one. A client that disconnects or cancels leaves the line. The state is `running` meanwhile |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
-| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
+| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, one that has been silent for a second makes room for a new client. If there is none, new clients wait to connect, and connections are closed after each answer (`Connection: close`) so that all have their turn |
 
 **After a stream has started,** a failure can't change the status. A large result starts before its query has ended, so this can be any error of the query. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a
