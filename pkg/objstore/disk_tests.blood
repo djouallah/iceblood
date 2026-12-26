@@ -92,6 +92,25 @@ test "a damaged file is read from the store again" {
     }
 }
 
+test "an oversized disk cache entry is discarded" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        let c: Cache = disk_cache(dir, 0, 1 << 20, "")
+        c.put(URL, "hello")
+        c.close()
+        let files: Vec<str> = stored_files(dir)
+        std.sys.Fs.write(files[0], std.bytes.of_str("hello123456789")) ?? ()
+        let d: Cache = disk_cache(dir, 0, 1 << 20, "")
+        let got: Option<Vec<u8>> = d.get(URL)
+        d.close()
+        let left: u64 = stored_files(dir).len()
+        std.sys.Fs.remove_tree(dir) ?? ()
+        assert files.len() == 1
+        assert got is .None
+        assert left == 0
+    }
+}
+
 test "a full disk cache drops what was read once and touches nothing else" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir: str = new_dir()
