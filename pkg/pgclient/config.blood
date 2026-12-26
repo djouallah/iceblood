@@ -191,7 +191,6 @@ priv fn parse_pairs(s: str) -> Config fails { Error } {
 
 priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 
-/// Sets what libpq calls `key`.
 pub fn Config.set(mut c: Config, key: str, value: str) fails { Error } {
     match key {
         "host" => { c.host = value.clone() }
