@@ -245,7 +245,6 @@ server.number silent_catch 1
 server.reply silent_catch 2
 server.room silent_catch 1
 server.serve banned_knob_name 1
-server.settle unused_needs 1
 server.shared memory goes with its server, and what a killed one left goes with the next sleep_in_test 1
 server.size_of silent_catch 1
 server.toil silent_catch 1
