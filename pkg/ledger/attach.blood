@@ -86,6 +86,7 @@ priv fn write_pieces(o: Open, move all: Vec<Piece>, pool: objstore.Pool) -> (puf
             fail store_error(e)
         }
     }
+    u.finish(pool) catch { e => fail store_error(e) }
     (move made, url)
 }
 
@@ -114,7 +115,6 @@ priv fn send_pieces(mut u: objstore.Upload, move all: Vec<Piece>, pool: objstore
     }
     let made: puffin.Made = w.finish()
     u.add(pool, w.take())?
-    u.finish(pool)?
     made
 }
 
