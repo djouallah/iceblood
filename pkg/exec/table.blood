@@ -235,10 +235,18 @@ pub fn Context.alias(mut cx: Context, table: u64, from: Vec<u64>, to: Vec<u64>) 
     cx.tables.len() - 1
 }
 
+/// The shared column layout uses NO_NAME for a hidden column. Only named columns may be looked up.
+priv fn named_ids(t: Table) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for raw in t.ids { if std.NonMaxU64.new(raw) is .Some(_) { ids.push(raw) } }
+    ids
+}
+
 /// Where column `id` is in the table.
 pub fn Context.place(cx: Context, table: u64, id: u64) -> Option<u64> {
+    let .Some(name) = std.NonMaxU64.new(id) else { return .None }
     let ids: [u64] = cx.tables[table].ids
-    for c in 0..ids.len() { if ids[c] == id { return .Some(c) } }
+    for c in 0..ids.len() { if ids[c] == name { return .Some(c) } }
     .None
 }
 
