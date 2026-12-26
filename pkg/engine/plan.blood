@@ -272,74 +272,9 @@ pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
     }
 }
 
-/// Every expression in `p` itself, not under it.
-priv fn own_expressions(p: Plan) -> Vec<exec.Ex> {
-    let out: Vec<exec.Ex> = []
-    match p {
-        .One | .Held { .. } | .Shared { .. } | .Stored { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => {}
-        .Rows { rows, .. } => { for r in rows { for e in r { out.push(e.clone()) } } }
-        .Scan { filter, .. } => { out = filter.clone() }
-        .Filter { all, .. } => { out = all.clone() }
-        .Unnest { lists, .. } => { out = lists.clone() }
-        .Cut { limit, offset, .. } => { out = [limit.clone(), offset.clone()] }
-        .Match { spec, .. } => {
-            for all in spec.tests { out.append_cloned(all) }
-            for all in spec.later { out.append_cloned(all) }
-        }
-        .Project { items, .. } => { for (_, e) in items { out.push(e.clone()) } }
-        .Join { join, .. } => { out = join.on.clone() }
-        .Region { inner: reg } => {
-            out = reg.all.clone()
-            for h in reg.hung { out.append_cloned(h.join.on) }
-            for (_, e) in reg.made { out.push(e.clone()) }
-        }
-        .Aggregate { agg, .. } => {
-            for (_, e) in agg.keys { out.push(e.clone()) }
-            for a in agg.aggs {
-                for e in a.arg { out.push(e.clone()) }
-                for e in a.filter { out.push(e.clone()) }
-            }
-        }
-    }
-    out
-}
-
-/// Every column number that some node of `p` makes, visible at the top or not.
-priv fn made_columns(p: Plan, mut out: Map<u64, bool>) {
-    for id in p.outputs() { out.insert(id, true) }
-    if p is .Scan { extra, .. } { for (id, _) in extra { out.insert(id, true) } }
-    if p is .Match { spec, .. } {
-        for (id, _, _) in spec.shifts { out.insert(id, true) }
-        for c in spec.cells { out.insert(c.id, true) }
-    }
-    for i in p.inputs() { made_columns(i, mut out) }
-}
-
-priv fn used_columns(p: Plan, mut out: Vec<u64>) {
-    for e in own_expressions(p) { e.columns(mut out) }
-    for i in p.inputs() { used_columns(i, mut out) }
-}
-
-/// Columns `p` reads from the queries around it.
-pub fn Plan.outer_columns(p: Plan) -> Vec<u64> {
-    let made: Map<u64, bool> = Map.new()
-    made_columns(p, mut made)
-    let used: Vec<u64> = []
-    used_columns(p, mut used)
-    [u for u in used if made.lookup(u) is .None]
-}
-
 priv fn has_param(e: exec.Ex, params: Vec<u64>) -> bool {
     if e.op == .Param { return params.contains(e.v.to_u64()) }
     for a in e.args { if has_param(a, params) { return true } }
-    false
-}
-
-/// Whether `p` reads any of these shared queries or values.
-priv fn depends(p: Plan, shared: Vec<u64>, params: Vec<u64>) -> bool {
-    if p is .Shared { query, .. } { if shared.contains(query) { return true } }
-    for e in own_expressions(p) { if has_param(e, params) { return true } }
-    for i in p.inputs() { if depends(i, shared, params) { return true } }
     false
 }
 
