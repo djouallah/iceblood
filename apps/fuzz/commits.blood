@@ -18,6 +18,8 @@ struct Keeper {
     priv dead: bool = false,
     /// Deeds count from here on.
     priv from: u64 = std.u64.MAX,
+    /// For a deterministic replay, target the first catalog commit regardless of the number of reads and uploads.
+    priv first_commit: Option<Deed> = .None,
 }
 
 /// What can happen to a request that changes something, after the ways in which an answer gets spoiled.
@@ -62,6 +64,10 @@ fn World.keep(mut w: World, i: u64, head: str, body: [u8], now: u64) {
     let n: u64 = w.asked
     w.asked += 1
     let deeds: Vec<Deed> = if n >= from { w.deeds_for(n - from) } else { [] }
+    if n >= from && w.keeper[0].first_commit is .Some(d) && (head.starts_with("POST $TABLES/") || head.starts_with("POST /v1/transactions/commit ")) {
+        deeds.push(d)
+        w.keeper[0].first_commit = .None
+    }
     if deeds.any(|d: Deed| -> bool { d.kind == DEAD }) { w.keeper[0].dead = true }
     let (made, twice): (bool, bool) = (true, false)
     let r: Option<Reply> = .None
