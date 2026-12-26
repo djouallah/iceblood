@@ -40,7 +40,7 @@ pub enum Statement {
     Drop { kind: DropKind, name: Vec<str>, absent: bool, cascade: bool }
     Alter { name: Vec<str>, absent: bool, change: Alteration }
     /// Without a query a row of defaults.
-    Insert { name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<Query>, alias: str = "", conflict: Vec<Conflict> = [] }
+    Insert { name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<Query>, alias: str = "", conflict: Vec<Conflict> = [], overwrite: bool = false }
     Delete { name: Vec<str>, alias: str, using: Vec<TableRef>, filter: Vec<Expr> }
     Update { name: Vec<str>, alias: str, sets: Vec<Assign>, from: Vec<TableRef>, filter: Vec<Expr> }
     Merge { merge: Merge }
@@ -907,9 +907,16 @@ fn Parser.insert(mut p: Parser) -> Statement fails { SyntaxError } {
     if p.take_word("or") {
         if p.take_word("replace") { conflict.push(Conflict { act: .Replace, at: at }) } else if p.take_word("ignore") { conflict.push(Conflict { act: .Nothing, at: at }) } else { fail p.unexpected("REPLACE or IGNORE") }
     }
-    p.expect_word("into")?
+    let overwrite: bool = p.take_word("overwrite")
+    if overwrite {
+        if conflict.len() > 0 || p.is_word("or") { fail SyntaxError { at: at, what: "INSERT OVERWRITE cannot be combined with OR REPLACE or OR IGNORE" } }
+        if !p.take_word("into") { let _ = p.take_word("table") }
+    } else { p.expect_word("into")? }
     let name: Vec<str> = p.path()?
     let alias: str = if p.is_word("as") { p.alias()? } else { "" }
+    if overwrite && p.is_word("partition") && p.symbol_at(1, "(") {
+        fail SyntaxError { at: p.tokens[p.i].at, what: "INSERT OVERWRITE does not support a PARTITION (...) clause: set iceberg_partition_overwrite_mode = 'dynamic' to replace only partitions that receive rows" }
+    }
     let columns: Vec<str> = []
     // A parenthesis may also begin the query.
     if p.is_symbol("(") && !p.query_at(1) && !p.symbol_at(1, "(") {
@@ -920,7 +927,11 @@ fn Parser.insert(mut p: Parser) -> Statement fails { SyntaxError } {
         }
         p.expect_symbol(")")?
     }
+    if overwrite && p.is_word("partition") && p.symbol_at(1, "(") {
+        fail SyntaxError { at: p.tokens[p.i].at, what: "INSERT OVERWRITE does not support a PARTITION (...) clause: set iceberg_partition_overwrite_mode = 'dynamic' to replace only partitions that receive rows" }
+    }
     if p.is_word("default") && p.word_at(1, "values") {
+        if overwrite { fail SyntaxError { at: p.tokens[p.i].at, what: "INSERT OVERWRITE does not support DEFAULT VALUES" } }
         if columns.len() > 0 { fail p.unexpected("VALUES or a query after a list of columns") }
         p.i += 2
         if conflict.len() == 0 { conflict = p.on_conflict()? }
@@ -931,9 +942,13 @@ fn Parser.insert(mut p: Parser) -> Statement fails { SyntaxError } {
         by_name = p.take_word("name")
         if !by_name { p.expect_word("position")? }
     }
+    if overwrite && p.is_word("partition") && p.symbol_at(1, "(") {
+        fail SyntaxError { at: p.tokens[p.i].at, what: "INSERT OVERWRITE does not support a PARTITION (...) clause: set iceberg_partition_overwrite_mode = 'dynamic' to replace only partitions that receive rows" }
+    }
     let rows: Query = p.query()?
     if conflict.len() == 0 { conflict = p.on_conflict()? }
-    Statement.Insert { name: name, columns: columns, by_name: by_name, query: [move rows], alias: alias, conflict: move conflict }
+    if overwrite && conflict.len() > 0 { fail SyntaxError { at: conflict[0].at, what: "INSERT OVERWRITE does not support ON CONFLICT" } }
+    Statement.Insert { name: name, columns: columns, by_name: by_name, query: [move rows], alias: alias, conflict: move conflict, overwrite: overwrite }
 }
 
 /// `ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE ..`, if it comes next: none or one.

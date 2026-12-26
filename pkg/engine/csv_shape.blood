@@ -406,7 +406,7 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
         }
         // A header that nothing is asked of may have any number of values.
         if !o.look && o.header == .Some(true) { t.reader.form.kept = true }
-        let (fault, short) = t.read(url, b, whole)
+        let (fault, short) = t.read(url, b, whole, if o.look { csv.CHUNK } else { TOLD_ROWS })
         if short { return .None }
         if fault is .Some(e) {
             if bad is .None { bad = .Some(e.clone()) }
@@ -426,12 +426,12 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
     // What the later rows say about the types. A row that is wrong is left to the scan.
     let head: Vec<Option<str>> = if t.seen.rows > 0 { [t.seen.get(0, c) for c in 0..t.seen.width] } else { [] }
     let (rows, second): (u64, u64) = (t.seen.rows, t.second)
-    let chunks: u64 = g.chunks
+    let chunks: u64 = if o.look { g.chunks } else { 1 }
     let i: u64 = 1
     let width: u64 = t.fit.columns
     while i < chunks && !t.done {
         t.seen = CsvRowsSeen { width: width }
-        let (fault, short) = t.read(url, b, whole)
+        let (fault, short) = t.read(url, b, whole, csv.CHUNK)
         if short { return .None }
         if t.seen.rows == 0 { break }
         rows += t.seen.rows
@@ -454,9 +454,12 @@ priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLoo
     .Some(move out)
 }
 
-/// Reads up to a chunk of rows: what is wrong with the last, and whether there have to be more bytes.
-priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool) -> (Option<scan.ScanError>, bool) {
-    while t.seen.rows < csv.CHUNK {
+/// The rows that are looked at if the options say all there is to know: a header, and one after it.
+priv const TOLD_ROWS: u64 = 2
+
+/// Reads up to `most` rows: what is wrong with the last, and whether there have to be more bytes.
+priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool, most: u64) -> (Option<scan.ScanError>, bool) {
+    while t.seen.rows < most {
         match t.reader.next(b, whole) {
             .Row => {
                 // A row that isn't UTF-8 is left out with the other bad ones.
@@ -465,6 +468,7 @@ priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool) -> (Optio
                 if t.second == t.start { t.second = t.reader.rows.at }
                 t.reader.form.kept = false
             }
+            .Other => {}
             .Bad(fault) => return (.Some(scan.csv_error(url, b, b, t.reader.start, false, fault.show(t.fit.columns))), false),
             .Short => return (.None, true),
             .End => { t.done = true; break }

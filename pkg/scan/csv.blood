@@ -308,9 +308,23 @@ priv struct CsvSought {
 
 priv fn is_letter(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
 
+/// Which text value number `place` of a row has to have for the row to matter, by filters of column `col` of the scan. Null never does.
+@derive(Copy)
+priv struct CsvTest {
+    priv place: u64,
+    priv col: u64,
+}
+
+/// The most words that a value is held against one by one.
+priv const CSV_WORDS: u64 = 16
+
 /// Rows of CSV gathered as columns.
 priv struct CsvRows {
     priv sought: Vec<CsvSought>,
+    /// Filters by which rows are left out before their values become columns. Those that say no word for word are in
+    /// [[csv.Rows.wanted]].
+    priv tests: Vec<CsvTest> = [],
+    priv wanted: Vec<csv.Wanted> = [],
     priv to: Gathered,
     /// The pages of [[CSV_START]] and [[CSV_FAULT]].
     priv start: Option<u64> = .None,
@@ -355,6 +369,41 @@ priv fn CsvRows.new(spec: ScanSpec, form: CsvForm) -> CsvRows fails { parquet.Er
         schema.push(element_as(a, c.name))
     }
     CsvRows { sought: move sought, to: Gathered.new(move schema)?, start: start, fault: fault }
+}
+
+/// Finds the filters that a row's text answers. Only for a file in which it doesn't matter which number a row has.
+priv fn CsvRows.set_tests(mut t: CsvRows, spec: ScanSpec, form: CsvForm) {
+    // Rows with faults are asked for whatever is in them.
+    if form.rows.kept { return }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.kind != .Str || col.known is .Some(_) || !col.name.starts_with(CSV_COLUMN) { continue }
+        let ranged: bool = col.within.len() > 0 && !col.within_or_null
+        if col.one_of.len() == 0 && !ranged && col.holds is .None { continue }
+        // A column of which only some values are left as text says nothing about the others.
+        let i: u64 = std.text.parse_u64(col.name[CSV_COLUMN.len()..col.name.len() - 1]) ?? NOWHERE
+        let place: u64 = if form.places.len() == 0 { i } else if i < form.places.len() { form.places[i] } else { NOWHERE }
+        if place >= form.rows.columns || form.never_null.contains(i) { continue }
+        if col.one_of.len() > 0 && col.one_of.len() <= CSV_WORDS { t.wanted.push(csv.Wanted { place: place, words: col.one_of.clone() }) }
+        if ranged || col.holds is .Some(_) { t.tests.push(CsvTest { place: place, col: c }) }
+    }
+    t.wanted.sort_by(|a: csv.Wanted, b: csv.Wanted| -> std.Ordering { a.place.cmp(b.place) })
+}
+
+/// Whether the row that `r` is at passes the filters.
+priv fn CsvRows.passes(mut t: CsvRows, mut r: csv.Reader, b: [u8], spec: ScanSpec) -> bool {
+    for k in 0..t.tests.len() {
+        let x: CsvTest = t.tests[k]
+        let c: csv.Cell = r.rows.cells[x.place]
+        if r.is_null(b, c) { return false }
+        // Texts with escapes are left to the filter itself.
+        if c.escaped { continue }
+        let v: [u8] = b[c.from..c.to]
+        let col: view Column = spec.columns[x.col]
+        if col.within.len() > 0 && !col.within_or_null && !tabular.in_texts(col.within, v) { return false }
+        if col.holds is .Some(w) { if !w.is_in(v) { return false } }
+    }
+    true
 }
 
 /// Takes in the row that `r` is at, of the part of a file at `base`. False if it has text that isn't UTF-8, and then nothing is
@@ -446,18 +495,27 @@ priv fn run_csv_part<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: 
     let r: csv.Reader = csv.Reader.new(m, form.rows, from)
     let made: CsvRows = CsvRows.new(plan.spec, form) catch { e => fail parquet_error(url, e) }
     made.odd = !std.bytes.is_valid_utf8(b)
+    // Text that isn't UTF-8 is an error wherever it is.
+    if !made.odd && !asks_places(plan.files[i], plan.spec) {
+        made.set_tests(plan.spec, form)
+        r.rows.wanted = std.mem.take(mut made.wanted)
+    }
     let base: u64 = row_base(p, plan.files[i], plan.spec)
     if p.first is .Some(_) { mark.row = p.first_row }
     loop {
         if plan.spec.brief && w.sink.full(shared) || past_line(w, shared, plan, i, base) { return true }
         let more: bool = p.from + r.rows.at <= p.to
         if more { match r.next(b, whole) {
+            .Other => {
+                if mark.row == NOWHERE { mark.row = p.from + r.start }
+                if p.from + r.start > p.to { more = false; mark.end = p.from + r.start }
+            }
             .Row => {
                 if mark.row == NOWHERE { mark.row = p.from + r.start }
                 if p.from + r.start > p.to {
                     more = false
                     mark.end = p.from + r.start
-                } else if !made.add(mut r, b, form, p.from) {
+                } else if made.tests.len() > 0 && !made.passes(mut r, b, plan.spec) {} else if !made.add(mut r, b, form, p.from) {
                     if form.rows.lax { r.dropped += 1 } else { fail csv_error(url, all, b, r.start, cut, "it has text that isn't UTF-8. encoding = 'latin-1' or 'utf-16' may fit") }
                 }
             }

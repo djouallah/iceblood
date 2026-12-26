@@ -56,6 +56,7 @@
 - `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
 - `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, CSV and JSON, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
   joins and unions over 1 to 60 files, target file sizes from 100 kB, 1 to 32 workers. DuckDB checks order and rows.
+- `text_order.py ICEBLOOD SEED N [first]`: the same for sources of 1 to 150 CSV, JSON, Avro (as Iceberg tables) and Parquet files, compressed or not, with a `UNION ALL` of several, 1 to 16 workers and little `--memory`. 0.2.0 fails about one in five. With `first` the first file or branch has most of the rows and all others wait for it.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
@@ -106,6 +107,10 @@
   in a catalog. Takes 3 s.
 - `writes_within.py ICEBLOOD SEED [STEPS]`: statements with `INSERT`, `UPDATE` and `DELETE` inside `WITH`, made up at random over two
   tables, against DuckDB, alone, in transactions and with errors. Starts `rest_catalog.py`, if PyIceberg is there.
+- `overwrites.py ICEBLOOD SEED ROUNDS`: random `INSERT OVERWRITE` (static and dynamic) over unpartitioned and partitioned tables
+  (identity, day, bucket, truncate; nulls in partitions; format v2 and v3; position and equality deletes), through `rest_catalog.py`
+  and in `--folder`, compared with a Python model and PyIceberg (including time travel to the snapshot before), plus self-reads,
+  concurrent writer races, rollback, empty queries, and refusals.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
