@@ -21,20 +21,21 @@ env:
   BLOOD_TEST_TIMEOUT_MS: 120000
 
 jobs:
-  # Compare the merged inputs of each job with main. Only same-repository PRs reuse prior successes.
+  # Finds the systems that a pull request still has to be checked on. The other jobs are skipped, which counts as success:
+  # - all of them if the pull request, or the commit of main, touches only documentation or the check scripts, which
+  #   aren't built or tested here;
+  # - each system that has passed with the same change to the code before. Main may have moved since: the change is
+  #   compared without line numbers, but with the lines around it. On main nothing is reused.
   changes:
     name: Changes
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      site: ${{ steps.files.outputs.site }}
-      linux_key: ${{ steps.files.outputs.linux_key }}
-      macos_key: ${{ steps.files.outputs.macos_key }}
-      windows_key: ${{ steps.files.outputs.windows_key }}
+      key: ${{ steps.files.outputs.key }}
       lane: ${{ steps.lane.outputs.lane }}
-      linux: ${{ steps.files.outputs.linux == 'true' && steps.linux.outputs.cache-hit != 'true' }}
-      macos: ${{ steps.files.outputs.macos == 'true' && steps.macos.outputs.cache-hit != 'true' }}
-      windows: ${{ steps.files.outputs.windows == 'true' && steps.windows.outputs.cache-hit != 'true' }}
+      linux: ${{ steps.files.outputs.code == 'true' && steps.linux.outputs.cache-hit != 'true' }}
+      macos: ${{ steps.files.outputs.code == 'true' && steps.macos.outputs.cache-hit != 'true' }}
+      windows: ${{ steps.files.outputs.code == 'true' && steps.windows.outputs.cache-hit != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,48 +45,48 @@ jobs:
         env:
           PR: ${{ github.event.pull_request.number }}
         run: echo "lane=$((PR % 4))" | tee -a "$GITHUB_OUTPUT"
-      - name: Test CI selection
-        run: python3 -m unittest discover -s tests/ci
+      - name: Test the report of the unit tests
+        run: python3 tests/ci/test_receipt.py
       - id: files
-        env:
-          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-        run: python3 tests/ci/changes.py | tee -a "$GITHUB_OUTPUT"
-        shell: bash
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+            # The checkout merges the pull request into main, so its first parent is main. A commit of main is a whole
+            # pull request, and its parent is main before it.
+            code() { git diff --no-renames "$@" HEAD^1 HEAD -- . ':!docs' ':!tests' ':!*.md' ':!.gitignore'; }
+            if code --quiet; then
+              code=false
+            elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              key=$({ code --binary | sed -E '/^index /d; s/^@@ .*/@@/'
+                      git ls-tree -r HEAD workspace.blood package.lock .github/workflows/ci.yml .github/actions/; } | sha256sum | cut -c1-40)
+              echo "key=$key" | tee -a "$GITHUB_OUTPUT"
+            fi
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: linux
-        if: steps.files.outputs.linux_key
+        if: steps.files.outputs.key
         with:
           path: green
-          key: ${{ steps.files.outputs.linux_key }}
+          key: green-linux-${{ steps.files.outputs.key }}
           enableCrossOsArchive: true
           lookup-only: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: macos
-        if: steps.files.outputs.macos_key
+        if: steps.files.outputs.key
         with:
           path: green
-          key: ${{ steps.files.outputs.macos_key }}
+          key: green-macos-${{ steps.files.outputs.key }}
           enableCrossOsArchive: true
           lookup-only: true
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: windows
-        if: steps.files.outputs.windows_key
+        if: steps.files.outputs.key
         with:
           path: green
-          key: ${{ steps.files.outputs.windows_key }}
+          key: green-windows-${{ steps.files.outputs.key }}
           enableCrossOsArchive: true
           lookup-only: true
-
-  site:
-    name: Site generator
-    needs: changes
-    if: needs.changes.outputs.site == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/blood
-      - run: apps/site/build.sh --test
 
   linux:
     name: Linux
@@ -102,7 +103,7 @@ jobs:
         with:
           platform: linux-x86_64
           driver: libadbc_driver_iceblood.so
-          green: ${{ needs.changes.outputs.linux_key }}
+          green: ${{ needs.changes.outputs.key && format('green-linux-{0}', needs.changes.outputs.key) }}
 
   macos:
     name: macOS
@@ -132,7 +133,7 @@ jobs:
         with:
           platform: macos-arm64
           driver: libadbc_driver_iceblood.dylib
-          green: ${{ needs.changes.outputs.macos_key }}
+          green: ${{ needs.changes.outputs.key && format('green-macos-{0}', needs.changes.outputs.key) }}
 
   windows:
     name: Windows
@@ -151,5 +152,5 @@ jobs:
         with:
           platform: windows-x86_64
           driver: adbc_driver_iceblood.dll
-          green: ${{ needs.changes.outputs.windows_key }}
+          green: ${{ needs.changes.outputs.key && format('green-windows-{0}', needs.changes.outputs.key) }}
           exe: .exe

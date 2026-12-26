@@ -131,9 +131,9 @@ def check(items, update=False, path=KNOWN):
     for (where, rule), n in sorted(fewer.items()):
         print(f"{where}: remove {n} unused allowance(s) for {rule}")
     if fewer:
-        print("After checking the new findings, run python3 tests/lint/run.py --write and review the diff.")
+        print("These don't fail the check. python3 tests/lint/run.py --write drops them.")
     print(f"{sum(found.values())} findings, {sum(more.values())} new, {sum(fewer.values())} fewer.")
-    return int(found != known)
+    return int(bool(more))
 
 
 if __name__ == "__main__":

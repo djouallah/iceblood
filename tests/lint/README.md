@@ -9,7 +9,7 @@ and runs `blood pkg fetch` for each lock. Only findings in the apps count there.
 in the root workspace. The notebook uses the browser build's manifest and source set, which includes all desktop
 sources and `apps/notebook/web/web.blood`.
 
-The check fails on both new findings and unused allowances. Fix new findings first. If a finding is deliberate,
+The check fails on new findings only. It names unused allowances, which a pull request that fixes some should drop. Fix new findings first. If a finding is deliberate,
 explain it in the pull request. In particular, say at a `silent_catch` why losing the failure is safe.
 Run `python3 tests/lint/run.py --write` to record the remaining counts and review the diff before committing it.
 The old `--raise` spelling also drops unused allowances.

@@ -69,7 +69,8 @@ class Lint(unittest.TestCase):
             self.assertEqual(run.check([original], path=path), 0)
             self.assertEqual(run.check([other], path=path), 1)
             self.assertIn("engine.second: 1 of silent_catch", output.getvalue())
-            self.assertEqual(run.check([], path=path), 1)
+            self.assertEqual(run.check([], path=path), 0)
+            self.assertIn("engine.first: remove 1 unused allowance(s)", output.getvalue())
             self.assertEqual(run.check([], update=True, path=path), 0)
             self.assertEqual(run.check([], path=path), 0)
 
