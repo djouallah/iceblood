@@ -94,7 +94,11 @@ pub fn Lending.end(move l: Lending, pool: objstore.Pool, url: str) needs { std.s
 }
 
 /// Runs `body` with all that is lent.
+<<<<<<< HEAD
 pub fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R from {} {
+=======
+fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R from {} {
+>>>>>>> ad7e03e0f03f72e3880c11a9b72b0ba36459a443
     if l.pins.len() == 0 { return body(.None) }
     let pins: [objstore.Pin] = l.pins.view_linear()
     lend_four<R>(pins, 0, |a: [parquet.Pinned]| -> R {
