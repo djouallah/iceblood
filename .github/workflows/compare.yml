@@ -47,5 +47,8 @@ jobs:
           blood check apps/fuzz_codecs apps/fuzz_protocol
       - name: Replay late and duplicate catalog commits
         run: blood test apps/fuzz
+      - name: Sweep additional object read plans
+        if: github.event_name == 'workflow_dispatch'
+        run: blood test pkg/objstore -k "every wanted byte" --seeds 8:100
       - name: Compare
         run: tests/quick.sh "$RUNNER_TEMP/iceblood"
