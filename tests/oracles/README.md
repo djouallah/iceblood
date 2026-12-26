@@ -22,6 +22,7 @@ that a few thousand rows take the code paths of large tables.
 | `plans` | One answer, and one order, from six sessions: default, all shortcuts off (`--without`), a random set of them off, `--memory 1`, and two of the tiny build |
 | `slices` | `ORDER BY .. LIMIT n OFFSET m` equals that range of the whole order |
 | `joins` | An outer join is the inner join and the anti join padded with nulls; semi and anti join make up the left side |
+| `unionjoins` | Each constant projected by `UNION ALL` appears as often as the joined rows Python finds for that branch |
 | `rewritten` | Wrapping expressions in equivalent ones that no rule removes changes nothing |
 | `windows` | A filter on the partition key gives the same above and below a window, and `QUALIFY` the same as a filter above the query |
 | `repeats` | `DISTINCT` and `GROUP BY` with `count(*)` equal what Python makes of the rows below them |
