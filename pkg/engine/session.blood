@@ -147,14 +147,14 @@ pub fn Lake.restart(mut l: Lake) { if l.rest.len() > 0 { l.rest[0].restart() } }
 fn Lake.top(l: Lake) -> str fails { Error } { if l.root.len() > 0 { l.root.clone() } else { fail no_catalog() } }
 
 /// Where the seeds of a statement's random calls come from, unless `SETSEED` in it says so.
-priv fn chance() -> exec.Luck needs { objstore.Host } {
+priv fn chance() -> exec.Luck needs { std.sys.Clock, std.sys.Random } {
     // Without the system's random bytes the time is a good enough seed: nothing here is a secret.
     let b: Vec<u8> = std.sys.Random.bytes(8) catch { _ => return exec.Luck.seeded(std.sys.Clock.wall().ns.to_u64() ^ std.sys.Clock.now()) }
     exec.Luck.seeded(std.bytes.load_u64_le(b, 0))
 }
 
 /// Where the seeds of the next statement's random calls come from.
-fn Lake.lucky(l: Lake) -> exec.Luck needs { objstore.Host } { l.luck ?? chance() }
+fn Lake.lucky(l: Lake) -> exec.Luck needs { std.sys.Clock, std.sys.Random } { l.luck ?? chance() }
 
 /// Goes on after `s` with the sequence that `SETSEED` in it or before it chose. Clients that share `l` don't choose for each other.
 fn Lake.sow(mut l: Lake, s: Statement) { if l.follows && (s.sown || l.luck is .Some(_)) { l.luck = .Some(s.luck) } }
