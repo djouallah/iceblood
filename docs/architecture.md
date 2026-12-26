@@ -474,7 +474,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/iceberg` | Iceberg metadata JSON, manifests, partition specs, and schema evolution (pure, no I/O) |
 | `pkg/listing` | Reference table source: a table described by one JSON document |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
-| `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
+| `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing), SQL catalogs in PostgreSQL, multi-catalog links |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |
 | `pkg/fts` | Full-text tokenization, phrase/token matching, and BM25 scoring |
 | `pkg/vector` | Vector distance metrics, k-means clustering, 1-bit quantization, and IVF index structures (pure, no I/O) |
