@@ -127,28 +127,21 @@ priv fn put_local(p: Pool, path: str, body: Vec<u8>, only_new: bool) -> bool nee
         return true
     }
     let part: str = beside(path)?
-    let done: Result<bool, std.sys.IoError> = try {
-        std.sys.Fs.make_dir_all(split_path(path).0)?
-        let f: std.os.Fd = p.open_part(part, false)?
-        let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(f, body)
-        std.sys.Fs.close(move f)?
-        wrote?
-        p.note_fs("WRITE", path, body.len(), 0)
-        if only_new {
-            // A link, unlike a rename, fails if the name is taken.
-            let linked: Result<(), std.sys.IoError> = p.link_part(part, path)
-            p.drop_part(part)
-            match linked {
-                .Ok(_) => true
-                .Err(e) => if e.kind is .Exists { false } else { fail e }
-            }
-        } else {
-            p.name_part(part, path)?
-            true
-        }
-    }
-    match done { .Ok(b) => b, .Err(e) => {
+    std.sys.Fs.make_dir_all(split_path(path).0) catch { e => fail unwritten(path, e) }
+    let f: std.os.Fd = p.open_part(part, false) catch { e => fail unwritten(path, e) }
+    // Only a successful exclusive create makes this file ours.
+    errdefer p.drop_part(part)
+    let wrote: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(f, body)
+    std.sys.Fs.close(move f) catch { e => fail unwritten(path, e) }
+    if wrote is .Err(e) { fail unwritten(path, e) }
+    p.note_fs("WRITE", path, body.len(), 0)
+    if only_new {
+        // A link, unlike a rename, fails if the name is taken.
+        let linked: Result<(), std.sys.IoError> = p.link_part(part, path)
+        if linked is .Err(e) && !(e.kind is .Exists) { fail unwritten(path, e) }
         p.drop_part(part)
-        fail unwritten(path, e)
-    } }
+        return linked.is_ok()
+    }
+    p.name_part(part, path) catch { e => fail unwritten(path, e) }
+    true
 }

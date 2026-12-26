@@ -122,3 +122,31 @@ test "a refused upload fails while a scan holds the loops of its workers" {
         assert e == .Http { url: "s3://b/a", status: 500 }
     }
 }
+
+/// A competing writer gets the temporary name just before the exclusive create.
+priv layer PartTaken: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew { std.sys.Fs.write(path.to_str_lossy(), [9])? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "a failed exclusive create gives neither the writer nor shutdown a file to remove" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv } {
+        let d: str = new_dir()
+        std.sys.Fs.make_dir_all(d)?
+        defer std.sys.Fs.remove_tree(d) ?? ()
+        let p: Pool = Pool.open(StoreConfig {}, 1)?
+        defer p.close()
+        provide { PartTaken } {
+            assert (try p.put("$d/a", [1])).is_err()
+            let u: Upload = Upload.new("$d/b")?
+            assert (try u.add(p, [2])).is_err()
+            u.drop(p)
+        }
+        p.abandon()
+        assert listed(d).len() == 2
+        for f in listed(d) { assert std.sys.Fs.read("$d/${f.name}")? == [9] }
+    }
+}
