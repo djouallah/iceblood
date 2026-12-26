@@ -26,9 +26,9 @@ priv struct Told {
 }
 
 /// Gives up the engines and the turns of queries that are done, until `stop` is closed.
-priv fn tend_flows(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
-    let poller: std.sys.Poller = std.sys.Poll.open() catch { std.sys.IoError { .. } => return }
-    let d: Desk = open_desk(move poller)
+priv fn tend_flows(s: Site, stop: std.sync.Channel<u64>, started: std.sync.Channel<Option<std.sys.IoError>>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(p) = first_poller(started) else { return }
+    let d: Desk = open_desk(move p)
     let any: bool = false
     while std.sync.Channel.recv_timeout(stop, if any { ASK_NS } else { GLANCE_NS }) is .Err(.Timeout) {
         let all: Vec<Flowing> = s.flowing.with(|mut v: Vec<Flowing>| -> Vec<Flowing> { v.clone() })

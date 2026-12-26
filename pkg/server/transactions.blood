@@ -318,9 +318,8 @@ priv fn evict_idle(mut d: Desk, s: Site, least: u64) -> bool needs { std.sys.Fs,
 }
 
 /// Background task: idle timeouts, dead engines, expired outcomes.
-priv fn reap_transactions(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
-    // Out of descriptors at startup. Idle transactions are still evicted when a slot is needed.
-    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => return }
+priv fn reap_transactions(s: Site, stop: std.sync.Channel<u64>, started: std.sync.Channel<Option<std.sys.IoError>>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let .Some(p) = first_poller(started) else { return }
     let d: Desk = open_desk(move p)
     while std.sync.Channel.recv_timeout(stop, 2_000_000_000) is .Err(.Timeout) {
         while evict_idle(mut d, s, IDLE_TIMEOUT_NS) {}

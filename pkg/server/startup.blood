@@ -1,0 +1,32 @@
+/// The first HTTP worker and the tasks that release streaming queries and idle transactions have to start together.
+namespace server
+
+/// Reports one outcome even on failure. The listener keeps the unbounded channel open until all workers have joined.
+priv fn first_poller(started: std.sync.Channel<Option<std.sys.IoError>>) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    let p: std.sys.Poller = std.sys.Poll.open() catch { e => {
+        let _ = started.try_send(.Some(e))
+        return .None
+    } }
+    let _ = started.try_send(.None)
+    .Some(move p)
+}
+
+priv fn report_ready(started: std.sync.Channel<Option<std.sys.IoError>>, expected: u64, port: u16, ready: |u16| -> ()) fails { std.sys.IoError } {
+    for _ in 0..expected {
+        let result: Option<std.sys.IoError> = started.recv() catch { _ => fail std.sys.io(.Invalid, "server startup") }
+        if result is .Some(e) { fail e.clone() }
+    }
+    ready(port)
+}
+
+/// An extra worker owns its number until shutdown. Retry in place so transient descriptor pressure doesn't
+/// permanently shrink the crew, or leave an ever-growing list of finished tasks in [[hire]].
+priv fn worker_poller(me: u64, started: std.sync.Channel<Option<std.sys.IoError>>, stop: std.sync.Channel<u64>) -> Option<std.sys.Poller> needs { std.sys.Poll } {
+    if me == 0 { return first_poller(started) }
+    let pause: u64 = 10_000_000
+    loop {
+        if (try std.sys.Poll.open()) is .Ok(p) { return .Some(move p) }
+        if !(stop.recv_timeout(pause) is .Err(.Timeout)) { return .None }
+        pause = std.num.min(pause * 2, 1_000_000_000)
+    }
+}
