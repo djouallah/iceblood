@@ -130,6 +130,9 @@ priv fn overwrite_work(o: ledger.Open, live: ledger.Contents, dynamic: bool, mov
         return .Some(ledger.Work { operation: "overwrite", added: move added, spec_id: spec_id, all: true, pinned: true })
     }
     let cols: Vec<(tabular.Type, tabular.Transform)> = partition_cols(o.table, spec)
+    if live.data.any(|h: ledger.Held| -> bool { leaves_out(cols, h.file.partition) }) {
+        fail said("dynamic INSERT OVERWRITE cannot tell which partitions to replace, as a manifest leaves out partition values: run CALL rewrite_data_files('${plain_name(o.name)}', options => map('rewrite-all', 'true')) first")
+    }
     let touched: Map<str, bool> = Map.new()
     for f in added { touched.insert(partition_key_of(cols, f.partition), true) }
     let (replaced, kept): (Vec<ledger.Held>, Vec<ledger.Held>) = ([], [])
@@ -188,6 +191,12 @@ priv fn partition_cols(t: tabular.Table, spec: tabular.PartSpec) -> Vec<(tabular
         out.push((tabular.parted_type(p.transform, src), p.transform))
     }
     out
+}
+
+/// Whether `part`, the partition of a file, lacks a value that may be anything, so that no partition can be said to be its own.
+priv fn leaves_out(cols: Vec<(tabular.Type, tabular.Transform)>, part: Vec<tabular.Datum>) -> bool {
+    for i in 0..cols.len() { if cols[i].1 != .Void && (i >= part.len() || part[i] == .Unsaid) { return true } }
+    false
 }
 
 /// Canonical, collision-free key for a partition tuple under `cols`.

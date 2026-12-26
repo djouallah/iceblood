@@ -243,3 +243,10 @@ test "constraints, triggers, search indexes and read-only guards work on insert 
         assert ow_err(d, ["set enable_external_access = false", "insert overwrite '$d/src' values (1)"])?.contains("external access")
     }
 }
+
+test "a file whose manifest leaves out a partition value belongs to no known partition" {
+    let cols: Vec<(tabular.Type, tabular.Transform)> = [(.Int, .Identity), (.Int, .Void)]
+    assert !leaves_out(cols, [.Int(1), .Null]) && !leaves_out(cols, [.Null, .Unsaid]) && !leaves_out(cols, [.Int(1)])
+    assert leaves_out(cols, [.Unsaid, .Null]) && leaves_out(cols, [])
+    assert !leaves_out([], [])
+}

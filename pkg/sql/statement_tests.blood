@@ -215,5 +215,3 @@ test "insert overwrite accepts optional table/into, keeps overwrite unreserved, 
         assert (try parse_statement(bad)) is .Err(_)
     }
 }
-
-
