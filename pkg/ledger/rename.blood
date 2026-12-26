@@ -35,7 +35,7 @@ pub fn finish_rename(m: Moving, sizes: Map<str, i64>, pool: objstore.Pool) needs
     d.set("last-updated-ms", "${std.num.max(now, d.long("last-updated-ms") ?? 0)}")
     let _: tabular.Table = iceberg.parse_metadata(d.encode(), .None) catch { e => fail .Metadata { url: o.url.clone(), error: e.clone() } }
     let note: str = objstore.renamed_file(dir)
-    pool.put(note, std.bytes.of_str(objstore.renamed_note(version + 1, by.to, d.encode()))) catch { e => fail store_error(e) }
+    pool.put_owned(note, std.bytes.of_str(objstore.renamed_note(version + 1, by.to, d.encode()))) catch { e => fail store_error(e) }
     let old: str = objstore.local_path(dir).clone()
     let new: str = objstore.local_path(by.to).clone()
     let gone: Vec<str> = again_in(m)

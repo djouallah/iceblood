@@ -449,8 +449,12 @@ test "a file is written whole, and a new one only once" {
         assert p.put_new("$dir/a/one", [1, 2])?
         assert !p.put_new("$dir/a/one", [3])?
         assert p.read_all(["file://$dir/a/one"])? == [[1u8, 2]]
-        p.put("file://$dir/a/one", [3])?
+        let body: Vec<u8> = [3]
+        p.put("file://$dir/a/one", body)?
         assert p.read_all(["$dir/a/one"])? == [[3u8]]
+        body.push(4)
+        p.put_owned("$dir/a/one", move body)?
+        assert p.read_all(["$dir/a/one"])? == [[3u8, 4]]
         assert p.list("$dir/a")? == ["one"]
         p.remove_all(["$dir/a/one", "$dir/a/two"])?
         assert p.list("$dir/a")?.len() == 0

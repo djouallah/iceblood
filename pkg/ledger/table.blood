@@ -319,7 +319,7 @@ fn tell_version(dir: str, v: u64, pool: objstore.Pool) needs { objstore.Host, st
     let at: u64 = v
     loop {
         // The version stands without its hint, which readers can do without.
-        pool.put("$dir/metadata/version-hint.text", std.bytes.of_str("$at")) catch { _ => return }
+        pool.put_owned("$dir/metadata/version-hint.text", std.bytes.of_str("$at")) catch { _ => return }
         let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at), version_url(dir, at + 1)]) catch { _ => return }
         if got[1] is .Ok(_) { at = newest_after(dir, at + 1, pool)?; continue }
         if !(got[0] is .Err(e) && objstore.is_absent(e)) { return }
