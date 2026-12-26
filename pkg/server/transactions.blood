@@ -219,8 +219,7 @@ priv fn seat_for(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str) -> Seat
         return board_for(mut d, s, c.kind, c.text)?
     }
     let now: u64 = std.sys.Clock.now()
-    let got: Result<Seat, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Seat, Fault> { try t.claim(r.transaction, now) })
-    let at: Seat = got?
+    let at: Seat = s.transactions.with(|mut t: Transactions| -> Seat { t.claim(r.transaction, now)? })
     if !engine_alive(s, r.transaction, at) { fail engine_lost() }
     stand(s, id, std.sys.Clock.now(), std.u64.MAX, || -> bool { c.rx.len() < 65_536 && (try c.receive()).is_err() }) catch { f => {
         release_transaction(s, r.transaction, at)
