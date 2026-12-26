@@ -24,8 +24,8 @@ pub struct Connection {
     /// the connection is opened.
     pool: Vec<client.Client>,
     server: Option<client.ServerInfo>,
-    /// The ids of queries under way.
-    running: Vec<str>,
+    /// Queries include those still waiting for a transaction.
+    running: Vec<Running>,
     /// If off, statements run in `transaction`, begun by the first one.
     autocommit: bool = true,
     transaction: client.Transaction = client.Transaction {},
@@ -41,7 +41,6 @@ pub struct Statement {
     parameters: Vec<u8>,
     /// The id of its query while that is under way, or empty.
     running: str,
-    cancelled: bool,
 }
 
 /// The most clients a connection keeps when they aren't used.
@@ -95,7 +94,7 @@ priv fn return_client(h: u64, move k: client.Client, id: str) needs { std.sys.Cl
         .Err(_) => k.close()
         .Ok(pair) => {
             let (lease, c) = move pair
-            c.running.retain { r => r != id }
+            c.running.retain { r => r.id != id }
             if c.pool.len() < MAX_POOL { c.pool.push(move k) } else { k.close() }
             std.hot.box_restore(move lease, move c)
         }
@@ -257,52 +256,6 @@ priv fn close_connection(h: u64) needs { client.Host } fails { client.Error } {
     std.hot.box_retire(move lease)
     let Connection { pool, .. } = move c
     for k in move pool { k.close() }
-}
-
-/// Stops the queries `ids` of connection `h`.
-priv fn cancel_all(h: u64, ids: Vec<str>) needs { client.Host } fails { client.Error } {
-    if ids.len() == 0 { fail not_now("nothing is running") }
-    let k: client.Client = borrow_client(h)?
-    let r: Result<(), client.Error> = try {
-        for id in ids {
-            // It may have been sent only just now, on another connection, and not be known yet.
-            for _ in 0..20 {
-                if k.cancel(id)? || !is_running(h, id) { break }
-                std.sys.Clock.sleep(std.time.nanos(25_000_000))
-            }
-        }
-    }
-    return_client(h, move k, "")
-    r?
-}
-
-priv fn is_running(h: u64, id: str) -> bool needs { std.sys.Clock } {
-    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
-    match move held {
-        .Err(_) => false
-        .Ok(pair) => {
-            let (lease, c) = move pair
-            let yes: bool = c.running.contains(id)
-            std.hot.box_restore(move lease, move c)
-            yes
-        }
-    }
-}
-
-priv fn running_queries(h: u64) -> Vec<str> needs { std.sys.Clock } fails { client.Error } {
-    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
-    let ids: Vec<str> = c.running.clone()
-    std.hot.box_restore(move lease, move c)
-    ids
-}
-
-priv fn cancel_statement(h: u64) needs { client.Host } fails { client.Error } {
-    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
-    let connection: u64 = s.connection
-    let id: str = s.running.clone()
-    if id.len() > 0 { s.cancelled = true }
-    std.hot.box_restore(move lease, move s)
-    cancel_all(connection, if id.len() == 0 { [] } else { [id] })?
 }
 
 /// A statement's connection, and what it asks of the server.

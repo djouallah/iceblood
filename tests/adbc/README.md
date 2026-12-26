@@ -18,6 +18,7 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 
 | Script | What it checks |
 | --- | --- |
+| `check_cancel.py` | Statement and connection cancellation during BEGIN and before the server knows the query id |
 | `check_driver.py` | Every Arrow type, compression, 1 to 8 streams, errors, broken results, metadata, options, cancelling, threads, lifetimes |
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |

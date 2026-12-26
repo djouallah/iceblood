@@ -623,8 +623,17 @@ priv fn Client.finish_with(mut c: Client, move q: Query, gone: bool) needs { cli
     if !whole && !gone { let _ = c.cancel(id) ?? false }
 }
 
-/// Stops a query, from any connection. Returns whether the server knew it: one that has ended may be
-/// forgotten, and one that has only just been sent may still be on its way.
+/// A DELETE of an unknown id also succeeds. Check for the query first when the POST may still be in flight.
+pub fn Client.query_registered(mut c: Client, id: str) -> bool needs { client.Host } fails { Error } {
+    let all: Vec<Answer> = c.call_within([Request { method: "GET", path: "/v1/query/$id" }], FAREWELL_NS)?
+    let .Some(a) = all.try_pop() else { fail protocol("no answer to the query status request") }
+    if a.status == 404 { return false }
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+    if a.status != 200 { fail protocol("unexpected query status response: ${a.status}") }
+    true
+}
+
+/// Stops a query from any connection. Returns whether the server accepted the request, even for an unknown id.
 pub fn Client.cancel(mut c: Client, id: str) -> bool needs { client.Host } fails { Error } {
     let all: Vec<Answer> = c.call_within([Request { method: "DELETE", path: "/v1/query/$id" }], FAREWELL_NS)?
     all.len() > 0 && all[0].status < 300
