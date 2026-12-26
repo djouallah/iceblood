@@ -108,7 +108,11 @@ test "failure to remove a WITH table rolls back the statement and leaves an expl
             defer lake.close()
             if explicit { lake.begin(false)? }
             provide { KeepFirstStep } {
-                assert (try execute(text, [], mut lake, pool, limits)) is .Err(.Disk { .. })
+                let cleaned: Result<(), Error> = try {
+                    let a: Answer = execute(text, [], mut lake, pool, limits)?
+                    a.close()
+                }
+                assert cleaned is .Err(.Disk { .. })
             }
             assert lake.in_turn() == explicit
             assert !(std.sys.Fs.exists("${lake.temps.dir}/2/with")?)
