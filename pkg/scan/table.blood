@@ -1441,8 +1441,6 @@ priv struct Ages {
     priv twins: Vec<Vec<u64>> = [],
 }
 
-priv const NO_PART: u32 = 0xffff_ffff
-
 /// A name for the partition a file is in, spec included.
 priv fn part_key(e: tabular.Entry) -> str { "${e.spec_id} ${e.partition}" }
 
@@ -1534,8 +1532,11 @@ priv fn read_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabul
         if d.content != .PositionDeletes || d.format == "puffin" { continue }
         let .Some(_) = format_of(d.format) else { fail unsupported(d.url, "delete files in ${d.format}") }
         // A delete file covers its own partition only.
-        let part: u32 = parts.lookup(part_key(d)) ?? NO_PART
-        if part == NO_PART || !names_any(d, sorted) {
+        let .Some(part) = parts.lookup(part_key(d)) else {
+            p.stats.deletes_pruned += 1
+            continue
+        }
+        if !names_any(d, sorted) {
             p.stats.deletes_pruned += 1
             continue
         }
