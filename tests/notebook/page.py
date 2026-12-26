@@ -2,6 +2,7 @@
 notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, that
 the sidebar lies over the page of a narrow window, and that a file and a link open. Needs playwright. CHROMIUM names another browser than playwright's own."""
 import functools,http.server,json,os,sys,threading
+from pathlib import Path
 from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -60,6 +61,7 @@ with sync_playwright() as pw:
         own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
         page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
         check('a link opens its cells',len(said('Done'))==2 and not errors)
+        check('retained files survive later queries and reading another result',page.evaluate(Path(__file__).with_name('spill.js').read_text(),suspends))
         page.close()
     b.close()
 print(bad,'bad'); sys.exit(bad>0)

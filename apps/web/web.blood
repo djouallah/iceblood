@@ -3,6 +3,9 @@ namespace web
 
 /// An open session, behind a checked handle.
 pub struct Session {
+    /// Retained answers can refer to spill files after the call that made them.
+    volume: std.sys.MemoryVolume,
+    root: u64 = 0,
     lake: engine.Lake,
     pool: objstore.Pool,
     /// What statements may gather, in bytes, cache included.
@@ -28,10 +31,10 @@ pub fn web_session(memory: f64, cache: f64, connections: u32, folder: [u8]) -> u
     }
 }
 
-priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { engine.Error } {
+priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.VolumeSwap } fails { engine.Error } {
     let lake: engine.Lake = engine.Lake.start(engine.Start { folder: folder.clone(), bare: true })?.read_only()
     let pool: objstore.Pool = open_pool(lake, folder, cache, connections) catch { e => fail store_error(e) }
-    match std.hot.try_box_new_shared<Session>(Session { lake: move lake, pool: move pool, memory: memory, connections: connections, cache: cache, folder: folder.clone(), desk: desk.Desk.new(), names: desk.Suggester.new(false) }) {
+    match std.hot.try_box_new_shared<Session>(Session { volume: std.sys.MemoryVolume.new(), lake: move lake, pool: move pool, memory: memory, connections: connections, cache: cache, folder: folder.clone(), desk: desk.Desk.new(), names: desk.Suggester.new(false) }) {
         .Ok(h) => h
         .Err(back) => {
             back.close()
@@ -40,11 +43,14 @@ priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> 
     }
 }
 
-priv fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
-    let Session { lake, pool, desk: results, .. } = move s
+priv fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.VolumeSwap } {
+    let Session { volume, lake, pool, desk: results, .. } = move s
+    std.sys.VolumeSwap.swap(mut volume)
     results.close()
     pool.close()
     lake.close()
+    std.sys.VolumeSwap.swap(mut volume)
+    std.sys.MemoryVolume.close(move volume)
 }
 
 priv fn open_pool(lake: engine.Lake, folder: str, cache: u64, connections: u64) -> objstore.Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { objstore.StoreError } {
@@ -71,7 +77,9 @@ pub fn web_run(session: u64, text: [u8], values: [u8], most: u32) -> i32 {
         match std.hot.try_box_lease<Session>(session, key) {
             .Claimed { value: held } => {
                 let (lease, s) = move held
+                std.sys.VolumeSwap.swap(mut s.volume)
                 let done: Result<(), server.Fault> = try run_all_of(mut s, std.text.from_utf8_lossy(text), values, most.to_u64())
+                std.sys.VolumeSwap.swap(mut s.volume)
                 let failed: Option<server.Fault> = done.err()
                 std.hot.box_restore(move lease, move s)
                 let .Some(f) = failed else { return 0 }
@@ -109,9 +117,11 @@ fn set_up(mut s: Session, text: str) -> bool needs { std.sys.Fs, std.sys.Env, ob
     true
 }
 
-fn Session.limits(s: Session) -> engine.Limits {
+fn Session.limits(mut s: Session) -> engine.Limits {
+    // MemFs.temp_seed is constant. Results that coexist must have different spill directories.
+    s.root += 1
     s.pool.limit_pages(s.memory)
-    engine.Limits { scan: scan.ScanOptions { workers: 1 }, memory: s.memory, dir: "/tmp" }
+    engine.Limits { scan: scan.ScanOptions { workers: 1 }, memory: s.memory, dir: "/tmp/${s.root}" }
 }
 
 /// Runs the statements of `text` one after another, up to the first that fails.
@@ -142,6 +152,7 @@ priv fn run(mut s: Session, text: str, values: Vec<engine.Value>, most: Option<u
     if set_up(mut s, text)? { return }
     let limits: engine.Limits = s.limits()
     let a: engine.Answer = engine.execute(text, values, mut s.lake, s.pool, limits)?
+    defer a.close()
     let .Some(rows) = most else { return }
     if rows > 0 { send_text(a, rows) } else { send(a) catch { _ => fail .Unsupported { what: "a value too large for Arrow" } } }
     let t: objstore.TransportStats = s.pool.stats()

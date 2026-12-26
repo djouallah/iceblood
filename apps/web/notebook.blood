@@ -11,7 +11,9 @@ pub fn web_ask(session: u64, ask: [u8]) -> i32 {
         let key: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
         if move (std.hot.try_box_lease<Session>(session, key)) is .Claimed { value: held } {
             let (lease, s) = move held
+            std.sys.VolumeSwap.swap(mut s.volume)
             answer(mut s, it)
+            std.sys.VolumeSwap.swap(mut s.volume)
             std.hot.box_restore(move lease, move s)
             return 0
         }
