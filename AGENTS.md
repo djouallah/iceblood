@@ -22,8 +22,8 @@ by its shape, the other gives it a new one.
 If that is meant, or the query has nothing to do with your change, merge main, run `tests/rewrites/rewrites.py ICEBLOOD --accept` on a
 release build of the result, read the diff and commit it.
 
-CI skips a system that has already passed with the same code diff, so a push that only edits `docs/`, `tests/` or Markdown, or merges
-main without changing the pull request's code, is green within a minute.
+CI reuses a successful platform check on a pull request from this repository only when the merged inputs match. A change to
+a dependency on main, an installed package or its tests invalidates that result. Compare checks its scripts separately.
 
 Write commits, pull requests, docs and code comments for database engineers. Use the standard technical term (predicate pushdown,
 row group, cold cache, p50 latency), be precise and dense, and don't paraphrase or explain terms the reader knows.
