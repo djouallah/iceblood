@@ -203,6 +203,7 @@ writes/turns_random.py 1 400
 writes/turns_random.py 5 400
 writes/view_names.py 1
 writes/writes_within.py 1 60
+writes/union_order.py 8 150
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
