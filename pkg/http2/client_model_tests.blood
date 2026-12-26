@@ -1,0 +1,213 @@
+/// Two POSTs compete for a connection. Each has sent one byte and still owes one. A final response can precede
+/// the rest of the request. A DATA frame straddles two reads, between which either stream can be cancelled.
+namespace http2
+
+@derive(Copy, Eq, Hash)
+priv enum Exchange {
+    Waiting
+    Body
+    Receiving
+    Draining
+    Cancelled
+    Finished
+    Refused
+    Reset
+}
+
+priv fn outstanding(e: Exchange) -> bool { e is .Waiting | .Body | .Receiving }
+
+@derive(Eq, Hash)
+priv struct Exchanges {
+    priv stages: Vec<Exchange> = [.Waiting, .Waiting],
+    priv owed: Vec<u64> = [1, 1],
+    priv away: bool = false,
+    priv consistent: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PeerStep {
+    Credit(u64)
+    Head(u64)
+    Early(u64)
+    First(u64)
+    Last(u64)
+    Cancel(u64)
+    Reset(u64)
+    GoAway
+}
+
+@derive(Copy)
+priv struct Peer {}
+
+impl verify.Model<Exchanges, PeerStep> for Peer {
+    fn init(_m: Self, mut out: Vec<Exchanges>) { out.push(Exchanges {}) }
+
+    fn actions(_m: Self, s: Exchanges, mut out: Vec<PeerStep>) {
+        let split: bool = s.stages.any(|e: Exchange| -> bool { e is .Receiving | .Draining })
+        for k in 0..2u64 {
+            let stage: Exchange = s.stages[k]
+            if stage is .Receiving | .Draining { out.push(.Last(k)) }
+            if !outstanding(stage) { continue }
+            out.push(.Cancel(k))
+            if split { continue }
+            if s.owed[k] > 0 { out.push(.Credit(k)) }
+            out.push(.Reset(k))
+            if stage == .Waiting {
+                out.push(.Head(k))
+                out.push(.Early(k))
+            } else { out.push(.First(k)) }
+        }
+        // The peer has not processed stream 3. Its refusal must leave stream 1 alone.
+        if !split && !s.away && s.stages[1] == .Waiting { out.push(.GoAway) }
+    }
+
+    fn step(_m: Self, s: Exchanges, a: PeerStep) -> Option<Exchanges> {
+        let n: Exchanges = s.clone()
+        match a {
+            .Credit(k) => { n.owed[k] = 0 }
+            .Head(k) => { n.stages[k] = .Body }
+            .Early(k) => { n.stages[k] = .Finished }
+            .First(k) => { n.stages[k] = .Receiving }
+            .Last(k) => { n.stages[k] = if s.stages[k] == .Draining { .Cancelled } else { .Finished } }
+            .Cancel(k) => { n.stages[k] = if s.stages[k] == .Receiving { .Draining } else { .Cancelled } }
+            .Reset(k) => { n.stages[k] = .Reset }
+            .GoAway => { n.away = true; n.stages[1] = .Refused }
+        }
+        for k in 0..2u64 { if !outstanding(n.stages[k]) { n.owed[k] = 0 } }
+        .Some(move n)
+    }
+
+    fn check(_m: Self, s: Exchanges, mut broken: Vec<verify.FailureId>) {
+        for k in 0..2u64 {
+            if !outstanding(s.stages[k]) && s.owed[k] != 0 { broken.push(verify.FailureId.invariant("stream", .Custom("retained body"))) }
+        }
+    }
+}
+
+impl verify.Named<PeerStep> for Peer {
+    fn action_name(_m: Self, a: PeerStep) -> str {
+        match a {
+            .Credit(_) => "credit", .Head(_) => "head", .Early(_) => "early", .First(_) => "first",
+            .Last(_) => "last", .Cancel(_) => "cancel", .Reset(_) => "reset", .GoAway => "goaway",
+        }
+    }
+}
+
+priv struct PairClient {
+    priv client: Client,
+    priv observed: Exchanges = Exchanges {},
+    priv lose_cancel: bool = false,
+}
+
+priv fn two_posts() -> Client {
+    let c: Client = handshake_client(Config { max_concurrent_streams: 2 })
+    let wire = std.bytes.Bytes.new()
+    push_settings(mut wire, [(SETTING_INITIAL_WINDOW_SIZE, 1u32)])
+    let events: Vec<NormEvent> = []
+    assert (try feed_chunk(mut c, wire.view_of(), mut events)).is_ok()
+    for k in 0..2u64 {
+        let id: u32 = c.open(Request { method: "POST", authority: "example.org", path: "/$k" }, b"xy") catch { _ => { assert false; 0u32 } }
+        assert id == 1u32 + 2u32 * k.to_u32()
+    }
+    // Split a transport write without granting further body credit.
+    c.sent(1)
+    let _ = drain_output(mut c)
+    c
+}
+
+/// One frame, except that First breaks after the first byte of END_STREAM DATA and Last supplies the second.
+priv fn frame_for(a: PeerStep) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    match a {
+        .GoAway => push_goaway(mut b, 1, 0, b""),
+        .Head(k) | .Early(k) => {
+            // Indexed :status 200.
+            push_frame(mut b, 1, if a is .Early(_) { FLAG_END_HEADERS | FLAG_END_STREAM } else { FLAG_END_HEADERS }, 1u32 + 2u32 * k.to_u32(), [0x88u8])
+        }
+        .First(k) => {
+            write_frame_header(mut b, .Data, Flags { bits: FLAG_END_STREAM }, 1u32 + 2u32 * k.to_u32(), 2)
+            b.push_byte('a')
+        }
+        .Last(_) => b.push_byte('b'),
+        .Credit(k) => push_window_update(mut b, 1u32 + 2u32 * k.to_u32(), 1),
+        .Reset(k) => push_rst(mut b, 1u32 + 2u32 * k.to_u32(), ErrorCode.Cancel.to_u32()),
+        .Cancel(_) => {}
+    }
+    b
+}
+
+/// Each visible terminal event belongs to a live stream. A local cancellation has no terminal peer event.
+priv fn record_peer(mut s: Exchanges, ev: NormEvent) fails { verify.Refused } {
+    match ev {
+        .GoAway { last: 1, code: 0 } => { s.away = true }
+        .Head { stream, status: 200, ended, .. } => {
+            let k: u64 = stream.to_u64() / 2
+            if s.stages[k] != .Waiting { fail verify.Refused {} }
+            s.stages[k] = if ended { .Finished } else { .Body }
+        }
+        .Data { stream, payload } => {
+            let k: u64 = stream.to_u64() / 2
+            if s.stages[k] == .Body && payload == [97u8] { s.stages[k] = .Receiving }
+            else if s.stages[k] != .Receiving || payload != [98u8] { fail verify.Refused {} }
+        }
+        .Ended { stream } => {
+            let k: u64 = stream.to_u64() / 2
+            if s.stages[k] != .Receiving { fail verify.Refused {} }
+            s.stages[k] = .Finished
+        }
+        .Reset { stream, code } => {
+            let k: u64 = stream.to_u64() / 2
+            if !outstanding(s.stages[k]) { fail verify.Refused {} }
+            if code == ErrorCode.RefusedStream.to_u32() { s.stages[k] = .Refused }
+            else if code == ErrorCode.Cancel.to_u32() { s.stages[k] = .Reset }
+            else { fail verify.Refused {} }
+        }
+        _ => fail verify.Refused {},
+    }
+}
+
+impl verify.Sut<Exchanges, PeerStep> for PairClient {
+    fn reset(mut x: Self) {
+        x.client = two_posts()
+        x.observed = Exchanges {}
+    }
+
+    fn apply(mut x: Self, a: PeerStep) fails { verify.Refused } {
+        if a is .Cancel(k) {
+            if !x.lose_cancel { x.client.cancel(1u32 + 2u32 * k.to_u32(), .Cancel) }
+            x.observed.stages[k] = if x.observed.stages[k] == .Receiving { .Draining } else { .Cancelled }
+        } else {
+            let b = frame_for(a)
+            let events: Vec<NormEvent> = []
+            feed_chunk(mut x.client, b.view_of(), mut events) catch { _ => fail verify.Refused {} }
+            if a is .Last(k) && x.observed.stages[k] == .Receiving && events.len() != 2 { fail verify.Refused {} }
+            for ev in events { record_peer(mut x.observed, ev)? }
+            if a is .Last(k) && x.observed.stages[k] == .Draining { x.observed.stages[k] = .Cancelled }
+        }
+        let _ = drain_output(mut x.client)
+    }
+
+    fn observe(x: Self) -> Exchanges {
+        let s: Exchanges = x.observed.clone()
+        let c: view Client = x.client
+        let live: u64 = 0
+        for k in 0..2u64 {
+            let at: Option<u64> = client_find_stream(c, 1u32 + 2u32 * k.to_u32())
+            if outstanding(s.stages[k]) != at.is_some() { s.consistent = false }
+            s.owed[k] = if at is .Some(i) { live += 1; stream_unsent(c.streams[i]) } else { 0 }
+        }
+        if live != c.active_streams() || c.queued_body_bytes != s.owed[0] + s.owed[1] || c.goaway_received() != s.away
+            || c.can_open() != (!s.away && live < 2) || c.is_broken() { s.consistent = false }
+        s
+    }
+}
+
+test "two HTTP/2 streams release their slots and queued bytes on every terminal transition" {
+    let sp = verify.spec<Peer, Exchanges, PeerStep>(Peer {})
+    let space = sp.explore(.{ name: "two streams" })
+    assert space.states_len() > 40
+    let x = PairClient { client: two_posts() }
+    sp.conform(space, mut x, .{ name: "two streams" })
+    x.lose_cancel = true
+    verify.breaks("cancel without retiring the stream", sp.try_conform(space, mut x, .{ name: "two streams" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

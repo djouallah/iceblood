@@ -563,13 +563,14 @@ test "HPACK seeded random header-list round trips across dynamic table and resiz
         "application/json", "bytes=0-1023", "iceblood/0.2", "",
     ]
 
-    for seed in 1u64..=40u64 {
-        let t: std.Tape = std.tape.fresh(seed)
+    verify.property(.{ name: "http2.hpack", seed: 40, trials: 60 }) { mut t =>
         let enc: Encoder = Encoder.new(HPACK_HEADER_TABLE_SIZE)
         let dec: Decoder = Decoder.new(HPACK_HEADER_TABLE_SIZE)
         let fl: FieldList = FieldList.new()
 
-        for _block in 0u64..12u64 {
+        let blocks: u64 = if t.bool() { 12 } else { t.uint_span(1, 12) }
+        t.show("blocks", blocks)
+        for _block in 0..blocks {
             // Randomly resize peer table size (0, 128, 512, 4096) including double changes.
             if tape_range(mut t, 0u64, 4u64) == 0u64 {
                 let sz: u64 = match tape_range(mut t, 0u64, 3u64) {
@@ -621,15 +622,16 @@ test "HPACK seeded random header-list round trips across dynamic table and resiz
                 vals.push(move vv)
             }
 
-            assert (try dec.decode_into(wire.view_of(), MAX_HEADER_FIELDS, MAX_HEADER_LIST_SIZE, mut fl)).is_ok()
+            if !(try dec.decode_into(wire.view_of(), MAX_HEADER_FIELDS, MAX_HEADER_LIST_SIZE, mut fl)).is_ok() { return false }
             dec.credit_stream()
-            assert fl.len() == count
+            if fl.len() != count { return false }
             for i in 0u64..count {
-                assert std.bytes.eq(fl.name(i), names[i].view_of())
-                assert std.bytes.eq(fl.value(i), vals[i].view_of())
+                if !std.bytes.eq(fl.name(i), names[i].view_of()) { return false }
+                if !std.bytes.eq(fl.value(i), vals[i].view_of()) { return false }
             }
-            assert enc.table_count() == dec.table_count()
-            assert enc.table_size() == dec.table_size()
+            if enc.table_count() != dec.table_count() { return false }
+            if enc.table_size() != dec.table_size() { return false }
         }
+        true
     }
 }

@@ -208,4 +208,4 @@ priv fn outer_lists(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, poo
 }
 
 /// Whether an aggregation gave up as its values took too much memory.
-priv fn is_no_room(e: exec.Error) -> bool { e is .Query { what, .. } && what.contains(exec.NO_ROOM) }
+priv fn is_no_room(e: exec.Error) -> bool { e is .Retry(.Quantile) }
