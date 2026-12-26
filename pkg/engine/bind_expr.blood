@@ -463,8 +463,8 @@ priv fn type_named(mut b: Binder, t: sql.TypeName) -> exec.Type fails { exec.Err
         "decimal" | "numeric" | "dec" => {
             if t.params.len() == 0 { return .Decimal { precision: 18, scale: 3 } }
             let s: u64 = if t.params.len() > 1 { t.params[1] } else { 0 }
-            if t.params[0] == 0 || t.params[0] > 38 || s > t.params[0] { fail unsupported("DECIMAL(${t.params[0]},$s)") }
-            .Decimal { precision: t.params[0].to_u32(), scale: s.to_u32() }
+            let .Some(precision) = tabular.decimal_precision(t.params[0], s) else { fail unsupported("DECIMAL(${t.params[0]},$s)") }
+            .Decimal { precision: precision.to_u32(), scale: s.to_u32() }
         }
         "double" | "float8" | "double precision" => .Double,
         "varchar" | "char" | "text" | "string" | "bpchar" | "nvarchar" => .Text,
