@@ -14,7 +14,6 @@ pub enum Relation {
 pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     rel: Relation, spec: ScanSpec, pool: objstore.Pool, opt: ScanOptions, shared: C, sink: S,
 ) -> ScanResult<S> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
-    requires opt.part > 0
 {
     let specs: Vec<ScanSpec> = [spec.clone()]
     let sinks: Vec<S> = [sink.fork()]
@@ -28,8 +27,9 @@ pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     move rels: Vec<Relation>, mut specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions, shared: C, sinks: Vec<S>,
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
-    requires opt.part > 0 && rels.len() == specs.len() && rels.len() == sinks.len()
+    requires rels.len() == specs.len() && rels.len() == sinks.len()
 {
+    let _ = unit_bytes(opt)?
     let given: Vec<ScanSpec> = []
     for s in mut specs { given.push(std.mem.replace<ScanSpec>(mut s, ScanSpec { columns: [], ranges: [] })) }
     let planning: u64 = pool.trace.begin("plan scan")
@@ -61,10 +61,7 @@ priv fn plan_relations(move rels: Vec<Relation>, move specs: Vec<ScanSpec>, pool
         }
         bare.push(move b)
     }
-    let out: Vec<Plan> = finish_plans(move bare, pool, opt)?
-    // Planning keeps the options it was given.
-    for p in out { if p.opt.part == 0 { fail bad_table(p.spec.columns[0].name, "a unit of no size") } }
-    out
+    finish_plans(move bare, pool, opt)?
 }
 
 priv fn table_error(url: str, e: tabular.Error) -> ScanError { .Table { url: objstore.shown_url(url), error: e.clone() } }
