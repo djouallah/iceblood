@@ -90,6 +90,8 @@ fn keep_start(text: [u8], mut into: Vec<u8>) {
 /// about the row that is told.
 priv fn failure_of(all_bits: u32, said: str, row: Option<str> = .None) -> Error {
     let bits: u32 = all_bits & (SITE_BIT - 1)
+    // The ordinary plan recomputes any other failure in these rows.
+    if bits & Why.NotId.bit() != 0 { return .Retry(.TextId) }
     let all: Vec<str> = []
     for w in EVERY_WHY {
         let text: str = if w == .Said { said.clone() } else if w == .Cast { if row is .Some(x) { x.clone() } else { w.text() } } else { w.text() }

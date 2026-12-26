@@ -293,8 +293,17 @@ pub struct Ex {
     pub s: str = "",
 }
 
+/// A physical operator that can run again with a different representation.
+@derive(Copy, Eq, Show)
+pub enum Retry {
+    WideKey
+    Quantile
+    TextId
+}
+
 @derive(Eq, Show)
 pub enum Error {
+    Retry(Retry)
     /// A mistake in the query, `at` bytes into it, or somewhere unknown.
     Query { at: Option<u64>, what: str }
     /// SQL the engine doesn't run yet.

@@ -50,6 +50,9 @@ pub fn missing_table(e: objstore.StoreError) -> Option<str> {
 
 priv fn located(text: str, e: exec.Error) -> Error {
     match e {
+        .Retry(.WideKey) => .Unsupported { what: exec.LARGE_KEY },
+        .Retry(.Quantile) => .Query { line: 0, column: 0, what: exec.NO_ROOM },
+        .Retry(.TextId) => .Value { what: exec.NO_ID },
         .Query { at: .Some(at), what } => {
             let (l, c) = sql.position(text, at)
             .Query { line: l, column: c, what: what.clone() }

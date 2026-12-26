@@ -447,11 +447,11 @@ pub fn Worker.check_key(mut w: Worker, r: u32, n: u64) {
     if w.regs[r.to_u64()].is_wide(n) { w.stop(large_key()) }
 }
 
-priv const LARGE_KEY: str = "a key past 64 bits"
+pub const LARGE_KEY: str = "a key past 64 bits"
 
-priv fn large_key() -> Error { unsupported(LARGE_KEY) }
+priv fn large_key() -> Error { .Retry(.WideKey) }
 
-priv fn is_large_key(e: Error) -> bool { if e is .Unsupported { what } { what == LARGE_KEY } else { false } }
+priv fn is_large_key(e: Error) -> bool { e is .Retry(.WideKey) }
 
 /// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
 /// is past the last. Returns how many rows are left.
@@ -2236,7 +2236,7 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
     for s in p.states {
         if s.distinct && !s.two && !s.keeps() { w.check_key(s.arg, n) } else { w.check(s.arg, n) }
         // Those keep a word of each value. What doesn't fit goes to a table to sort instead.
-        if s.keeps() && w.regs[s.arg.to_u64()].is_wide(n) { w.stop(wrong(NO_ROOM)) }
+        if s.keeps() && w.regs[s.arg.to_u64()].is_wide(n) { w.stop(.Retry(.Quantile)) }
         if s.other is .Some(x) { w.check(x, n) }
         if s.only is .Some(x) { w.check(x, n) }
         if s.second is .Some(two) { w.check(two.reg, n) }
