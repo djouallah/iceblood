@@ -28,7 +28,7 @@ For a small edit, list the tests Blood selected and run the ones covering the ch
 
 ```sh
 blood check pkg/engine/plan.blood
-blood test --list engine.Plan.outputs
+blood test --list pkg/engine/plan.blood    # over 500 tests are refused without --all-reaching
 blood test -k ASOF pkg/engine/asof_tests.blood
 ```
 
