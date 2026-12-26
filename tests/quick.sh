@@ -210,6 +210,7 @@ writes/constraints_random.py 1
 writes/trigger_chains.py 1 12
 writes/merge_sources.py 1 100
 writes/text_order.py 1 12
+writes/text_order.py 1 4 first
 sql-compare/unordered_deep.py 1 150
 sql-compare/frozen_groups.py 1 25
 sql-compare/nearly_sorted.py 4 8
