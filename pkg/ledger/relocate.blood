@@ -194,7 +194,7 @@ pub fn finish_move(m: Moving, sizes: Map<str, i64>, pool: objstore.Pool) -> Move
     }
     if by.renames { return Moved { latest: file_name(m.newest.url), manifests: m.manifests.len(), plan: [] } }
     for (url, d) in m.versions {
-        let text: Vec<u8> = std.bytes.of_str(moved_doc(by, d)?.encode())
+        let text: Vec<u8> = std.text.into_bytes(moved_doc(by, d)?.encode()).into_vec()
         if url.contains(".gz") {
             let b: Vec<u8> = []
             let _ = std.compress.gzip.compress_into(text, mut b)

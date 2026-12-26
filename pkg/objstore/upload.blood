@@ -292,7 +292,7 @@ priv fn Upload.join_request(u: Upload) -> Request {
         for i in 0..u.tags.len() { body = "$body<Part><PartNumber>${i + 1}</PartNumber><ETag>${u.tags[i]}</ETag></Part>" }
         body = "<CompleteMultipartUpload>$body</CompleteMultipartUpload>"
     }
-    Request { act: .Join, url: u.url.clone(), ask: if u.on_azure() { "comp=blocklist" } else { "uploadId=${encode_part(u.id)}" }, body: std.bytes.of_str(body) }
+    Request { act: .Join, url: u.url.clone(), ask: if u.on_azure() { "comp=blocklist" } else { "uploadId=${encode_part(u.id)}" }, body: std.text.into_bytes(move body).into_vec() }
 }
 
 /// Removes what there is of something that won't be finished. Azure does so itself after a week.
