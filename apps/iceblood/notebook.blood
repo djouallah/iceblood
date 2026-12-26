@@ -85,7 +85,10 @@ priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
         hand.join_ok()
         if wrote.is_err() || lost.is_set() {
             // The input reader can still be blocked when stdout is gone. Clean up before exiting this subprocess.
-            results.with(|mut d: desk.Desk| { d.close() })
+            results.with(|mut d: desk.Desk| {
+                let last: desk.Desk = std.mem.replace(mut d, desk.Desk.new())
+                last.close()
+            })
             let _ = lake.leave(pool)
             lake.close()
             std.sys.Process.exit(1)
