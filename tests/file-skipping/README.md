@@ -23,6 +23,15 @@ first manifests are read as they are, then in the packed form that the cache kee
 each time, and the same as without skipping and counting from metadata. 300 questions take about 15 seconds.
 
 ```sh
+python tests/file-skipping/merge_requests.py ./iceblood [SEED ROUNDS] [--tpch-compare BASELINE]
+```
+
+Runs random and edge-case `MERGE` statements through a REST catalog over a logging S3 proxy: one key range, keys with a gap,
+partitioned tables with one day and late days, `VALUES`, `UNION ALL`, and real-table sources, and `WHEN NOT MATCHED BY SOURCE`.
+Compares results against a reference model and verifies that target data files ruled out by constant keys receive no `GET`.
+With `--tpch-compare`, also verifies that TPC-H request counts at SF 0.01 match `BASELINE`.
+
+```sh
 python tests/file-skipping/ends_told.py ./iceblood [SEED [ROUNDS]]
 ```
 
