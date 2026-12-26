@@ -186,7 +186,7 @@ fn Site.run_book(s: Site, mut d: Desk, j: Job, c: std.json.Cursor) -> str
 {
     let call: str = j.id.clone()
     let (_, text): (str, str) = read_book(s.cfg.books, text_given(c, "notebook")?)?
-    let rows: u64 = count_given(c, "max_rows", 20, MOST_ROWS)?
+    let rows: u64 = count_given(c, "max_rows", CELL_ROWS, MOST_ROWS)?
     let b: notebook.Book = notebook.read(text)
     let given: Vec<(str, Vec<str>)> = []
     if mcp.part(c, "inputs") is .Some(all) && !(mcp.kind_of(all) is .Some(.Null)) {
