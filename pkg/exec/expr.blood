@@ -485,7 +485,10 @@ pub fn Ex.fails_itself(e: Ex) -> bool {
         .Mod => e.args[1].op != .Const || e.args[1].v <= 0,
         .Cast => e.typ != .Text && e.args[0].typ != e.typ && !always_fits(e.args[0].typ, e.typ),
         .Call(f) => f.traits().fails,
-        _ => false,
+        // An empty list needs a starting value.
+        .FoldList => e.args.len() < 4,
+        .Col | .Const | .Null | .Param | .And | .Or | .Not | .Eq | .NotEq | .Less | .LessEq | .Same | .Div | .Concat | .IsNull | .Case
+        | .Coalesce | .Like | .In | .Rank | .Curve | .Bucket | .Pack | .Arg | .MapList | .Let | .Try => false,
     }
 }
 
