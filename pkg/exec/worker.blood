@@ -2740,9 +2740,9 @@ impl scan.Sink<Work> for Worker {
         if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.batch(shared, b, names) } }
         true
     }
-    fn adds_up(s: Self, shared: Work) -> bool { s.error is .None && shared.outlet is .None && shared.cx.progs[s.branch].summed.len() > 0 }
-    fn totals(mut s: Self, shared: Work, rows: u64, of: Vec<parquet.Total>) {
-        if s.error is .Some(_) || rows == 0 { return }
+    fn totals(mut s: Self, shared: Work, rows: u64, group: scan.RowGroupTotals) -> bool {
+        if s.error is .Some(_) || shared.outlet is .Some(_) || shared.cx.progs[s.branch].summed.len() == 0 { return false }
+        let .Values(of) = group else { return true }
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
         let p: view Prog = shared.cx.progs[s.branch]
         if s.ticks.len() > 0 { s.tick(0, rows) }
@@ -2754,6 +2754,7 @@ impl scan.Sink<Work> for Worker {
         }
         s.fed += rows
         if s.ticks.len() > 0 { s.tick(s.ticks.len() - 1, 0) }
+        true
     }
     fn full(s: Self, shared: Work) -> bool {
         has_enough(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows)

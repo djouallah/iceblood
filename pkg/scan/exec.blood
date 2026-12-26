@@ -436,16 +436,18 @@ priv fn run_unit<C, S: Sink<C>>(
     w.rates.fade(nc)
     w.sifted.fade()
     // The batch, by the row after it, whose values of a key column are in `w.batch`.
-    if pass == .Whole && !drops && sums_up(spec.totals && w.sink.adds_up(shared), spec, u, tallies, slot, skims, cur) {
+    if pass == .Whole && !drops && spec.totals && sums_up(spec, u, tallies, slot, skims, cur) && w.sink.totals(shared, u.rows, .Offer) {
         let of: Vec<parquet.Total> = []
         for c in 0..nc {
             let from: parquet.Source = if u.columns[c].filter { early } else { late }
             of.push(if skims[c] { parquet.cursor_count(mut cur[slot[c]], from, u.rows)? } else { parquet.cursor_total(mut cur[slot[c]], from, u.rows)? })
         }
+        let taken: bool = w.sink.totals(shared, u.rows, .Values(move of))
+        close_cursors(mut w, mut cur, slot)
+        // Totalling consumed the cursors. There are no batches to fall back to now.
+        if !taken { fail .InvalidQuery { msg: "a sink accepted row-group totals but did not consume them" } }
         w.stats.rows_in += u.rows
         w.stats.rows_out += u.rows
-        w.sink.totals(shared, u.rows, of)
-        close_cursors(mut w, mut cur, slot)
         return
     }
     if pass == .Whole && !drops && spec.totals && nc == 1 && spec.columns[0].once && spec.columns[0].kind != .Str && counts_whole(spec, u, tallies, slot) && parquet.cursor_has_words(cur[0]) {
@@ -696,10 +698,9 @@ priv const MOST_BY_NEED: u64 = 4
 /// A row group of more rows goes by batches, so that other workers can take a part of it.
 priv const MOST_SUMMED: u64 = 1_048_576
 
-/// Whether the sink, if it `asks` for that, gets the totals of a unit's columns instead of its batches: each row counts, and all columns are
-/// whole numbers of the file.
-priv fn sums_up(asks: bool, spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<u64>, skims: Vec<bool>, cur: Vec<parquet.ColumnCursor>) -> bool {
-    if !asks || !counts_whole(spec, u, tallies, slot) { return false }
+/// Whether a unit can offer totals instead of batches. Every row counts and the columns summed are whole numbers.
+priv fn sums_up(spec: ScanSpec, u: Unit, tallies: Vec<Tally>, slot: Vec<u64>, skims: Vec<bool>, cur: Vec<parquet.ColumnCursor>) -> bool {
+    if !counts_whole(spec, u, tallies, slot) { return false }
     for c in 0..spec.columns.len() { if !skims[c] && (spec.columns[c].kind != .Int || !parquet.cursor_adds_up(cur[slot[c]])) { return false } }
     true
 }
