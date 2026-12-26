@@ -49,6 +49,7 @@ priv fn race_dials(mut l: Loop, at: u64, next: u64) -> u64 needs { objstore.Host
         l.stats.races += 1
         let host: u64 = l.conns[c].server
         let d: u64 = free_slot(mut l, host)
+        l.conns[d].for_h2 = l.conns[c].for_h2
         dial(mut l, d)
     }
     soonest

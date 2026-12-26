@@ -74,7 +74,7 @@ priv fn settle_flying(mut l: Loop, busy: u64) {
 }
 
 /// Shelves the idle connections of `l` if it holds more than its share, open or in use.
-priv fn give_back(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+priv fn give_back(mut l: Loop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if l.conns.len() <= l.cap { return }
     let idle: u64 = 0
     for c in 0..l.conns.len() { if l.conns[c].job is .None && is_up(l, c) { idle += 1 } }

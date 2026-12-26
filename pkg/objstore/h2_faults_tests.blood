@@ -1,0 +1,1173 @@
+/// HTTP/2 unit tests and simulated-network fault tests for `pkg/objstore`.
+/// Runs the real [[Loop]] over Blood's simulated network (`std.sim`) against a real TLS 1.3 +
+/// HTTP/2 test peer (`H2Fake`), covering request/response equivalence, every fault rule,
+/// byte-by-byte response cuts, all late-binding orders, idle shelving, and seeded random schedules.
+namespace objstore
+
+priv const H2_PORT: u16 = 9443
+priv const H2_HOST: str = "example.test"
+priv const H2_URL: str = "https://example.test:9443/bucket/key"
+/// January 2027 (inside the test certificate's 2026-12-10..2036-12-07 validity window).
+priv const H2_EPOCH_SEC: i64 = 1_800_000_000
+
+// Self-signed Ed25519 root + leaf for `example.test` (same test fixtures as pkg/tls/io/stream_tests.blood).
+priv const H2_LEAF_HEX: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const H2_ROOT_HEX: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const H2_KEY_HEX: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn h2_unhex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn h2_root_pem() -> str {
+    let b64: str = std.enc.base64_str(h2_unhex(H2_ROOT_HEX), .Standard)
+    "-----BEGIN CERTIFICATE-----\n$b64\n-----END CERTIFICATE-----\n"
+}
+
+priv fn h2_tls_server(alpn: Vec<str>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw: Vec<u8> = h2_unhex(H2_KEY_HEX)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [h2_unhex(H2_LEAF_HEX)], key, names: [H2_HOST] }],
+        fallback: .Some(0),
+        alpn: alpn.clone(),
+    })?
+}
+
+/// Fault action for one HTTP/2 stream or HTTP/1.1 request on [[H2Fake]].
+@derive(Copy, Eq)
+priv enum H2Deed {
+    Serve
+    /// Sends `RST_STREAM(REFUSED_STREAM)`.
+    RefuseStream
+    /// Sends `RST_STREAM(HTTP_1_1_REQUIRED)`.
+    Http11Req
+    /// Sends `GOAWAY(last = id - 1, NO_ERROR)` and finishes earlier streams while refusing this one.
+    GoAwayBefore
+    /// Sends `GOAWAY(last = id, NO_ERROR)` and serves this stream cleanly (rejecting later ones).
+    GoAwayAfter
+    /// Sends `GOAWAY(last = id - 1, HTTP_1_1_REQUIRED)`.
+    GoAwayHttp11
+    /// Cuts TCP after sending `after` bytes of body (or `after` wire bytes if `cut_wire` is set).
+    Cut { after: u64 }
+    /// Sends `after` bytes of body and stalls this stream alone without closing the mux.
+    StallStream { after: u64 }
+    /// Freezes the entire TCP connection (no more sends or responses on this mux).
+    SilentMux
+    /// Sends malformed HTTP/2 frame header to break the connection protocol.
+    BreakProto
+    /// Answers HTTP error status with optional Retry-After seconds.
+    Status { status: u32, wait: u64 }
+    /// Sends a 206 with a mismatched Content-Range.
+    BadContentRange
+    /// Bumps object version before serving.
+    Replace
+}
+
+priv struct H2Ask {
+    priv stream: u32,
+    priv method: str,
+    priv path: str,
+    priv authority: str,
+    priv range: str,
+    priv only: str,
+    priv body: Vec<u8>,
+    priv is_h2: bool,
+    priv conn_id: u64,
+    priv at_ns: u64,
+}
+
+priv struct H2InStream {
+    priv id: u32,
+    priv method: str,
+    priv path: str,
+    priv authority: str,
+    priv range: str,
+    priv only: str,
+    priv body: Vec<u8>,
+    priv done: bool,
+}
+
+priv linear struct H2Peer {
+    priv id: u64,
+    priv fd: i32,
+    priv hs: Option<tls.ServerHandshake>,
+    priv session: Option<tls.Session>,
+    priv alpn: str,
+    priv tls_rx: std.bytes.Bytes,
+    priv tls_tx: std.bytes.Bytes,
+    priv plain_rx: std.bytes.Bytes,
+    priv preface_seen: bool,
+    priv settings_sent: bool,
+    priv decoder: http2.Decoder,
+    priv encoder: http2.Encoder,
+    priv in_streams: Vec<H2InStream>,
+    priv goaway_last: Option<u32>,
+    priv silent: bool,
+    /// If < NEVER, cut TCP after sending this many ciphertext bytes on this connection.
+    priv wire_sent: u64,
+    priv wire_cut: u64,
+    priv close_after_tx: bool,
+    priv rst_seen: Vec<u32>,
+    priv ping_acks: u64,
+    priv settings_acks: u64,
+    /// Delay TLS handshake completion until this simulated timestamp.
+    priv hold_until_ns: u64,
+}
+
+priv linear struct H2Fake {
+    priv door: i32,
+    priv srv: tls.TlsServer,
+    priv peers: Vec<H2Peer>,
+    priv next_peer_id: u64 = 1,
+    priv deeds: Vec<H2Deed>,
+    priv then: H2Deed = .Serve,
+    priv next: u64 = 0,
+    priv version: u64 = 0,
+    priv tags: bool = true,
+    priv size: u64 = 10_000_000,
+    priv max_streams: u32 = 100,
+    priv rubbish_on_h2: bool = false,
+    /// Per-accepted-connection TLS wire cut byte limit (NEVER = no cut).
+    priv next_wire_cut: u64 = NEVER,
+    /// Per-accepted-connection handshake hold delay (ns).
+    priv hold_delays: Vec<u64> = [],
+    priv asks: Vec<H2Ask> = [],
+    priv rst_total: u64 = 0,
+    priv ping_ack_total: u64 = 0,
+    priv settings_ack_total: u64 = 0,
+    priv h2_conns: u64 = 0,
+    priv h1_conns: u64 = 0,
+}
+
+priv fn h2_start(seed: u64, http2_on: bool = true) -> StoreConfig needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.DnsTable } {
+    std.sim.Env.seed(seed)
+    std.sim.Env.advance(std.time.seconds(H2_EPOCH_SEC))
+    std.sys.DnsTable.set(H2_HOST, ["127.0.0.1"])
+    StoreConfig { ca_pem: h2_root_pem(), http2: http2_on }
+}
+
+priv fn open_h2_store(deeds: Vec<H2Deed>, alpn: Vec<str> = ["h2", "http/1.1"]) -> H2Fake needs { std.sim.NetCtrl } fails { std.sys.IoError, tls.ServerConfigError } {
+    let door: i32 = std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(H2_PORT), std.sys.ListenOptions { backlog: 128 })?
+    let srv: tls.TlsServer = h2_tls_server(alpn)?
+    H2Fake { door: door, srv: move srv, peers: Vec.new_linear<H2Peer>(), deeds: deeds.clone() }
+}
+
+priv fn drop_h2_peer(move p: H2Peer, now: u64) needs { std.sim.NetCtrl } {
+    let H2Peer { fd, hs, session, .. } = move p
+    if move hs is .Some(h) { let _ = h.abort() }
+    if move session is .Some(sess) { sess.abort() }
+    std.sim.NetCtrl.close(fd, now) ?? ()
+}
+
+priv fn H2Fake.close(move s: H2Fake) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    let H2Fake { door, srv, peers, .. } = move s
+    peers.drain_with(|move p: H2Peer| { drop_h2_peer(move p, now) })
+    srv.close()
+    std.sim.NetCtrl.close(door, now) ?? ()
+}
+
+priv fn H2Fake.turn(mut s: H2Fake) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    while (try std.sim.NetCtrl.accept(s.door, true, now, false)) is .Ok(fd) {
+        let pid: u64 = s.next_peer_id
+        s.next_peer_id += 1
+        let seed_b: [u8; 32] = [(pid & 255).to_u8(); 32]
+        let hs: tls.ServerHandshake = s.srv.handshake(seed_b)
+        let cut: u64 = s.next_wire_cut
+        if s.next_wire_cut != NEVER { s.next_wire_cut = NEVER }
+        let hold_ns: u64 = if pid - 1 < s.hold_delays.len() { s.hold_delays[pid - 1] } else { 0 }
+        s.peers.push_linear(H2Peer {
+            id: pid, fd: fd, hs: .Some(move hs), session: .None, alpn: "",
+            tls_rx: std.bytes.Bytes.new(), tls_tx: std.bytes.Bytes.new(), plain_rx: std.bytes.Bytes.new(),
+            preface_seen: false, settings_sent: false,
+            decoder: http2.Decoder.new(http2.HPACK_HEADER_TABLE_SIZE),
+            encoder: http2.Encoder.new(http2.HPACK_HEADER_TABLE_SIZE),
+            in_streams: [], goaway_last: .None, silent: false,
+            wire_sent: 0, wire_cut: cut, close_after_tx: false,
+            rst_seen: [], ping_acks: 0, settings_acks: 0,
+            hold_until_ns: if hold_ns > 0 { now + hold_ns } else { 0 },
+        })
+    }
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if h2_serve_peer(mut s, i, now) { i += 1; continue }
+        if s.peers.try_remove(i) is .Some(dead) { drop_h2_peer(move dead, now) }
+    }
+}
+
+/// Seals `plain` into `s.peers[i].tls_tx`.
+priv fn h2_seal(mut s: H2Fake, i: u64, plain: [u8]) -> bool {
+    if plain.len() == 0 { return true }
+    let .Some(sess) = std.mem.replace(mut s.peers[i].session, .None) else { return false }
+    let cur: tls.Session = move sess
+    s.peers[i].tls_tx.reserve(tls.sealed_len(plain.len()))
+    let ok: bool = cur.seal(plain, mut s.peers[i].tls_tx) is .Ok(_)
+    if std.mem.replace(mut s.peers[i].session, .Some(move cur)) is .Some(old) { old.abort() }
+    ok
+}
+
+priv fn h2_flush_tx(mut s: H2Fake, i: u64, now: u64) -> bool needs { std.sim.NetCtrl } {
+    if s.peers[i].silent { return true }
+    while s.peers[i].tls_tx.len() > 0 {
+        let cap: u64 = if s.peers[i].wire_cut != NEVER {
+            if s.peers[i].wire_sent >= s.peers[i].wire_cut { return false }
+            std.num.min(s.peers[i].tls_tx.len(), s.peers[i].wire_cut - s.peers[i].wire_sent)
+        } else {
+            std.num.min(s.peers[i].tls_tx.len(), 65536)
+        }
+        let chunk: Vec<u8> = s.peers[i].tls_tx.view_range(0, cap).to_vec()
+        let sent: Result<u64, std.sys.IoError> = try std.sim.NetCtrl.send_chunk(s.peers[i].fd, chunk, now, std.sim.NetDecision {})
+        match sent {
+            .Ok(n) => {
+                if n == 0 { break }
+                s.peers[i].tls_tx.consume(n)
+                s.peers[i].wire_sent += n
+                if s.peers[i].wire_cut != NEVER && s.peers[i].wire_sent >= s.peers[i].wire_cut { return false }
+            }
+            .Err(e) => { if e.kind is .WouldBlock { break } else { return false } }
+        }
+    }
+    !(s.peers[i].close_after_tx && s.peers[i].tls_tx.len() == 0)
+}
+
+priv fn h2_serve_peer(mut s: H2Fake, i: u64, now: u64) -> bool needs { std.sim.NetCtrl } {
+    if s.peers[i].silent { return true }
+    // Read ciphertext from socket.
+    loop {
+        match (try std.sim.NetCtrl.recv_chunk(s.peers[i].fd, 65536, now, std.sim.NetDecision {})) {
+            .Ok(b) => {
+                if b.len() == 0 { return false }
+                s.peers[i].tls_rx.push_bytes(b.view_of())
+            }
+            .Err(e) => { if e.kind is .WouldBlock { break } else { return false } }
+        }
+    }
+    // Step TLS handshake if still shaking.
+    if s.peers[i].hs is .Some(_) {
+        if s.peers[i].hold_until_ns > now { return true }
+        let .Some(hs) = std.mem.replace(mut s.peers[i].hs, .None) else { return false }
+        let step_res: Result<tls.ServerProgress, tls.Error> = try hs.step(mut s.peers[i].tls_rx, mut s.peers[i].tls_tx)
+        match move step_res {
+            .Err(_) => {
+                let _ = h2_flush_tx(mut s, i, now)
+                return false
+            }
+            .Ok(.NeedMore { hs: next }) => {
+                if std.mem.replace(mut s.peers[i].hs, .Some(move next)) is .Some(old) { let _ = old.abort() }
+                return h2_flush_tx(mut s, i, now)
+            }
+            .Ok(.Established { session, peer }) => {
+                let proto: str = peer.alpn ?? "http/1.1"
+                s.peers[i].alpn = proto.clone()
+                if std.mem.replace(mut s.peers[i].session, .Some(move session)) is .Some(old) { old.abort() }
+                if proto == "h2" {
+                    s.h2_conns += 1
+                    if s.rubbish_on_h2 {
+                        let _ = h2_seal(mut s, i, b"NOT_HTTP2_RUBBISH_1234567890\r\n\r\n")
+                        s.peers[i].close_after_tx = true
+                    } else {
+                        let settings = std.bytes.Bytes.new()
+                        http2.write_frame_header(mut settings, .Settings, http2.Flags.none(), 0, 6)
+                        http2.write_setting(mut settings, http2.SETTING_MAX_CONCURRENT_STREAMS, s.max_streams)
+                        let _ = h2_seal(mut s, i, settings.view_of())
+                        s.peers[i].settings_sent = true
+                    }
+                } else {
+                    s.h1_conns += 1
+                }
+            }
+        }
+    }
+    // Decrypt application records.
+    if s.peers[i].session is .Some(_) {
+        while s.peers[i].tls_rx.len() > 0 {
+            let .Some(sess) = std.mem.replace(mut s.peers[i].session, .None) else { return false }
+            let cur: tls.Session = move sess
+            let opened: Result<tls.Opened, tls.Error> = try cur.open(mut s.peers[i].tls_rx, mut s.peers[i].plain_rx, mut s.peers[i].tls_tx)
+            if std.mem.replace(mut s.peers[i].session, .Some(move cur)) is .Some(old) { old.abort() }
+            match opened {
+                .Ok(.Data) | .Ok(.Handled) => {}
+                .Ok(.NeedMore) => break,
+                .Ok(.PeerClosed) | .Err(_) => return false,
+            }
+        }
+        if s.peers[i].alpn == "h2" {
+            if !h2_process_frames(mut s, i, now) { return false }
+        } else {
+            if !h1_process_tls(mut s, i, now) { return false }
+        }
+    }
+    h2_flush_tx(mut s, i, now)
+}
+
+/// Processes HTTP/1.1 requests on a TLS peer that negotiated `http/1.1`.
+priv fn h1_process_tls(mut s: H2Fake, i: u64, now: u64) -> bool {
+    loop {
+        let view_b: [u8] = s.peers[i].plain_rx.view_of()
+        let sep: Option<u64> = find_crlfcrlf(view_b)
+        let .Some(head_end) = sep else { return true }
+        let head_str: str = std.bytes.to_str(view_b[0..head_end]) ?? ""
+        let cl: u64 = match header_value(view_b[0..head_end], "content-length") {
+            .Some(v) => std.text.parse_u64(v) ?? 0,
+            .None => 0,
+        }
+        if view_b.len() < head_end + cl { return true }
+        let body: Vec<u8> = view_b[head_end..head_end + cl].to_vec()
+        s.peers[i].plain_rx.consume(head_end + cl)
+        let line0: str = head_str[0..head_str.find("\r\n") ?? 0].clone()
+        let parts: Vec<str> = line0.split(" ")
+        let method: str = if parts.len() > 0 { parts[0].clone() } else { "GET" }
+        let path: str = if parts.len() > 1 { parts[1].clone() } else { "/" }
+        let host: str = header_value(std.bytes.of_str(head_str), "host") ?? ""
+        let range: str = header_value(std.bytes.of_str(head_str), "range") ?? ""
+        let only: str = header_value(std.bytes.of_str(head_str), "if-match") ?? ""
+        s.asks.push(H2Ask { stream: 0, method: method.clone(), path: path.clone(), authority: host, range: range.clone(), only: only.clone(), body: body.clone(), is_h2: false, conn_id: s.peers[i].id, at_ns: now })
+        let deed: H2Deed = h2_next_deed(mut s)
+        if deed is .Replace { s.version += 1 }
+        if !h1_reply_tls(mut s, i, method, range, only, body, deed) { return false }
+    }
+}
+
+priv fn find_crlfcrlf(b: [u8]) -> Option<u64> {
+    if b.len() < 4 { return .None }
+    for k in 0..b.len() - 3 {
+        if b[k] == '\r' && b[k + 1] == '\n' && b[k + 2] == '\r' && b[k + 3] == '\n' { return .Some(k + 4) }
+    }
+    .None
+}
+
+priv fn h1_reply_tls(mut s: H2Fake, i: u64, method: str, range: str, only: str, req_body: Vec<u8>, deed: H2Deed) -> bool {
+    if deed is .SilentMux {
+        s.peers[i].silent = true
+        return true
+    }
+    let tag: str = "\"v${s.version}\""
+    let (status, resp_body, cr): (u32, Vec<u8>, str) = build_obj_response(s, method, range, only, req_body, deed, tag)
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("HTTP/1.1 $status OK\r\nContent-Length: ${if method == "HEAD" { s.size } else { resp_body.len() }}\r\n")
+    if s.tags { hdr.push_str("ETag: $tag\r\n") }
+    if deed is .Status { wait, .. } && wait > 0 { hdr.push_str("Retry-After: $wait\r\n") }
+    if cr.len() > 0 { hdr.push_str("Content-Range: $cr\r\n") }
+    hdr.push_str("\r\n")
+    if deed is .Cut { after } {
+        let take_n: u64 = std.num.min(after, resp_body.len())
+        if take_n > 0 { hdr.push_bytes(resp_body[0..take_n]) }
+        let _ = h2_seal(mut s, i, hdr.view_of())
+        s.peers[i].close_after_tx = true
+        return true
+    }
+    if method != "HEAD" && resp_body.len() > 0 { hdr.push_bytes(resp_body.view_of()) }
+    h2_seal(mut s, i, hdr.view_of())
+}
+
+priv fn h2_next_deed(mut s: H2Fake) -> H2Deed {
+    let d: H2Deed = if s.next < s.deeds.len() { s.deeds[s.next] } else { s.then }
+    s.next += 1
+    d
+}
+
+/// Processes HTTP/2 preface and frames on peer `i`.
+priv fn h2_process_frames(mut s: H2Fake, i: u64, now: u64) -> bool {
+    if !s.peers[i].preface_seen {
+        if s.peers[i].plain_rx.len() < http2.PREFACE.len() { return true }
+        if !std.bytes.eq(s.peers[i].plain_rx.view_range(0, http2.PREFACE.len()), std.bytes.of_str(http2.PREFACE)) { return false }
+        s.peers[i].plain_rx.consume(http2.PREFACE.len())
+        s.peers[i].preface_seen = true
+    }
+    loop {
+        if s.peers[i].silent { return true }
+        if s.peers[i].plain_rx.len() < http2.FRAME_HEADER_LEN { return true }
+        let h: http2.FrameHeader = http2.parse_frame_header(s.peers[i].plain_rx.view_range(0, http2.FRAME_HEADER_LEN), 0)
+        let total: u64 = http2.FRAME_HEADER_LEN + h.length.to_u64()
+        if s.peers[i].plain_rx.len() < total { return true }
+        let payload: Vec<u8> = s.peers[i].plain_rx.view_range(http2.FRAME_HEADER_LEN, total).to_vec()
+        s.peers[i].plain_rx.consume(total)
+        let .Some(kind) = h.kind else { continue }
+        match kind {
+            .Settings => {
+                if h.flags.ack() {
+                    s.peers[i].settings_acks += 1
+                    s.settings_ack_total += 1
+                } else {
+                    let ack = std.bytes.Bytes.new()
+                    http2.write_settings_ack(mut ack)
+                    if !h2_seal(mut s, i, ack.view_of()) { return false }
+                }
+            }
+            .Ping => {
+                if h.flags.ack() {
+                    s.peers[i].ping_acks += 1
+                    s.ping_ack_total += 1
+                } else if payload.len() == 8 {
+                    let ack = std.bytes.Bytes.new()
+                    http2.write_ping_ack(mut ack, payload.view_of())
+                    if !h2_seal(mut s, i, ack.view_of()) { return false }
+                }
+            }
+            .RstStream => {
+                s.peers[i].rst_seen.push(h.stream)
+                s.rst_total += 1
+            }
+            .WindowUpdate | .Priority | .GoAway => {}
+            .Headers => {
+                let fl: http2.FieldList = http2.FieldList.new()
+                if (try s.peers[i].decoder.decode_into(payload.view_of(), 256, 65536, mut fl)) is .Err(_) { return false }
+                let method: str = std.bytes.to_str(fl.get(b":method") ?? b"GET") ?? "GET"
+                let path: str = std.bytes.to_str(fl.get(b":path") ?? b"/") ?? "/"
+                let auth: str = std.bytes.to_str(fl.get(b":authority") ?? b"") ?? ""
+                let range: str = std.bytes.to_str(fl.get(b"range") ?? b"") ?? ""
+                let only: str = std.bytes.to_str(fl.get(b"if-match") ?? b"") ?? ""
+                let st = H2InStream { id: h.stream, method: move method, path: move path, authority: move auth, range: move range, only: move only, body: [], done: h.flags.end_stream() }
+                if st.done {
+                    if !h2_answer_stream(mut s, i, st, now) { return false }
+                } else {
+                    s.peers[i].in_streams.push(move st)
+                }
+            }
+            .Data => {
+                // Replenish server receive windows for uploads.
+                if payload.len() > 0 {
+                    let wu = std.bytes.Bytes.new()
+                    http2.write_window_update(mut wu, 0, payload.len().to_u32())
+                    http2.write_window_update(mut wu, h.stream, payload.len().to_u32())
+                    if !h2_seal(mut s, i, wu.view_of()) { return false }
+                }
+                let idx: Option<u64> = .None
+                for k in 0..s.peers[i].in_streams.len() { if s.peers[i].in_streams[k].id == h.stream { idx = .Some(k); break } }
+                if idx is .Some(k) {
+                    s.peers[i].in_streams[k].body.append_copy(payload)
+                    if h.flags.end_stream() {
+                        let st: H2InStream = s.peers[i].in_streams[k].clone()
+                        let last: u64 = s.peers[i].in_streams.len() - 1
+                        if k < last { s.peers[i].in_streams[k] = s.peers[i].in_streams[last].clone() }
+                        s.peers[i].in_streams.truncate(last)
+                        if !h2_answer_stream(mut s, i, st, now) { return false }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn build_obj_response(s: H2Fake, method: str, range: str, only: str, req_body: Vec<u8>, deed: H2Deed, tag: str) -> (u32, Vec<u8>, str) {
+    if deed is .Status { status, .. } { return (status, [], "") }
+    if method == "PUT" || method == "POST" {
+        return (200, req_body.clone(), "")
+    }
+    if method == "HEAD" {
+        return (200, [], "")
+    }
+    if only.len() > 0 && only != tag { return (412, [], "") }
+    let (from, to): (u64, u64) = asked_range(range)
+    if range.starts_with("bytes=-") {
+        from = std.u64.saturating_sub(s.size, to - 1)
+        to = s.size
+    }
+    if range.len() == 0 {
+        to = s.size
+        let body: Vec<u8> = [byte_of(s.version, k) for k in 0..to]
+        return (200, move body, "")
+    }
+    if deed is .BadContentRange {
+        let body: Vec<u8> = [byte_of(s.version, k) for k in from..std.num.min(to, s.size)]
+        return (206, move body, "bytes 0-1/bad")
+    }
+    if to > s.size {
+        // Unsatisfiable range: return 206 with truncated length and true total so client turns it into 416.
+        let end: u64 = s.size
+        let body: Vec<u8> = if from < end { [byte_of(s.version, k) for k in from..end] } else { [] }
+        let cr: str = if from < end { "bytes $from-${end - 1}/${s.size}" } else { "bytes */${s.size}" }
+        return (206, move body, move cr)
+    }
+    let body: Vec<u8> = [byte_of(s.version, k) for k in from..to]
+    (206, move body, "bytes $from-${to - 1}/${s.size}")
+}
+
+priv fn h2_answer_stream(mut s: H2Fake, i: u64, st: H2InStream, now: u64) -> bool {
+    // Reject streams above GOAWAY last with REFUSED_STREAM.
+    if s.peers[i].goaway_last is .Some(last) && st.id > last {
+        let out = std.bytes.Bytes.new()
+        http2.write_rst_stream(mut out, st.id, .RefusedStream)
+        return h2_seal(mut s, i, out.view_of())
+    }
+    s.asks.push(H2Ask {
+        stream: st.id, method: st.method.clone(), path: st.path.clone(), authority: st.authority.clone(),
+        range: st.range.clone(), only: st.only.clone(), body: st.body.clone(), is_h2: true, conn_id: s.peers[i].id, at_ns: now,
+    })
+    let deed: H2Deed = h2_next_deed(mut s)
+    if deed is .Replace { s.version += 1 }
+    let out = std.bytes.Bytes.new()
+    match deed {
+        .RefuseStream => {
+            http2.write_rst_stream(mut out, st.id, .RefusedStream)
+            return h2_seal(mut s, i, out.view_of())
+        }
+        .Http11Req => {
+            http2.write_rst_stream(mut out, st.id, .Http11Required)
+            return h2_seal(mut s, i, out.view_of())
+        }
+        .GoAwayBefore => {
+            let last: u32 = if st.id >= 2 { st.id - 2 } else { 0 }
+            s.peers[i].goaway_last = .Some(last)
+            http2.write_goaway(mut out, last, .NoError)
+            return h2_seal(mut s, i, out.view_of())
+        }
+        .GoAwayHttp11 => {
+            let last: u32 = if st.id >= 2 { st.id - 2 } else { 0 }
+            s.peers[i].goaway_last = .Some(last)
+            http2.write_goaway(mut out, last, .Http11Required)
+            return h2_seal(mut s, i, out.view_of())
+        }
+        .SilentMux => {
+            s.peers[i].silent = true
+            return true
+        }
+        .BreakProto => {
+            // Send an illegal frame on stream 0 (DATA on stream 0 -> PROTOCOL_ERROR).
+            http2.write_frame_header(mut out, .Data, http2.Flags.none(), 0, 1)
+            out.push_byte(0)
+            return h2_seal(mut s, i, out.view_of())
+        }
+        _ => {}
+    }
+    if deed is .GoAwayAfter {
+        s.peers[i].goaway_last = .Some(st.id)
+        http2.write_goaway(mut out, st.id, .NoError)
+    }
+    let tag: str = "\"v${s.version}\""
+    let (status, body, cr): (u32, Vec<u8>, str) = build_obj_response(s, st.method, st.range, st.only, st.body, deed, tag)
+    let hdr_block = std.bytes.Bytes.new()
+    s.peers[i].encoder.begin_block(mut hdr_block)
+    s.peers[i].encoder.encode_field(b":status", std.bytes.of_str("$status"), mut hdr_block)
+    let cl: u64 = if st.method == "HEAD" { s.size } else { body.len() }
+    s.peers[i].encoder.encode_field(b"content-length", std.bytes.of_str("$cl"), mut hdr_block)
+    if s.tags { s.peers[i].encoder.encode_field(b"etag", std.bytes.of_str(tag), mut hdr_block) }
+    if deed is .Status { wait, .. } && wait > 0 {
+        s.peers[i].encoder.encode_field(b"retry-after", std.bytes.of_str("$wait"), mut hdr_block)
+    }
+    if cr.len() > 0 { s.peers[i].encoder.encode_field(b"content-range", std.bytes.of_str(cr), mut hdr_block) }
+    let no_body: bool = st.method == "HEAD" || body.len() == 0
+    let stall_or_cut: bool = deed is .StallStream { .. } | .Cut { .. }
+    let h_flags: http2.Flags = http2.Flags.none().with_end_headers()
+    if no_body && !stall_or_cut { h_flags = h_flags.with_end_stream() }
+    http2.write_frame_header(mut out, .Headers, h_flags, st.id, hdr_block.len())
+    out.push_bytes(hdr_block.view_of())
+    if deed is .StallStream { after } {
+        let take_n: u64 = std.num.min(after, body.len())
+        let at: u64 = 0
+        while at < take_n {
+            let chunk: u64 = std.num.min(take_n - at, 16_384)
+            http2.write_frame_header(mut out, .Data, http2.Flags.none(), st.id, chunk)
+            out.push_bytes(body[at..at + chunk])
+            at += chunk
+        }
+        return h2_seal(mut s, i, out.view_of())
+    }
+    if deed is .Cut { after } {
+        let take_n: u64 = std.num.min(after, body.len())
+        let at: u64 = 0
+        while at < take_n {
+            let chunk: u64 = std.num.min(take_n - at, 16_384)
+            http2.write_frame_header(mut out, .Data, http2.Flags.none(), st.id, chunk)
+            out.push_bytes(body[at..at + chunk])
+            at += chunk
+        }
+        let _ = h2_seal(mut s, i, out.view_of())
+        s.peers[i].close_after_tx = true
+        return true
+    }
+    if !no_body {
+        let at: u64 = 0
+        while at < body.len() {
+            let chunk: u64 = std.num.min(body.len() - at, 16_384)
+            let last: bool = at + chunk == body.len()
+            let df: http2.Flags = if last { http2.Flags.none().with_end_stream() } else { http2.Flags.none() }
+            http2.write_frame_header(mut out, .Data, df, st.id, chunk)
+            out.push_bytes(body[at..at + chunk])
+            at += chunk
+        }
+    }
+    h2_seal(mut s, i, out.view_of())
+}
+
+/// Sends a PING and SETTINGS from the server onto peer `i` (e.g. while the client has shelved it).
+priv fn H2Fake.send_idle_frames(mut s: H2Fake, i: u64, now: u64) needs { std.sim.NetCtrl } {
+    let out = std.bytes.Bytes.new()
+    http2.write_frame_header(mut out, .Ping, http2.Flags.none(), 0, 8)
+    out.push_bytes(b"12345678")
+    http2.write_frame_header(mut out, .Settings, http2.Flags.none(), 0, 6)
+    http2.write_setting(mut out, http2.SETTING_MAX_CONCURRENT_STREAMS, 64)
+    let _ = h2_seal(mut s, i, out.view_of())
+    let _ = h2_flush_tx(mut s, i, now)
+}
+
+/// Sends a GOAWAY on idle peer `i`.
+priv fn H2Fake.send_goaway_idle(mut s: H2Fake, i: u64, now: u64) needs { std.sim.NetCtrl } {
+    let out = std.bytes.Bytes.new()
+    http2.write_goaway(mut out, 0, .NoError)
+    let _ = h2_seal(mut s, i, out.view_of())
+    let _ = h2_flush_tx(mut s, i, now)
+}
+
+priv fn h2_finish(mut l: Loop, mut s: H2Fake) -> Fetched needs { objstore.Host, std.sys.Fs, std.sim.NetCtrl, std.sim.ClockCtrl } fails { StoreError } {
+    for _ in 0..1_000_000 {
+        s.turn()
+        if l.next(1)? is .Some(f) { return f }
+    }
+    fail .Http { url: "", status: FAULT_TIMEOUT }
+}
+
+// ---- Request-head & response-head equivalence tests (Design #7 & #8) ----
+
+test "HTTP/1.1 request bytes are unchanged for signed and unsigned reads, calls, writes and relay" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let _ = std.sys.Fs.exists(".")?
+        std.sim.Env.seed(1)
+        std.sim.Env.advance(std.time.seconds(H2_EPOCH_SEC))
+        std.sys.DnsTable.set("store", ["127.0.0.1"])
+        std.sys.DnsTable.set("api.example.com", ["127.0.0.1"])
+        let cfg = StoreConfig { endpoint: "http://store:9000", key: "AKIAEXAMPLE", secret: "secret-key", token: "sess-tok", region_name: "us-west-2" }
+        let l: Loop = Loop.open(cfg, 4)?
+        defer (move l).close()
+
+        // 1. Signed S3 range read (with skip > 0 -> If-Match)
+        l.submit(1, "s3://bucket/path/file.parquet", plan_reads([Range { off: 100, len: 500 }], 0, 500))?
+        l.tags[0] = "\"etag1\""
+        let p0: Part = l.queue[0]
+        p0.skip = 50
+        let c: u64 = free_slot(mut l, 0)
+        l.conns[c].job = .Some(p0)
+        let .Some(g0) = l.groups[0] else { assert false; return }
+        let prep0: PreparedRequest = prepare_request(mut l, c, p0, g0, .None)
+        let tx0 = std.bytes.Bytes.new()
+        format_http1_request(prep0, b"", mut tx0)
+        let s0: str = tx0.to_str()?
+        assert s0.starts_with("GET /bucket/path/file.parquet HTTP/1.1\r\nHost: store:9000\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\nRange: bytes=150-599\r\nIf-Match: \"etag1\"\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/")
+        assert s0.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token")
+        assert s0.contains("\r\nx-amz-content-sha256: $EMPTY_SHA\r\nx-amz-date: ")
+        assert s0.contains("\r\nx-amz-security-token: sess-tok\r\n\r\n")
+        // Verify HTTP/2 conversion drops host/connection/transfer-encoding and keeps exact authority.
+        let h2_0: http2.Request = to_http2_request(prep0)
+        assert h2_0.method == "GET" && h2_0.authority == "store:9000" && h2_0.path == "/bucket/path/file.parquet"
+        assert !h2_0.headers.any(|h: (str, str)| -> bool { h.0 == "host" || h.0 == "connection" || h.0 == "transfer-encoding" })
+        assert h2_0.headers.any(|h: (str, str)| -> bool { h.0 == "range" && h.1 == "bytes=150-599" })
+        assert h2_0.headers.any(|h: (str, str)| -> bool { h.0 == "if-match" && h.1 == "\"etag1\"" })
+        assert h2_0.headers.any(|h: (str, str)| -> bool { h.0 == "authorization" && h.1.starts_with("AWS4-HMAC-SHA256 ") })
+
+        // 2. Signed S3 write (PUT with body)
+        let body: Vec<u8> = std.bytes.of_str("hello world")
+        let put_req = Request { url: "s3://bucket/out.bin", act: .Put, body: body.clone() }
+        let g1_idx: u64 = submit_group(mut l, 2, put_req)?
+        let p1: Part = l.queue[l.queue.len() - 1]
+        let .Some(g1) = l.groups[g1_idx] else { assert false; return }
+        l.conns[c].server = g1.host
+        let prep1: PreparedRequest = prepare_request(mut l, c, p1, g1, .None)
+        let tx1 = std.bytes.Bytes.new()
+        format_http1_request(prep1, body.view_of(), mut tx1)
+        let s1: str = tx1.to_str()?
+        assert s1.starts_with("PUT /bucket/out.bin HTTP/1.1\r\nHost: store:9000\r\nUser-Agent: iceblood\r\nContent-Length: 11\r\nAuthorization: AWS4-HMAC-SHA256 ")
+        assert s1.ends_with("\r\n\r\nhello world")
+        let h2_1: http2.Request = to_http2_request(prep1)
+        assert h2_1.method == "PUT" && h2_1.authority == "store:9000"
+        assert h2_1.headers.any(|h: (str, str)| -> bool { h.0 == "content-length" && h.1 == "11" })
+
+        // 3. Unsigned call with custom headers (including connection/transfer-encoding stripped in h2)
+        let call_req = Request { url: "http://api.example.com/v1/tables?page=1", method: "POST", headers: [("X-Trace", "abc"), ("Connection", "keep-alive"), ("Transfer-Encoding", "chunked")], body: std.bytes.of_str("{}") }
+        let g2_idx: u64 = submit_group(mut l, 3, call_req)?
+        let p2: Part = l.queue[l.queue.len() - 1]
+        let .Some(g2) = l.groups[g2_idx] else { assert false; return }
+        l.conns[c].server = g2.host
+        let prep2: PreparedRequest = prepare_request(mut l, c, p2, g2, .None)
+        let tx2 = std.bytes.Bytes.new()
+        format_http1_request(prep2, std.bytes.of_str("{}"), mut tx2)
+        let s2: str = tx2.to_str()?
+        let want2: str = "POST /v1/tables?page=1 HTTP/1.1\r\nHost: api.example.com\r\nAccept-Encoding: gzip\r\nUser-Agent: iceblood\r\nAccept: application/json\r\nX-Trace: abc\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}"
+        assert s2 == want2
+        let h2_2: http2.Request = to_http2_request(prep2)
+        assert h2_2.authority == "api.example.com" && h2_2.path == "/v1/tables?page=1"
+        assert !h2_2.headers.any(|h: (str, str)| -> bool { h.0 == "host" || h.0 == "connection" || h.0 == "transfer-encoding" })
+        assert h2_2.headers.any(|h: (str, str)| -> bool { h.0 == "x-trace" && h.1 == "abc" })
+
+        // 4. Unsigned read
+        let l2: Loop = Loop.open(StoreConfig { endpoint: "http://store:9000" }, 4)?
+        defer (move l2).close()
+        l2.submit_length(1, "s3://bucket/obj")?
+        let p3: Part = l2.queue[0]
+        let c3: u64 = free_slot(mut l2, 0)
+        let .Some(g3) = l2.groups[0] else { assert false; return }
+        let prep3: PreparedRequest = prepare_request(mut l2, c3, p3, g3, .None)
+        let tx3 = std.bytes.Bytes.new()
+        format_http1_request(prep3, b"", mut tx3)
+        assert tx3.to_str()? == "HEAD /bucket/obj HTTP/1.1\r\nHost: store:9000\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n\r\n"
+
+        // 5. Response head CR/LF/NUL safety guard
+        assert is_safe_h1_field(b"etag", b"\"v1\"")
+        assert !is_safe_h1_field(b"", b"x")
+        assert !is_safe_h1_field(b"bad:name", b"x")
+        assert !is_safe_h1_field(b"a\rb", b"x")
+        assert !is_safe_h1_field(b"etag", b"ok\r\nInjected: 1")
+        assert !is_safe_h1_field(b"etag", b"ok\nInjected: 1")
+        assert !is_safe_h1_field(b"etag", b"ok\0bad")
+    }
+}
+
+// ---- Simulated-network HTTP/2 Fault tests (Design #10) ----
+
+test "h2 REFUSED_STREAM retries without counting a try, including for once calls" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(1), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.RefuseStream, .RefuseStream, .Serve])?
+        defer (move s).close()
+        l.submit_call(1, Request { url: H2_URL, method: "POST", body: std.bytes.of_str("commit"), once: true, tries: 1 })?
+        let f: Fetched = h2_finish(mut l, mut s)?
+        assert f.status == 200 && f.bytes == std.bytes.of_str("commit")
+        assert s.asks.len() == 3 && l.stats.retries == 0 && s.h2_conns == 1
+    }
+}
+
+test "h2 GOAWAY finishes open streams at or below last, retries those above (even once), then closes mux" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(2), 8)?
+        defer (move l).close()
+        // First request warms the mux (stream 1), then stream 3 gets GoAwayAfter (finishes) while stream 5 is > last (refused & retried on a new mux).
+        let s: H2Fake = open_h2_store([.Serve, .GoAwayAfter, .Serve])?
+        defer (move s).close()
+        l.submit(0, H2_URL, one_read(1024))?
+        let f0: Fetched = h2_finish(mut l, mut s)?
+        assert f0.status == 0 && holds(f0.bytes, 1000, 0) && s.h2_conns == 1
+
+        // Submit stream 3 (range) and stream 5 (once POST) onto the warm mux.
+        l.submit(1, H2_URL, one_read(2048))?
+        l.submit_call(2, Request { url: H2_URL, method: "POST", body: std.bytes.of_str("once-ok"), once: true, tries: 1 })?
+        let got1: bool = false
+        let got2: bool = false
+        for _ in 0..2 {
+            let f: Fetched = h2_finish(mut l, mut s)?
+            if f.id == 1 { assert f.status == 0 && holds(f.bytes, 1000, 0); got1 = true }
+            else if f.id == 2 { assert f.status == 200 && f.bytes == std.bytes.of_str("once-ok"); got2 = true }
+        }
+        assert got1 && got2
+        // First mux drained and closed; second mux opened for stream 5 retry.
+        assert s.h2_conns == 2 && l.stats.retries == 0
+    }
+}
+
+test "h2 HTTP_1_1_REQUIRED marks server No, retries without counting, and never retries once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(3), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.Http11Req, .Serve])?
+        defer (move s).close()
+        l.submit(1, H2_URL, one_read(4096))?
+        let f: Fetched = h2_finish(mut l, mut s)?
+        assert f.status == 0 && holds(f.bytes, 1000, 0)
+        assert l.servers[0].h2 == .No && s.h1_conns == 1 && l.stats.retries == 0
+
+        // Now verify `once` is NOT retried on RST_STREAM(HTTP_1_1_REQUIRED), while server still becomes No.
+        let l2: Loop = Loop.open(h2_start(4), 8)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([.Http11Req, .Serve])?
+        defer (move s2).close()
+        l2.submit_call(2, Request { url: H2_URL, method: "POST", body: std.bytes.of_str("x"), once: true })?
+        let f2: Fetched = h2_finish(mut l2, mut s2)?
+        assert f2.status == FAULT_IO && l2.servers[0].h2 == .No && s2.asks.len() == 1
+    }
+}
+
+test "h2 connection death resumes ranged streams with kept bytes and fails once calls" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(5), 8)?
+        defer (move l).close()
+        // Warm mux first, then send a range that gets cut after 40 KB plus a once call that gets caught in the cut.
+        let s: H2Fake = open_h2_store([.Serve, .StallStream { after: 0 }, .Cut { after: 40_000 }, .Serve])?
+        defer (move s).close()
+        l.submit(0, H2_URL, one_read(1024))?
+        assert h2_finish(mut l, mut s)?.status == 0
+
+        l.submit_call(1, Request { url: H2_URL, method: "POST", body: std.bytes.of_str("commit"), once: true })?
+        l.submit(2, H2_URL, one_read(100_000))?
+        let saw_once: bool = false
+        let saw_range: bool = false
+        for _ in 0..2 {
+            let f: Fetched = h2_finish(mut l, mut s)?
+            if f.id == 1 { assert f.status == FAULT_IO; saw_once = true }
+            else if f.id == 2 { assert f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 0); saw_range = true }
+        }
+        assert saw_once && saw_range && l.stats.resumes == 1 && l.stats.resumed_bytes == 40_000
+    }
+}
+
+test "h2 protocol break fails all streams on mux and downgrades rubbish peer to HTTP/1.1" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // 1. Mid-session protocol break fails streams and recovers on new mux.
+        let l: Loop = Loop.open(h2_start(6), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.Serve, .BreakProto, .Serve])?
+        defer (move s).close()
+        l.submit(0, H2_URL, one_read(1024))?
+        assert h2_finish(mut l, mut s)?.status == 0
+        l.submit(1, H2_URL, one_read(4096))?
+        let f: Fetched = h2_finish(mut l, mut s)?
+        assert f.status == 0 && holds(f.bytes, 1000, 0) && l.stats.retries >= 1 && l.servers[0].h2 == .Yes
+
+        // 2. Peer that negotiates ALPN h2 but answers rubbish before SETTINGS downgrades to No and succeeds over HTTP/1.1.
+        let l2: Loop = Loop.open(h2_start(7), 8)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([])?
+        defer (move s2).close()
+        s2.rubbish_on_h2 = true
+        l2.submit(1, H2_URL, one_read(4096))?
+        let f2: Fetched = h2_finish(mut l2, mut s2)?
+        assert f2.status == 0 && holds(f2.bytes, 1000, 0) && l2.servers[0].h2 == .No && s2.h1_conns >= 1
+    }
+}
+
+test "h2 single stalled stream is cancelled while mux lives; silent mux fails all streams at once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // 1. Single stalled stream while mux has other recent activity: cancel sends RST_STREAM, mux stays open.
+        let l: Loop = Loop.open(h2_start(8), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.Serve, .StallStream { after: 0 }, .Serve, .Serve])?
+        defer (move s).close()
+        l.submit(0, H2_URL, one_read(1024))?
+        assert h2_finish(mut l, mut s)?.status == 0
+        // Stalled call (once so no hedge/retry) with wait_ms=200.
+        l.submit_call(1, Request { url: H2_URL, wait_ms: 200, once: true })?
+        // Drive 100 ms, then send a healthy read on the same mux so mux.alive_at refreshes to ~100 ms.
+        for _ in 0..100 {
+            s.turn()
+            assert l.next(1)? is .None
+        }
+        l.submit(2, H2_URL, one_read(1024))?
+        let got1: bool = false
+        let got2: bool = false
+        for _ in 0..2 {
+            let f: Fetched = h2_finish(mut l, mut s)?
+            if f.id == 1 { assert f.status == FAULT_TIMEOUT; got1 = true }
+            else if f.id == 2 { assert f.status == 0 && holds(f.bytes, 1000, 0); got2 = true }
+        }
+        s.turn()
+        // Mux is still alive and carries a third request on the same h2 connection.
+        l.submit(3, H2_URL, one_read(1024))?
+        let f3: Fetched = h2_finish(mut l, mut s)?
+        assert f3.status == 0 && holds(f3.bytes, 1000, 0)
+        assert got1 && got2 && s.rst_total >= 1 && s.h2_conns == 1
+
+        // 2. Silent mux with 20 open streams: all fail together on the first timeout without 20x wait.
+        let l2: Loop = Loop.open(h2_start(9), 64)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([.Serve, .SilentMux])?
+        defer (move s2).close()
+        l2.submit(0, H2_URL, one_read(1024))?
+        assert h2_finish(mut l2, mut s2)?.status == 0
+        let from: u64 = std.sys.Clock.now()
+        for k in 1..21u64 {
+            l2.submit_call(k, Request { url: H2_URL, wait_ms: 500, once: true })?
+        }
+        let timed_out: u64 = 0
+        for _ in 0..20 {
+            let f: Fetched = h2_finish(mut l2, mut s2)?
+            assert f.status == FAULT_TIMEOUT
+            timed_out += 1
+        }
+        let took_ms: u64 = (std.sys.Clock.now() - from) / 1_000_000
+        assert timed_out == 20 && took_ms < 2_000
+    }
+}
+
+test "h2 hedge never goes over the mux it hedges against and cancels the losing stream" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(10), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.Serve, .Serve, .Serve, .Serve, .StallStream { after: 10_000 }, .Serve])?
+        defer (move s).close()
+        // Warm latency meter over 4 reads on mux 1.
+        for k in 0..4u64 {
+            l.submit(k, H2_URL, one_read(20_000))?
+            assert h2_finish(mut l, mut s)?.status == 0
+        }
+        assert s.h2_conns == 1
+        l.submit(9, H2_URL, one_read(20_000))?
+        let f: Fetched = h2_finish(mut l, mut s)?
+        assert f.id == 9 && f.status == 0 && holds(f.bytes, 1000, 0)
+        assert l.stats.hedges == 1 && l.stats.hedge_wins == 1
+        // Original ask (index 4) and hedge ask (index 5) MUST be on different connections.
+        assert s.asks.len() == 6 && s.asks[4].conn_id != s.asks[5].conn_id
+        // Losing stream on mux 1 was cancelled via RST_STREAM.
+        s.turn()
+        assert s.rst_total >= 1
+    }
+}
+
+test "h2 429 and 503 with Retry-After and bad 206 Content-Range behave identically to HTTP/1.1" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(11), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([.Status { status: 429, wait: 1 }, .Status { status: 503, wait: 2 }, .Serve])?
+        defer (move s).close()
+        l.submit(1, H2_URL, one_read(4096))?
+        let f: Fetched = h2_finish(mut l, mut s)?
+        assert f.status == 0 && holds(f.bytes, 1000, 0) && l.stats.throttles == 2 && s.h2_conns == 1
+        assert s.asks[1].at_ns - s.asks[0].at_ns >= 1_000_000_000
+        assert s.asks[2].at_ns - s.asks[1].at_ns >= 2_000_000_000
+
+        // Bad Content-Range on Tail (requires valid total in Content-Range) fails with FAULT_PROTOCOL.
+        let l2: Loop = Loop.open(h2_start(12), 4)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([])?
+        defer (move s2).close()
+        s2.then = .BadContentRange
+        l2.submit_tail(2, H2_URL, 1024)?
+        assert h2_finish(mut l2, mut s2)?.status == FAULT_PROTOCOL
+
+        // Range past EOF returns 416 without retrying.
+        let l3: Loop = Loop.open(h2_start(13), 4)?
+        defer (move l3).close()
+        let s3: H2Fake = open_h2_store([])?
+        defer (move s3).close()
+        s3.size = 500
+        l3.submit(3, H2_URL, one_read(2000))?
+        assert h2_finish(mut l3, mut s3)?.status == 416 && s3.asks.len() == 1
+    }
+}
+
+// ---- Byte-by-byte response cut test ----
+
+test "h2 connection cut at every byte of a response recovers with the exact stored bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // Measure exact encrypted wire length of a 1024-byte response on a fresh mux first.
+        let total_wire: u64 = 0
+        {
+            let l0: Loop = Loop.open(h2_start(100), 4)?
+            defer (move l0).close()
+            let s0: H2Fake = open_h2_store([])?
+            defer (move s0).close()
+            l0.submit(0, H2_URL, one_read(1024))?
+            let f0: Fetched = h2_finish(mut l0, mut s0)?
+            assert f0.status == 0 && holds(f0.bytes, 1000, 0)
+            total_wire = s0.peers[0].wire_sent
+        }
+        assert total_wire > 1024 && total_wire < 4096
+        // Cut at every single wire byte from handshake through end of DATA frame (stride 1 across the whole response).
+        // Start from first server ciphertext byte after handshake establishes, plus early handshake cuts.
+        for cut in 0..total_wire {
+            // Test every byte in the response region and every 7th byte during the TLS handshake to stay fast.
+            if cut < total_wire - 1200 && cut % 7 != 0 { continue }
+            let l: Loop = Loop.open(h2_start(200 + cut), 4)?
+            defer (move l).close()
+            let s: H2Fake = open_h2_store([])?
+            defer (move s).close()
+            s.next_wire_cut = cut
+            l.submit(1, H2_URL, one_read(1024))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && f.bytes.len() == 1024 && holds(f.bytes, 1000, 0)
+        }
+    }
+}
+
+// ---- All orders of events in Design #5 (late binding & ALPN negotiation) ----
+
+test "h2 late binding: brief dials move to first mux and surplus h2 dials close" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(h2_start(20), 16)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([])?
+        defer (move s).close()
+        // First dial finishes immediately; dials 2..10 are held back by 500 ms.
+        s.hold_delays = [0, 500_000_000, 500_000_000, 500_000_000, 500_000_000, 500_000_000, 500_000_000, 500_000_000, 500_000_000, 500_000_000]
+        let from: u64 = std.sys.Clock.now()
+        for k in 0..10u64 { l.submit(k, H2_URL, one_read(2048))? }
+        for _ in 0..10 {
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        let took_ms: u64 = (std.sys.Clock.now() - from) / 1_000_000
+        // All 10 brief reads moved to mux 1 immediately without waiting 500 ms for slow dials.
+        assert took_ms < 200 && s.h2_conns == 1 && l.servers[0].h2 == .Yes
+        // Surplus h2 dials beyond MUXES were closed.
+        let open_dials: u64 = local_h2_dials(l, 0)
+        assert local_mux_count(l, 0) + open_dials <= MUXES
+    }
+}
+
+test "h2 late binding: long read finishing first does not mark Unknown server No; brief finishing first leaves long read on HTTP/1.1" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // Order A: Long read (> BRIEF_H2) finishes TLS first -> server stays Unknown (NOT No!), then brief finishes with h2.
+        let l: Loop = Loop.open(h2_start(21), 8)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([])?
+        defer (move s).close()
+        l.submit(0, H2_URL, one_read(BRIEF_H2 + 65_536))?
+        let f0: Fetched = h2_finish(mut l, mut s)?
+        assert f0.status == 0 && holds(f0.bytes, 1000, 0)
+        // Only http/1.1 was offered for the long read, so h2 capability is still Unknown.
+        assert s.h1_conns == 1 && s.h2_conns == 0 && l.servers[0].h2 == .Unknown
+        // Now submit a long read (takes the idle HTTP/1.1 conn) AND a brief read (must dial, offers h2 -> discovers Yes).
+        l.submit(1, H2_URL, one_read(BRIEF_H2 + 65_536))?
+        l.submit(2, H2_URL, one_read(2048))?
+        for _ in 0..2 {
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        assert s.h1_conns == 1 && s.h2_conns == 1 && l.servers[0].h2 == .Yes
+
+        // Order B: Brief finishes TLS first (becomes mux), long read stays on HTTP/1.1.
+        let l2: Loop = Loop.open(h2_start(22), 8)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([])?
+        defer (move s2).close()
+        s2.hold_delays = [0, 20_000_000]
+        l2.submit(0, H2_URL, one_read(2048))?
+        l2.submit(1, H2_URL, one_read(BRIEF_H2 + 65_536))?
+        for _ in 0..2 {
+            let f: Fetched = h2_finish(mut l2, mut s2)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        assert s2.h2_conns == 1 && s2.h1_conns == 1 && l2.servers[0].h2 == .Yes
+    }
+}
+
+test "HTTP/1.1-only TLS server and --without http2 never open muxes and add zero round trips" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // 1. Server only offers http/1.1: first brief dial falls straight into HTTP/1.1, marks server No.
+        let l: Loop = Loop.open(h2_start(23, true), 4)?
+        defer (move l).close()
+        let s: H2Fake = open_h2_store([], ["http/1.1"])?
+        defer (move s).close()
+        for k in 0..3u64 {
+            l.submit(k, H2_URL, one_read(2048))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        assert l.servers[0].h2 == .No && s.h2_conns == 0 && s.h1_conns == 1 && l.stats.retries == 0
+
+        // 2. --without http2 against an h2-capable server: uses HTTP/1.1 only.
+        let l2: Loop = Loop.open(h2_start(24, false), 4)?
+        defer (move l2).close()
+        let s2: H2Fake = open_h2_store([], ["h2", "http/1.1"])?
+        defer (move s2).close()
+        for k in 0..3u64 {
+            l2.submit(k, H2_URL, one_read(2048))?
+            let f: Fetched = h2_finish(mut l2, mut s2)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        assert l2.servers[0].h2 == .No && s2.h2_conns == 0 && s2.h1_conns == 1
+    }
+}
+
+// ---- Idle mux shelving & stands (Design #12) ----
+
+test "idle mux goes to shelf, answers PING and SETTINGS on unshelve, and refuses GOAWAY" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(h2_start(25), 2)?
+        defer p.close()
+        let s: H2Fake = open_h2_store([])?
+        defer (move s).close()
+
+        // Loop 0 opens a mux and shelves it when done.
+        p.loops[0].with(|mut l: Loop| {
+            l.submit(0, H2_URL, one_read(1024))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        })
+        assert s.h2_conns == 1 && s.peers.len() == 1
+
+        // Server sends PING + SETTINGS while mux sits on shelf.
+        s.send_idle_frames(0, std.sim.ClockCtrl.peek_ns())
+
+        // Loop 1 unshelves mux: mux_stands reads PING/SETTINGS, answers ACK, and reuses the SAME mux!
+        p.loops[1].with(|mut l: Loop| {
+            l.submit(1, H2_URL, one_read(1024))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        })
+        assert s.h2_conns == 1 && s.ping_ack_total >= 1 && s.settings_ack_total >= 2
+
+        // Server sends GOAWAY while mux sits on shelf -> Loop 0 rejects it and opens a fresh mux.
+        s.send_goaway_idle(0, std.sim.ClockCtrl.peek_ns())
+        p.loops[0].with(|mut l: Loop| {
+            l.submit(2, H2_URL, one_read(1024))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        })
+        assert s.h2_conns == 2
+
+        // Advance past MUX_IDLE_NS -> shelved mux expires and Loop 1 opens a fresh mux.
+        std.sim.Env.advance(std.time.nanos(MUX_IDLE_NS + 1_000_000_000))
+        p.loops[1].with(|mut l: Loop| {
+            l.submit(3, H2_URL, one_read(1024))?
+            let f: Fetched = h2_finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        })
+        assert s.h2_conns == 3
+    }
+}
+
+// ---- Seeded random schedules comparing received bytes against stored bytes ----
+
+test "whatever breaks on HTTP/2, reads end with the exact stored bytes or an error and nothing is lost" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let good: u64 = 0
+        let failed: u64 = 0
+        let resumes: u64 = 0
+        for seed in 1..45u64 {
+            let random: std.Tape = std.tape.fresh(seed)
+            let l: Loop = Loop.open(h2_start(1000 + seed), 2 + random.pick(10))?
+            defer (move l).close()
+            let deeds: Vec<H2Deed> = []
+            for _ in 0..random.pick(24) {
+                let after: u64 = random.pick(20_000)
+                deeds.push(match random.pick(12) {
+                    0 | 1 | 2 | 3 => .Serve,
+                    4 => .RefuseStream,
+                    5 => .GoAwayBefore,
+                    6 => .GoAwayAfter,
+                    7 => .Cut { after: after },
+                    8 => .StallStream { after: after },
+                    9 => .Status { status: [429u32, 500, 503][random.pick(3)], wait: random.pick(2) },
+                    10 => .Replace,
+                    _ => if random.pick(3) == 0 { .Http11Req } else { .BreakProto },
+                })
+            }
+            let s: H2Fake = open_h2_store(deeds)?
+            defer (move s).close()
+            s.tags = random.pick(4) > 0
+            s.max_streams = [1u32, 2, 4, 16, 100][random.pick(5)]
+            std.sim.Env.set_net_faults(std.sim.NetFaults {
+                short_io: random.pick(2) == 1,
+                eagain_one_in: random.pick(2) * 5,
+                reset_one_in: if random.pick(3) == 0 { 50 } else { 0 },
+            })
+            let pin: bool = s.tags && random.pick(3) == 0
+            let url: str = if pin { pinned(H2_URL, "\"v0\"", 0) } else { H2_URL.clone() }
+            let plans: Vec<ReadPlan> = []
+            for id in 0..1 + random.pick(6) {
+                let len: u64 = if random.pick(5) == 0 { BRIEF_H2 + 10_000 } else { 1 + random.pick(40_000) }
+                let p: ReadPlan = plan_reads([Range { off: random.pick(5000), len: len }], 0, 20_000)
+                l.submit(id, url, p)?
+                plans.push(move p)
+            }
+            let seen: Vec<bool> = [false for _ in plans]
+            for _ in 0..plans.len() {
+                let f: Fetched = h2_finish(mut l, mut s)?
+                assert !seen[f.id]
+                seen[f.id] = true
+                if f.status != 0 { failed += 1; continue }
+                good += 1
+                let p: view ReadPlan = plans[f.id]
+                assert f.bytes.len() == p.total
+                for k in 0..p.offs.len() {
+                    let part: [u8] = f.bytes[p.ats[k]..p.ats[k] + p.lens[k]]
+                    if pin { assert holds(part, p.offs[k], 0) }
+                    else { assert [v for v in 0..s.version + 1 if holds(part, p.offs[k], v)].len() > 0 }
+                }
+            }
+            resumes += l.stats.resumes
+            assert l.in_flight() == 0 && l.stats.lost == 0
+        }
+        assert good > 3 * failed && resumes > 0
+    }
+}

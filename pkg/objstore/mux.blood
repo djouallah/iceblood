@@ -1,0 +1,1133 @@
+/// HTTP/2 multiplexed TLS connections for brief object-store reads and catalog calls.
+///
+/// Each open mux owns a [[tls.io.Stream]] and a sans-I/O [[http2.Client]], registered on the
+/// loop's poller above all [[Conn]] slot tokens. Each active stream occupies a [[Conn]] slot
+/// with `Link.Stream { mux, id }`, reusing the loop's hedging, retry, timeout, and gate logic.
+namespace objstore
+
+/// Longest range, tail, front or sized whole-object read that uses HTTP/2.
+/// Measured against GCS (6.9 ms RTT, medians of 5, release):
+///   200x1 KiB  cold 200 vs 241 ms (warm 109 vs 141 ms, CPU 38-45 vs 67-77 ms)
+///   200x8 KiB  cold 216 vs 220 ms (warm 154 vs 85 ms,  CPU 48-51 vs 73-84 ms)
+///   100x32 KiB cold 180 vs 139 ms (warm 130 vs 92 ms,  CPU 28-33 vs 53-57 ms; 4 muxes)
+///   100x64 KiB cold 231 vs 184 ms (warm 164 vs 128 ms, CPU 32-38 vs 63-66 ms; 1/2/4 muxes: 269/232/231 cold, 208/186/164 warm)
+///   50x128 KiB cold 177 vs 183 ms (warm 154 vs 140 ms, CPU 23-28 vs 50-56 ms)
+///   25x256 KiB cold 181 vs 183 ms (warm 148 vs 139 ms, CPU 23 vs 35 ms)
+///   10x1 MiB   cold 222 vs 220 ms (warm 182 vs 199 ms, CPU 26-28 vs 30-33 ms)
+///   48x4 MiB   cold 2269 vs 2249 ms (CPU 255 vs 503 ms) -- left on HTTP/1.1 for lossy-link resilience.
+priv const BRIEF_H2: u64 = 262_144
+
+/// Maximum HTTP/2 mux connections per server on one event loop.
+priv const MUXES: u64 = 8
+
+/// Maximum HTTP/2 mux connections per server across all loops of a pool.
+priv const POOL_MUXES: u64 = 8
+
+/// Outstanding bytes or active streams on the least-loaded mux before spreading a burst across another mux.
+priv const MUX_SPREAD_BYTES: u64 = 1_048_576
+priv const MUX_SPREAD_STREAMS: u64 = 8
+
+/// Idle muxes older than this are closed rather than reused.
+priv const MUX_IDLE_NS: u64 = 60_000_000_000
+
+/// Hard ceiling on shelved idle muxes across all servers in a pool.
+priv const SHELF_MUX_ROOM: u64 = 64
+
+/// Poller tokens below `MUX_TOKEN_BASE` name `l.conns[raw]`; tokens at or above
+/// name `l.muxes[raw - MUX_TOKEN_BASE]`. Keep the mapping in these two functions alone.
+priv const MUX_TOKEN_BASE: u64 = 1 << 32
+
+priv fn mux_token(m: u64) -> std.sys.Token { std.sys.Token { raw: MUX_TOKEN_BASE + m } }
+
+priv fn mux_of_token(raw: u64) -> Option<u64> {
+    if raw >= MUX_TOKEN_BASE { .Some(raw - MUX_TOKEN_BASE) } else { .None }
+}
+
+/// Whether a TLS server is known to speak HTTP/2.
+@derive(Copy, Eq, Show)
+priv enum H2State {
+    Unknown
+    Yes
+    No
+}
+
+/// Per-server HTTP/2 capability and live mux count shared across all loops on [[Board]].
+priv struct H2Server {
+    priv host: str,
+    priv port: u16,
+    priv near: bool,
+    priv h2: H2State = .Unknown,
+    priv muxes: u64 = 0,
+}
+
+/// One open stream on a [[Mux]], linked to `l.conns[conn]`.
+@derive(Copy)
+priv struct MuxSlot {
+    priv id: u32,
+    priv conn: u64,
+    /// Estimated remaining response bytes, for picking the least-loaded mux.
+    priv expect: u64,
+    /// True once END_STREAM has been received (so `http2.Client` already retired the stream).
+    priv ended: bool = false,
+}
+
+/// One HTTP/2 connection in `l.muxes`. `tls` is `.None` when the slot is closed or shelved.
+priv struct Mux {
+    priv tls: Option<tls.io.Stream>,
+    priv h2: http2.Client,
+    priv server: u64,
+    priv slots: Vec<MuxSlot>,
+    priv rx: std.bytes.Bytes,
+    priv outstanding: u64,
+    priv writing: bool,
+    priv alive_at: u64,
+    priv idle_ns: u64,
+    priv draining: bool,
+    priv settings_seen: bool,
+    priv freed_turn: u64,
+    priv write_failed: bool,
+}
+
+/// An idle HTTP/2 mux with zero open streams waiting on [[Board.mux_shelf]].
+linear struct ShelvedMux {
+    priv host: str,
+    priv port: u16,
+    priv near: bool,
+    priv stream: tls.io.Stream,
+    priv h2: http2.Client,
+    priv rx: std.bytes.Bytes,
+    priv idle_ns: u64,
+    priv settings_seen: bool,
+}
+
+/// HTTP/2 client configuration for object-store muxes.
+priv fn mux_h2_config() -> http2.Config { http2.Config {} }
+
+/// Whether `p` is eligible to use HTTP/2 (brief reads and calls/uploads within the h2 body buffer).
+priv fn is_brief_h2(l: Loop, p: Part) -> bool {
+    match p.want {
+        .Call => sent_bytes(l, p) <= http2.MAX_QUEUED_BODY_BYTES,
+        .Length => true,
+        .Range => p.len - std.num.min(p.skip, p.len) <= BRIEF_H2,
+        .Tail | .Front => p.len <= BRIEF_H2,
+        .Whole => p.hint > 0 && p.hint <= BRIEF_H2,
+    }
+}
+
+/// Estimated response bytes for `p`, used to balance streams across muxes.
+priv fn expected_h2_bytes(p: Part) -> u64 {
+    match p.want {
+        .Range => p.len - std.num.min(p.skip, p.len),
+        .Tail | .Front => p.len,
+        .Whole => if p.hint > 0 { p.hint } else { 4096 },
+        .Length => 256,
+        .Call => 4096,
+    }
+}
+
+/// Whether HTTP/2 is enabled for server `host` (TLS, not relay, not `--without http2`).
+priv fn h2_eligible(l: Loop, host: u64) -> bool {
+    l.cfg.http2 && !l.cfg.relay && l.servers[host].address.secure
+}
+
+/// Current known HTTP/2 capability of server `host`, syncing from [[Board]] if local state is `Unknown`.
+priv fn server_h2(mut l: Loop, host: u64) -> H2State {
+    if !h2_eligible(l, host) {
+        l.servers[host].h2 = .No
+        return .No
+    }
+    if l.servers[host].h2 != .Unknown { return l.servers[host].h2 }
+    let a: view Address = l.servers[host].address
+    let known: H2State = Shared.with_mutex<Board, H2State>(l.board, |mut b: Board| -> H2State {
+        for x in b.h2_servers {
+            if x.port == a.port && x.near == a.near && x.host == a.host { return x.h2 }
+        }
+        .Unknown
+    })
+    if known != .Unknown { l.servers[host].h2 = known }
+    known
+}
+
+/// Records `state` (`Yes` or `No`) for server `host` on both `l` and [[Board]].
+priv fn set_server_h2(mut l: Loop, host: u64, state: H2State) {
+    l.servers[host].h2 = state
+    let a: view Address = l.servers[host].address
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for x in mut b.h2_servers {
+            if x.port == a.port && x.near == a.near && x.host == a.host {
+                // `No` (e.g. HTTP_1_1_REQUIRED or broken h2) overrides `Yes`.
+                if state == .No || x.h2 == .Unknown { x.h2 = state }
+                return
+            }
+        }
+        b.h2_servers.push(H2Server { host: a.host.clone(), port: a.port, near: a.near, h2: state, muxes: 0 })
+    })
+}
+
+priv fn board_mux_count(l: Loop, host: u64) -> u64 {
+    let a: view Address = l.servers[host].address
+    Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 {
+        for x in b.h2_servers {
+            if x.port == a.port && x.near == a.near && x.host == a.host { return x.muxes }
+        }
+        0
+    })
+}
+
+priv fn board_mux_inc(l: Loop, host: u64) {
+    let a: view Address = l.servers[host].address
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for x in mut b.h2_servers {
+            if x.port == a.port && x.near == a.near && x.host == a.host {
+                x.muxes += 1
+                return
+            }
+        }
+        b.h2_servers.push(H2Server { host: a.host.clone(), port: a.port, near: a.near, h2: .Yes, muxes: 1 })
+    })
+}
+
+priv fn board_mux_dec_addr(board: Shared<Mutex<Board>>, host: str, port: u16, near: bool) {
+    Shared.with_mutex<Board, ()>(board, |mut b: Board| {
+        for x in mut b.h2_servers {
+            if x.port == port && x.near == near && x.host == host {
+                if x.muxes > 0 { x.muxes -= 1 }
+                return
+            }
+        }
+    })
+}
+
+priv fn board_mux_dec(l: Loop, host: u64) {
+    let a: view Address = l.servers[host].address
+    board_mux_dec_addr(l.board, a.host.clone(), a.port, a.near)
+}
+
+/// Counts live non-draining muxes on `l` for `host`.
+priv fn local_mux_count(l: Loop, host: u64) -> u64 {
+    let n: u64 = 0
+    for m in l.muxes {
+        if m.tls is .Some(_) && m.server == host && !m.draining && !m.h2.is_broken() && !m.h2.goaway_received() { n += 1 }
+    }
+    n
+}
+
+/// Counts in-flight dials on `l` for `host` that will negotiate h2.
+priv fn local_h2_dials(l: Loop, host: u64) -> u64 {
+    let n: u64 = 0
+    for c in l.conns {
+        if c.server == host && c.for_h2 && (c.link is .Dialing { .. } || c.link is .Tunnel { .. } || c.link is .Shaking { .. }) { n += 1 }
+    }
+    n
+}
+
+/// Whether `l` may open another mux connection to `host` within both per-loop and pool-wide limits.
+priv fn can_open_more_muxes(l: Loop, host: u64) -> bool {
+    let local: u64 = local_mux_count(l, host)
+    let dials: u64 = local_h2_dials(l, host)
+    if local + dials >= MUXES { return false }
+    board_mux_count(l, host) + dials < POOL_MUXES
+}
+
+/// Whether `p` should stay in `l.queue` while an in-flight h2 dial for its `Yes` server finishes.
+priv fn waits_for_h2_dial(mut l: Loop, p: Part) -> bool {
+    if p.anew || !is_brief_h2(l, p) { return false }
+    let .Some(g) = l.groups[p.group] else { return false }
+    let host: u64 = g.host
+    if server_h2(mut l, host) != .Yes { return false }
+    // If an open mux already has room, do not wait.
+    for m in l.muxes {
+        if m.tls is .Some(_) && m.server == host && !m.draining && m.h2.can_open() { return false }
+    }
+    // Wait only if an h2 dial is in progress and we have no room to open another.
+    let dials: u64 = local_h2_dials(l, host)
+    dials > 0 && !can_open_more_muxes(l, host)
+}
+
+/// Starts a background HTTP/2 mux dial when a burst pushes the least-loaded mux past
+/// [[MUX_SPREAD_BYTES]] or [[MUX_SPREAD_STREAMS]] and the loop/pool still has room for more muxes.
+priv fn maybe_warm_mux(mut l: Loop, host: u64, m: u64) needs { objstore.Host } {
+    let busy: bool = l.muxes[m].outstanding >= MUX_SPREAD_BYTES || l.muxes[m].slots.len() >= MUX_SPREAD_STREAMS
+    if !busy || !can_open_more_muxes(l, host) { return }
+    let c: u64 = free_slot(mut l, host)
+    l.conns[c].for_h2 = true
+    dial(mut l, c)
+}
+
+/// Allocates a free slot index in `l.muxes`.
+priv fn free_mux_slot(mut l: Loop, host: u64) -> u64 {
+    for i in 0..l.muxes.len() {
+        if l.muxes[i].tls is .None && l.muxes[i].slots.len() == 0 && l.muxes[i].freed_turn != l.turn {
+            l.muxes[i].server = host
+            return i
+        }
+    }
+    l.muxes.push(Mux {
+        tls: .None,
+        h2: http2.Client.new(mux_h2_config()),
+        server: host,
+        slots: [],
+        rx: std.bytes.Bytes.new(),
+        outstanding: 0,
+        writing: false,
+        alive_at: 0,
+        idle_ns: 0,
+        draining: false,
+        settings_seen: false,
+        freed_turn: 0,
+        write_failed: false,
+    })
+    l.muxes.len() - 1
+}
+
+priv fn watch_mux(mut l: Loop, m: u64, fd: std.os.BorrowedFd, writing: bool) -> bool needs { std.sys.Poll } {
+    l.muxes[m].writing = writing
+    (try std.sys.Poll.register_fd(mut l.poller, fd, mux_token(m), interest(writing))) is .Ok(_)
+}
+
+priv fn rewatch_mux(mut l: Loop, m: u64, fd: std.os.BorrowedFd, writing: bool) needs { std.sys.Poll } {
+    if l.muxes[m].writing == writing { return }
+    l.muxes[m].writing = writing
+    std.sys.Poll.modify_fd(mut l.poller, fd, mux_token(m), interest(writing)) ?? ()
+}
+
+/// Stores a TLS stream in `l.muxes[m].tls`, closing any previous stream if present.
+priv fn put_mux_tls(mut l: Loop, m: u64, move s: tls.io.Stream) needs { std.sys.Net } {
+    if std.mem.replace(mut l.muxes[m].tls, .Some(move s)) is .Some(old) { old.close() }
+}
+
+/// Whether `host` already has its full quota of live open muxes (`MUXES` locally or `POOL_MUXES` pool-wide),
+/// meaning surplus in-flight `for_h2` dials can be closed immediately without finishing TLS.
+priv fn mux_quota_full(l: Loop, host: u64) -> bool {
+    local_mux_count(l, host) >= MUXES || board_mux_count(l, host) >= POOL_MUXES
+}
+
+/// Drops a surplus `for_h2` dial/handshake on slot `c` once enough muxes are already open for `host`,
+/// moving its job (if any) directly onto an open mux without completing a wasted TLS handshake.
+priv fn retire_surplus_h2_dial(mut l: Loop, c: u64) -> bool needs { objstore.Host } {
+    if !l.conns[c].for_h2 { return false }
+    let host: u64 = l.conns[c].server
+    if server_h2(mut l, host) != .Yes || !mux_quota_full(l, host) { return false }
+    if l.conns[c].job is .Some(p) {
+        if !is_brief_h2(l, p) || p.anew { return false }
+        let .Some(m) = pick_mux(mut l, host, .None, true) else { return false }
+        drop_link(mut l.poller, take_link(mut l, c))
+        l.conns[c].freed_turn = l.turn
+        if open_stream_on_mux(mut l, m, c, true, false) { return true }
+        // Rare fallback if `Client.open` declined: requeue the job.
+        if std.mem.replace(mut l.conns[c].job, .None) is .Some(q) {
+            l.busy -= 1
+            l.queue.push(q)
+        }
+        return true
+    }
+    drop_link(mut l.poller, take_link(mut l, c))
+    l.conns[c].freed_turn = l.turn
+    true
+}
+
+/// Adopts a newly shaken TLS stream that negotiated ALPN `h2` as a [[Mux]].
+/// If `c` carries a job, opens that job as stream 1 and coalesces preface + SETTINGS + HEADERS.
+priv fn adopt_mux(mut l: Loop, c: u64, move stream: tls.io.Stream) needs { objstore.Host } {
+    let host: u64 = l.conns[c].server
+    set_server_h2(mut l, host, .Yes)
+    let has_job: bool = l.conns[c].job is .Some(_)
+    let may_keep: bool = local_mux_count(l, host) < MUXES && (has_job || board_mux_count(l, host) < POOL_MUXES)
+    // Deregister from `c`'s token before re-registering under `mux_token(m)` or closing.
+    std.sys.Poll.deregister_fd(mut l.poller, stream.borrow_fd()) ?? ()
+    l.conns[c].freed_turn = l.turn
+    if !may_keep {
+        stream.close()
+        if has_job {
+            // Move `c`'s job to an existing open mux, or requeue it.
+            if pick_mux(mut l, host, .None, true) is .Some(m) {
+                if open_stream_on_mux(mut l, m, c, false, false) { return }
+            }
+            if std.mem.replace(mut l.conns[c].job, .None) is .Some(p) {
+                l.busy -= 1
+                l.queue.push(p)
+            }
+        }
+        return
+    }
+    let m: u64 = free_mux_slot(mut l, host)
+    let ok: bool = watch_mux(mut l, m, stream.borrow_fd(), true)
+    if !ok {
+        stream.close()
+        if has_job { broken(mut l, c, FAULT_IO) }
+        return
+    }
+    let now: u64 = std.sys.Clock.now()
+    let at: u64 = own_time(l, now)
+    put_mux_tls(mut l, m, move stream)
+    l.muxes[m].h2 = http2.Client.new(mux_h2_config())
+    l.muxes[m].server = host
+    l.muxes[m].slots.clear()
+    l.muxes[m].rx.clear()
+    l.muxes[m].outstanding = 0
+    l.muxes[m].alive_at = at
+    l.muxes[m].idle_ns = if has_job { 0 } else { now }
+    l.muxes[m].draining = false
+    l.muxes[m].settings_seen = false
+    l.muxes[m].write_failed = false
+    board_mux_inc(l, host)
+    if has_job {
+        // Coalesce preface + SETTINGS + stream 1 HEADERS (and any streams bound in the same turn) into one TLS write.
+        if !open_stream_on_mux(mut l, m, c, false, false) {
+            flush_mux(mut l, m)
+            if l.muxes[m].tls is .Some(_) { l.muxes[m].idle_ns = now }
+            // Fall back to HTTP/1.1 by dialing a plain HTTP/1.1 connection for this job.
+            l.conns[c].for_h2 = false
+            dial(mut l, c)
+            return
+        }
+    } else {
+        flush_mux(mut l, m)
+    }
+}
+
+/// Closes mux `m` cleanly without touching any stream slots (caller handles slots).
+priv fn close_mux_transport(mut l: Loop, m: u64) needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut l.muxes[m].tls, .None) is .Some(s) {
+        std.sys.Poll.deregister_fd(mut l.poller, s.borrow_fd()) ?? ()
+        s.close()
+        board_mux_dec(l, l.muxes[m].server)
+    }
+    l.muxes[m].rx.clear()
+    l.muxes[m].outstanding = 0
+    l.muxes[m].writing = false
+    l.muxes[m].draining = false
+    l.muxes[m].write_failed = false
+    l.muxes[m].freed_turn = l.turn
+}
+
+/// Closes an idle mux `m` (asserted to have zero open streams).
+priv fn close_mux(mut l: Loop, m: u64) needs { std.sys.Net, std.sys.Poll } {
+    l.muxes[m].slots.clear()
+    close_mux_transport(mut l, m)
+}
+
+/// Fails mux `m` and sends every open stream on it through [[broken]] with `why`.
+priv fn fail_mux(mut l: Loop, m: u64, why: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let victims: Vec<MuxSlot> = std.mem.take(mut l.muxes[m].slots)
+    close_mux_transport(mut l, m)
+    for v in victims {
+        let c: u64 = v.conn
+        if c < l.conns.len() {
+            drop_link(mut l.poller, take_link(mut l, c))
+            if l.conns[c].job is .Some(_) {
+                if why == FAULT_TIMEOUT {
+                    l.stats.timeouts += 1
+                    if l.conns[c].job is .Some(p) && p.want != .Call && l.conns[c].first_ns == 0 {
+                        learn_late(mut l, own_time(l, std.sys.Clock.now()) - l.conns[c].asked_at)
+                    }
+                }
+                broken(mut l, c, why)
+            }
+        }
+    }
+}
+
+/// Picks the best open mux for `host` (excluding `avoid`) with `can_open()`, preferring the one
+/// with the fewest bytes outstanding. Unshelves an idle mux if helpful and `allow_unshelve`.
+priv fn pick_mux(mut l: Loop, host: u64, avoid: Option<u64>, allow_unshelve: bool) -> Option<u64> needs { objstore.Host } {
+    let best: Option<u64> = .None
+    let best_out: u64 = std.u64.MAX
+    let open_n: u64 = 0
+    let any_idle: bool = false
+    let m: u64 = 0
+    while m < l.muxes.len() {
+        if l.muxes[m].tls is .None || l.muxes[m].server != host {
+            m += 1
+            continue
+        }
+        if l.muxes[m].write_failed {
+            fail_mux(mut l, m, FAULT_IO)
+            m += 1
+            continue
+        }
+        if l.muxes[m].slots.len() == 0 && !mux_stands(mut l, m) {
+            m += 1
+            continue
+        }
+        if !l.muxes[m].draining && l.muxes[m].h2.can_open() {
+            open_n += 1
+            if l.muxes[m].slots.len() == 0 { any_idle = true }
+            let skip: bool = match avoid { .Some(bad) => bad == m, .None => false }
+            if !skip && l.muxes[m].outstanding < best_out {
+                best = .Some(m)
+                best_out = l.muxes[m].outstanding
+            }
+        }
+        m += 1
+    }
+    // If warm muxes sit on the shelf and every local mux is already busy, unshelve one for free.
+    if allow_unshelve && open_n < MUXES && (best is .None || !any_idle) {
+        if unshelve_mux(mut l, host) is .Some(u) {
+            let skip: bool = match avoid { .Some(bad) => bad == u, .None => false }
+            if !skip && (best is .None || l.muxes[u].outstanding < best_out) { return .Some(u) }
+        }
+    }
+    best
+}
+
+/// Removes stream `(id, c)` from `l.muxes[m].slots`, subtracting its expected bytes.
+/// Returns whether the stream had already ended (`END_STREAM` received).
+priv fn detach_stream(mut l: Loop, m: u64, id: u32, c: u64) -> bool {
+    if m >= l.muxes.len() { return true }
+    let i: u64 = 0
+    while i < l.muxes[m].slots.len() {
+        let s: MuxSlot = l.muxes[m].slots[i]
+        if s.id == id && s.conn == c {
+            l.muxes[m].outstanding = std.u64.saturating_sub(l.muxes[m].outstanding, s.expect)
+            let last: u64 = l.muxes[m].slots.len() - 1
+            if i < last { l.muxes[m].slots[i] = l.muxes[m].slots[last] }
+            l.muxes[m].slots.truncate(last)
+            return s.ended
+        }
+        i += 1
+    }
+    true
+}
+
+/// Cancels stream `id` on mux `m` without closing the mux. Called by [[hang_up]].
+priv fn cancel_stream(mut l: Loop, m: u64, id: u32, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    if m >= l.muxes.len() { return }
+    let ended: bool = detach_stream(mut l, m, id, c)
+    if l.muxes[m].tls is .None { return }
+    if !ended {
+        l.muxes[m].h2.cancel(id, .Cancel)
+        flush_mux_quiet(mut l, m)
+    }
+    if l.muxes[m].slots.len() == 0 {
+        if l.muxes[m].draining || l.muxes[m].h2.goaway_received() || l.muxes[m].h2.is_broken() {
+            close_mux(mut l, m)
+        }
+    }
+}
+
+/// Finds the `Conn` slot for stream `id` on mux `m`.
+priv fn find_mux_slot(l: Loop, m: u64, id: u32) -> Option<u64> {
+    for s in l.muxes[m].slots {
+        if s.id == id { return .Some(s.conn) }
+    }
+    .None
+}
+
+/// Marks stream `id` on mux `m` as having received `END_STREAM`.
+priv fn mark_mux_slot_ended(mut l: Loop, m: u64, id: u32) {
+    for s in mut l.muxes[m].slots {
+        if s.id == id {
+            s.ended = true
+            return
+        }
+    }
+}
+
+/// Subtracts delivered bytes `n` from stream `id`'s remaining expected bytes on mux `m`.
+priv fn credit_mux_slot(mut l: Loop, m: u64, id: u32, n: u64) {
+    for s in mut l.muxes[m].slots {
+        if s.id == id {
+            let dec: u64 = std.num.min(s.expect, n)
+            s.expect -= dec
+            l.muxes[m].outstanding = std.u64.saturating_sub(l.muxes[m].outstanding, dec)
+            return
+        }
+    }
+}
+
+/// Converts a [[PreparedRequest]] into an [[http2.Request]], lowercasing field names and
+/// dropping HTTP/1.1 connection-specific headers (`host`, `connection`, `transfer-encoding`, etc.).
+priv fn to_http2_request(req: PreparedRequest) -> http2.Request {
+    let target: str = if req.target.starts_with("?") { "/${req.target}" } else { req.target.clone() }
+    let headers: Vec<(str, str)> = []
+    let seen_cl: bool = false
+    for (name, value) in req.headers {
+        let low: str = std.text.ascii_lower_str(name)
+        if low == "host" || low == "connection" || low == "keep-alive" || low == "proxy-connection" || low == "transfer-encoding" || low == "upgrade" { continue }
+        let trimmed: str = trim_h2_value(value)
+        if low == "te" && std.text.ascii_lower_str(trimmed) != "trailers" { continue }
+        if low == "content-length" {
+            if seen_cl { continue }
+            seen_cl = true
+        }
+        headers.push((move low, move trimmed))
+    }
+    http2.Request {
+        method: req.method.clone(),
+        scheme: req.scheme.clone(),
+        authority: req.authority.clone(),
+        path: move target,
+        headers: move headers,
+    }
+}
+
+priv fn trim_h2_value(s: str) -> str {
+    let from: u64 = 0
+    let to: u64 = s.len()
+    while from < to && (s.byte(from) == ' ' || s.byte(from) == '\t') { from += 1 }
+    while to > from && (s.byte(to - 1) == ' ' || s.byte(to - 1) == '\t') { to -= 1 }
+    if from == 0 && to == s.len() { s.clone() } else { s[from..to].clone() }
+}
+
+/// Opens `l.conns[c]`'s job as a stream on mux `m`. Returns false without consuming `p.ticket`
+/// or mutating HPACK state if `http2.Client.open` declines the request.
+priv fn open_stream_on_mux(mut l: Loop, m: u64, c: u64, reused: bool, flush_now: bool) -> bool needs { objstore.Host } {
+    let .Some(p) = l.conns[c].job else { return false }
+    let .Some(g) = l.groups[p.group] else { return false }
+    let signed: Option<Ticket> = if p.ticket > 0 { l.tickets[p.ticket - 1].clone() } else { .None }
+    let prep: PreparedRequest = prepare_request(mut l, c, p, g, signed)
+    let h2_req: http2.Request = to_http2_request(prep)
+    let opened: Result<u32, http2.OpenError> = if g.call is .Some(r) {
+        try l.muxes[m].h2.open(h2_req, r.body.view_of())
+    } else {
+        try l.muxes[m].h2.open(h2_req, b"")
+    }
+    let .Ok(sid) = opened else { return false }
+    let sent: Part = unsigned(mut l, p)
+    if lease_of(l, p) is .Some(k) { sent.version = l.leases[k].version }
+    sent.hop = g.hops
+    l.conns[c].job = .Some(sent)
+    l.conns[c].waited = reused
+    put_link(mut l, c, Link.Stream { mux: m, id: sid })
+    l.conns[c].rx.clear()
+    l.conns[c].tx.clear()
+    l.conns[c].tx_at = 0
+    l.conns[c].head = .None
+    l.conns[c].got = 0
+    l.conns[c].tagged = false
+    let now: u64 = std.sys.Clock.now()
+    start_clock(mut l, c, now)
+    l.stats.requests += 1
+    if p.tries == 0 && !p.dup { l.stats.send_wait_ns = std.num.max(l.stats.send_wait_ns, std.perf.now_ns() - g.asked_ns) }
+    l.credit = std.num.min(l.credit + 1, MAX_CREDIT)
+    if l.stats.first_submit_ns == 0 { l.stats.first_submit_ns = now }
+    let exp: u64 = expected_h2_bytes(sent)
+    l.muxes[m].slots.push(MuxSlot { id: sid, conn: c, expect: exp, ended: false })
+    l.muxes[m].outstanding += exp
+    l.muxes[m].idle_ns = 0
+    if flush_now { flush_mux(mut l, m) }
+    maybe_warm_mux(mut l, l.muxes[m].server, m)
+    true
+}
+
+/// Flushes every open mux that has queued HTTP/2 output bytes or a pending write failure.
+priv fn flush_muxes(mut l: Loop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for m in 0..l.muxes.len() {
+        if l.muxes[m].tls is .Some(_) && (l.muxes[m].h2.output().len() > 0 || l.muxes[m].write_failed) {
+            flush_mux(mut l, m)
+        }
+    }
+}
+
+/// Writes queued HTTP/2 output bytes on mux `m` to its TLS stream.
+/// Sets `write_failed` on error without recursing into [[fail_mux]].
+priv fn flush_mux_quiet(mut l: Loop, m: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(s) = std.mem.replace(mut l.muxes[m].tls, .None) else { return }
+    let cur: tls.io.Stream = move s
+    let failed: bool = false
+    while l.muxes[m].h2.output().len() > 0 {
+        let n_want: u64 = std.num.min(l.muxes[m].h2.output().len(), READ_CHUNK)
+        let (next_s, flow): (tls.io.Stream, tls.io.Flow) = cur.write(l.muxes[m].h2.output()[0..n_want])
+        cur = move next_s
+        match flow {
+            .Moved { n } => l.muxes[m].h2.sent(n),
+            .Blocked => break,
+            .Ended | .Failed { .. } => {
+                failed = true
+                break
+            }
+        }
+    }
+    if !failed && l.muxes[m].h2.output().len() == 0 && cur.wants_write() {
+        if cur.flush() is .Failed { .. } { failed = true }
+    }
+    let want_w: bool = !failed && (cur.wants_write() || l.muxes[m].h2.output().len() > 0)
+    rewatch_mux(mut l, m, cur.borrow_fd(), want_w)
+    put_mux_tls(mut l, m, move cur)
+    if failed { l.muxes[m].write_failed = true }
+}
+
+/// Flushes mux `m` and fails all its streams immediately if the transport broke.
+priv fn flush_mux(mut l: Loop, m: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    flush_mux_quiet(mut l, m)
+    if l.muxes[m].write_failed { fail_mux(mut l, m, FAULT_IO) }
+}
+
+/// Reads decrypted records from mux `m` and dispatches all HTTP/2 events.
+priv fn drive_mux(mut l: Loop, m: u64) needs { objstore.Host } {
+    if m >= l.muxes.len() || l.muxes[m].tls is .None { return }
+    if l.muxes[m].write_failed {
+        fail_mux(mut l, m, FAULT_IO)
+        return
+    }
+    flush_mux(mut l, m)
+    if l.muxes[m].tls is .None { return }
+
+    let turn: u64 = 0
+    while turn < TURN_BYTES && l.muxes[m].tls is .Some(_) {
+        let .Some(s) = std.mem.replace(mut l.muxes[m].tls, .None) else { return }
+        let cur: tls.io.Stream = move s
+        let b: tls.io.Bulk = cur.read_bulk(mut l.cipher, mut l.muxes[m].rx, READ_CHUNK)
+        let want_w: bool = cur.wants_write() || l.muxes[m].h2.output().len() > 0
+        rewatch_mux(mut l, m, cur.borrow_fd(), want_w)
+        put_mux_tls(mut l, m, move cur)
+        let n: u64 = if b.flow is .Moved { n } { n } else { 0 }
+        match b.flow {
+            .Blocked => break,
+            .Ended | .Failed { .. } => {
+                if l.muxes[m].slots.len() == 0 { close_mux(mut l, m) } else { fail_mux(mut l, m, FAULT_IO) }
+                return
+            }
+            .Moved { .. } => {
+                turn += n + 1
+                if n > 0 {
+                    let now: u64 = std.sys.Clock.now()
+                    let at: u64 = own_time(l, now)
+                    l.muxes[m].alive_at = at
+                    l.flow_at = at
+                    drain_mux_rx(mut l, m, now, at)
+                    if l.muxes[m].tls is .None { return }
+                    flush_mux(mut l, m)
+                    if l.muxes[m].tls is .None { return }
+                }
+                if !b.more { break }
+            }
+        }
+    }
+    if l.muxes[m].tls is .Some(_) && l.muxes[m].slots.len() == 0 {
+        if l.muxes[m].draining || l.muxes[m].h2.goaway_received() || l.muxes[m].h2.is_broken() {
+            close_mux(mut l, m)
+        } else if l.muxes[m].idle_ns == 0 {
+            l.muxes[m].idle_ns = std.sys.Clock.now()
+        }
+    }
+}
+
+/// Feeds `l.muxes[m].rx` through `http2.Client.take` without copying `rx` per event.
+priv fn drain_mux_rx(mut l: Loop, m: u64, now: u64, at: u64) needs { objstore.Host } {
+    let rx: std.bytes.Bytes = std.mem.replace(mut l.muxes[m].rx, std.bytes.Bytes.new())
+    let consumed: u64 = 0
+    while consumed < rx.len() && l.muxes[m].tls is .Some(_) {
+        let step_res: Result<http2.Step, http2.Broken> = try l.muxes[m].h2.take(rx.view_range(consumed, rx.len()))
+        let .Ok(step) = step_res else {
+            // Peer broke HTTP/2 framing. If it never sent valid initial SETTINGS, mark it non-h2.
+            if !l.muxes[m].settings_seen { set_server_h2(mut l, l.muxes[m].server, .No) }
+            flush_mux_quiet(mut l, m)
+            fail_mux(mut l, m, FAULT_PROTOCOL)
+            return
+        }
+        let base: u64 = consumed
+        consumed += step.used
+        match step.event {
+            .More => break,
+            .Skipped => {},
+            .Settings => { l.muxes[m].settings_seen = true },
+            .GoAway { last: _, code } => {
+                l.muxes[m].draining = true
+                if code == http2.ErrorCode.Http11Required.to_u32() {
+                    set_server_h2(mut l, l.muxes[m].server, .No)
+                }
+            },
+            .Head { stream, status, ended } => {
+                handle_h2_head(mut l, m, stream, status, ended, now, at)
+            },
+            .Data { stream, from, to, ended } => {
+                let payload: [u8] = rx.view_range(base + from, base + to)
+                handle_h2_data(mut l, m, stream, payload, ended, now, at)
+            },
+            .Ended { stream } => {
+                handle_h2_ended(mut l, m, stream, now, at)
+            },
+            .Reset { stream, code } => {
+                handle_h2_reset(mut l, m, stream, code)
+            },
+        }
+    }
+    if l.muxes[m].tls is .Some(_) {
+        if consumed > 0 { rx.consume(consumed) }
+        l.muxes[m].rx = move rx
+    }
+}
+
+/// Checks that no byte in a header name or value can forge an HTTP/1.1 header line.
+priv fn is_safe_h1_field(name: [u8], value: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for b in name { if b == '\r' || b == '\n' || b == 0 || b == ':' { return false } }
+    for b in value { if b == '\r' || b == '\n' || b == 0 { return false } }
+    true
+}
+
+/// Writes the decoded HTTP/2 response headers from `l.muxes[m].h2` into `l.conns[c].rx` as an
+/// HTTP/1.1 head so that [[parse_head]] and [[digest_head]] apply the exact same validation rules.
+priv fn write_h2_head_to_rx(mut l: Loop, m: u64, c: u64, status: u16) -> bool {
+    l.conns[c].rx.clear()
+    l.conns[c].rx.push_str("HTTP/1.1 $status \r\n")
+    let count: u64 = l.muxes[m].h2.header_count()
+    for i in 0..count {
+        let name: [u8] = l.muxes[m].h2.header_name(i)
+        let val: [u8] = l.muxes[m].h2.header_value(i)
+        if !is_safe_h1_field(name, val) {
+            l.conns[c].rx.clear()
+            return false
+        }
+        l.conns[c].rx.push_bytes(name)
+        l.conns[c].rx.push_str(": ")
+        l.conns[c].rx.push_bytes(val)
+        l.conns[c].rx.push_str("\r\n")
+    }
+    l.conns[c].rx.push_str("\r\n")
+    true
+}
+
+priv fn handle_h2_head(mut l: Loop, m: u64, stream: u32, status: u16, ended: bool, now: u64, at: u64) needs { objstore.Host } {
+    let .Some(c) = find_mux_slot(l, m, stream) else { return }
+    if ended { mark_mux_slot_ended(mut l, m, stream) }
+    if l.conns[c].first_ns == 0 {
+        l.conns[c].first_ns = now
+        l.conns[c].first_at = at
+        see_first(mut l, c)
+        pass_others(mut l, c, false)
+    }
+    l.conns[c].passed = false
+    l.conns[c].over = 0
+    l.conns[c].alive_at = at
+    l.conns[c].queue_ns = 0
+    if !write_h2_head_to_rx(mut l, m, c, status) {
+        broken(mut l, c, FAULT_PROTOCOL)
+        return
+    }
+    let keep: bool = digest_h2_head(mut l, c, ended)
+    if keep && ended { handle_h2_ended(mut l, m, stream, now, at) }
+}
+
+priv fn handle_h2_data(mut l: Loop, m: u64, stream: u32, payload: [u8], ended: bool, now: u64, at: u64) needs { objstore.Host } {
+    let .Some(c) = find_mux_slot(l, m, stream) else { return }
+    if ended { mark_mux_slot_ended(mut l, m, stream) }
+    let n: u64 = payload.len()
+    credit_mux_slot(mut l, m, stream, n)
+    if l.conns[c].first_ns > 0 {
+        l.conns[c].quiet_ns = std.num.max(l.conns[c].quiet_ns, at - l.conns[c].alive_at)
+        if l.conns[c].first_n == 0 { l.conns[c].first_n = n }
+    }
+    l.conns[c].passed = false
+    l.conns[c].over = 0
+    l.conns[c].alive_at = at
+    l.conns[c].queue_ns = 0
+    let .Some(p) = l.conns[c].job else { return }
+    let .Some(head) = l.conns[c].head else {
+        broken(mut l, c, FAULT_PROTOCOL)
+        return
+    }
+    if p.want == .Call {
+        if l.conns[c].rx.len() + n > MAX_BODY {
+            broken(mut l, c, FAULT_PROTOCOL)
+            return
+        }
+        l.conns[c].rx.push_bytes(payload)
+        if ended { handle_h2_ended(mut l, m, stream, now, at) }
+        return
+    }
+    let want: u64 = if p.want == .Length { 0 } else { head.length }
+    if n > want - l.conns[c].got {
+        broken(mut l, c, FAULT_PROTOCOL)
+        return
+    }
+    if n > 0 {
+        put_at(mut l.bufs[p.group], p.at + p.skip + l.conns[c].got, payload)
+        l.conns[c].got += n
+        l.stats.bytes += n
+    }
+    if ended { handle_h2_ended(mut l, m, stream, now, at) }
+}
+
+priv fn handle_h2_ended(mut l: Loop, m: u64, stream: u32, now: u64, _at: u64) needs { objstore.Host } {
+    let .Some(c) = find_mux_slot(l, m, stream) else { return }
+    let _ = detach_stream(mut l, m, stream, c)
+    drop_link(mut l.poller, take_link(mut l, c))
+    let .Some(p) = l.conns[c].job else { return }
+    let .Some(head) = l.conns[c].head else {
+        broken(mut l, c, FAULT_IO)
+        return
+    }
+    if p.want == .Call {
+        if head.length != NO_LENGTH && l.conns[c].rx.len() != head.length {
+            broken(mut l, c, FAULT_PROTOCOL)
+            return
+        }
+        let body: Vec<u8> = std.mem.replace(mut l.conns[c].rx, std.bytes.Bytes.new()).into_vec()
+        answer_call(mut l, c, head, move body)
+        return
+    }
+    let want: u64 = if p.want == .Length { 0 } else { head.length }
+    if l.conns[c].got != want {
+        broken(mut l, c, FAULT_IO)
+        return
+    }
+    finish_h2_body(mut l, c, want, now)
+}
+
+priv fn handle_h2_reset(mut l: Loop, m: u64, stream: u32, code: u32) needs { objstore.Host } {
+    let .Some(c) = find_mux_slot(l, m, stream) else { return }
+    let _ = detach_stream(mut l, m, stream, c)
+    drop_link(mut l.poller, take_link(mut l, c))
+    if l.conns[c].job is .None { return }
+    if code == http2.ErrorCode.RefusedStream.to_u32() {
+        retry_unprocessed(mut l, c, true)
+        return
+    }
+    if code == http2.ErrorCode.Http11Required.to_u32() {
+        set_server_h2(mut l, l.muxes[m].server, .No)
+        retry_unprocessed(mut l, c, false)
+        return
+    }
+    let why: i64 = if code == http2.ErrorCode.Protocol.to_u32()
+        || code == http2.ErrorCode.FrameSize.to_u32()
+        || code == http2.ErrorCode.FlowControl.to_u32()
+        || code == http2.ErrorCode.Compression.to_u32() { FAULT_PROTOCOL } else { FAULT_IO }
+    broken(mut l, c, why)
+}
+
+/// Retries a request whose stream was refused without processing (`REFUSED_STREAM` or
+/// `HTTP_1_1_REQUIRED`) without counting a try. `allow_once` is true only for `REFUSED_STREAM`
+/// (including stream IDs above GOAWAY's `last`), never for `HTTP_1_1_REQUIRED`.
+priv fn retry_unprocessed(mut l: Loop, c: u64, allow_once: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if twin_of(l, c) is .Some(_) {
+        let _: bool = leave_to_twin(mut l, c)
+        return
+    }
+    let .Some(p) = l.conns[c].job else { return }
+    if !allow_once && p.want == .Call && is_once(l, p) {
+        finish_part(mut l, c, FAULT_IO)
+        return
+    }
+    // Guard against a broken peer that refuses streams forever.
+    if p.refused >= MAX_TRIES {
+        finish_part(mut l, c, FAULT_IO)
+        return
+    }
+    note_request(mut l, c, FAULT_IO, false)
+    let q: Part = unsigned(mut l, p)
+    q.refused += 1
+    q.not_before = 0
+    l.conns[c].job = .None
+    l.busy -= 1
+    l.queue.push(q)
+}
+
+/// Checks whether an idle mux `m` is still alive, processing any PING/SETTINGS that arrived
+/// and rejecting GOAWAY, errors, or idle expiry.
+priv fn mux_stands(mut l: Loop, m: u64) -> bool needs { objstore.Host } {
+    if m >= l.muxes.len() || l.muxes[m].tls is .None { return false }
+    if l.muxes[m].write_failed || l.muxes[m].draining || l.muxes[m].h2.is_broken() || l.muxes[m].h2.goaway_received() {
+        close_mux(mut l, m)
+        return false
+    }
+    let now: u64 = std.sys.Clock.now()
+    if l.muxes[m].idle_ns > 0 && now > l.muxes[m].idle_ns + MUX_IDLE_NS {
+        close_mux(mut l, m)
+        return false
+    }
+    let live: bool = true
+    for _ in 0..16 {
+        let .Some(s) = std.mem.replace(mut l.muxes[m].tls, .None) else { return false }
+        let cur: tls.io.Stream = move s
+        let b: tls.io.Bulk = cur.read_bulk(mut l.cipher, mut l.muxes[m].rx, READ_CHUNK)
+        rewatch_mux(mut l, m, cur.borrow_fd(), cur.wants_write() || l.muxes[m].h2.output().len() > 0)
+        put_mux_tls(mut l, m, move cur)
+        match b.flow {
+            .Blocked => break,
+            .Ended | .Failed { .. } => {
+                live = false
+                break
+            }
+            .Moved { n } => {
+                if n == 0 { continue }
+                let rx: std.bytes.Bytes = std.mem.replace(mut l.muxes[m].rx, std.bytes.Bytes.new())
+                let consumed: u64 = 0
+                while consumed < rx.len() {
+                    let step_res: Result<http2.Step, http2.Broken> = try l.muxes[m].h2.take(rx.view_range(consumed, rx.len()))
+                    let .Ok(step) = step_res else {
+                        live = false
+                        break
+                    }
+                    consumed += step.used
+                    match step.event {
+                        .More => break,
+                        .Skipped => {},
+                        .Settings => { l.muxes[m].settings_seen = true },
+                        .GoAway { last: _, code } => {
+                            if code == http2.ErrorCode.Http11Required.to_u32() {
+                                set_server_h2(mut l, l.muxes[m].server, .No)
+                            }
+                            live = false
+                            break
+                        },
+                        .Head { .. } | .Data { .. } | .Ended { .. } | .Reset { .. } => {
+                            live = false
+                            break
+                        },
+                    }
+                }
+                if live {
+                    if consumed > 0 { rx.consume(consumed) }
+                    l.muxes[m].rx = move rx
+                }
+                if !live { break }
+            }
+        }
+    }
+    if live && (l.muxes[m].h2.output().len() > 0 || l.muxes[m].writing) {
+        flush_mux_quiet(mut l, m)
+        if l.muxes[m].write_failed { live = false }
+    }
+    if !live || !l.muxes[m].h2.can_open() {
+        close_mux(mut l, m)
+        return false
+    }
+    l.muxes[m].alive_at = own_time(l, now)
+    true
+}
+
+/// Shelves all idle muxes of `l` onto [[Board.mux_shelf]].
+priv fn shelve_idle_muxes(mut l: Loop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let out: Vec<ShelvedMux> = Vec.new_linear<ShelvedMux>()
+    let now: u64 = std.sys.Clock.now()
+    for m in 0..l.muxes.len() {
+        if l.muxes[m].tls is .None || l.muxes[m].slots.len() > 0 { continue }
+        if l.muxes[m].write_failed || l.muxes[m].draining || l.muxes[m].h2.is_broken() || l.muxes[m].h2.goaway_received() {
+            close_mux(mut l, m)
+            continue
+        }
+        if l.muxes[m].h2.output().len() > 0 || l.muxes[m].writing {
+            flush_mux_quiet(mut l, m)
+            if l.muxes[m].write_failed {
+                close_mux(mut l, m)
+                continue
+            }
+            if l.muxes[m].h2.output().len() > 0 || l.muxes[m].writing { continue }
+        }
+        let idle_at: u64 = if l.muxes[m].idle_ns > 0 { l.muxes[m].idle_ns } else { now }
+        if now > idle_at + MUX_IDLE_NS {
+            close_mux(mut l, m)
+            continue
+        }
+        let .Some(s) = std.mem.replace(mut l.muxes[m].tls, .None) else { continue }
+        std.sys.Poll.deregister_fd(mut l.poller, s.borrow_fd()) ?? ()
+        let a: view Address = l.servers[l.muxes[m].server].address
+        let (host, port, near): (str, u16, bool) = (a.host.clone(), a.port, a.near)
+        let h2: http2.Client = std.mem.replace(mut l.muxes[m].h2, http2.Client.new(mux_h2_config()))
+        let rx: std.bytes.Bytes = std.mem.replace(mut l.muxes[m].rx, std.bytes.Bytes.new())
+        let seen: bool = l.muxes[m].settings_seen
+        l.muxes[m].writing = false
+        l.muxes[m].outstanding = 0
+        l.muxes[m].freed_turn = l.turn
+        out.push_linear(ShelvedMux { host: move host, port: port, near: near, stream: move s, h2: move h2, rx: move rx, idle_ns: idle_at, settings_seen: seen })
+    }
+    if out.len() == 0 {
+        close_shelved_muxes(move out)
+        return
+    }
+    let evicted: Vec<ShelvedMux> = Shared.with_mutex<Board, Vec<ShelvedMux>>(l.board, |mut b: Board| -> Vec<ShelvedMux> {
+        for x in move out { b.mux_shelf.push(move x) }
+        let old: Vec<ShelvedMux> = Vec.new_linear<ShelvedMux>()
+        while b.mux_shelf.len() > SHELF_MUX_ROOM {
+            if b.mux_shelf.try_remove(0) is .Some(x) {
+                for s in mut b.h2_servers {
+                    if s.port == x.port && s.near == x.near && s.host == x.host {
+                        if s.muxes > 0 { s.muxes -= 1 }
+                        break
+                    }
+                }
+                old.push(move x)
+            }
+        }
+        old
+    })
+    close_shelved_muxes(move evicted)
+}
+
+/// Takes the most recently used shelved mux for `host` into `l.muxes`, validating it with [[mux_stands]].
+priv fn unshelve_mux(mut l: Loop, host: u64) -> Option<u64> needs { objstore.Host } {
+    loop {
+        let .Some(sm) = off_mux_shelf(l, host) else { return .None }
+        let ShelvedMux { stream, h2, rx, idle_ns, settings_seen, .. } = move sm
+        let m: u64 = free_mux_slot(mut l, host)
+        let ok: bool = watch_mux(mut l, m, stream.borrow_fd(), stream.wants_write() || h2.output().len() > 0)
+        if !ok {
+            stream.close()
+            board_mux_dec(l, host)
+            return .None
+        }
+        put_mux_tls(mut l, m, move stream)
+        l.muxes[m].h2 = move h2
+        l.muxes[m].server = host
+        l.muxes[m].slots.clear()
+        l.muxes[m].rx = move rx
+        l.muxes[m].outstanding = 0
+        l.muxes[m].alive_at = own_time(l, std.sys.Clock.now())
+        l.muxes[m].idle_ns = idle_ns
+        l.muxes[m].draining = false
+        l.muxes[m].settings_seen = settings_seen
+        l.muxes[m].write_failed = false
+        if mux_stands(mut l, m) { return .Some(m) }
+    }
+}
+
+priv fn off_mux_shelf(l: Loop, host: u64) -> Option<ShelvedMux> {
+    let a: view Address = l.servers[host].address
+    Shared.with_mutex<Board, Option<ShelvedMux>>(l.board, |mut b: Board| -> Option<ShelvedMux> {
+        let i: u64 = b.mux_shelf.len()
+        while i > 0 {
+            i -= 1
+            let s: view ShelvedMux = b.mux_shelf[i]
+            if s.port == a.port && s.near == a.near && s.host == a.host { return b.mux_shelf.try_remove(i) }
+        }
+        .None
+    })
+}
+
+priv fn close_shelved_muxes(move xs: Vec<ShelvedMux>) needs { std.sys.Net } {
+    for x in move xs {
+        let ShelvedMux { stream, .. } = move x
+        stream.close()
+    }
+}
+
+/// Closes idle muxes on `l` and on [[Board.mux_shelf]] when descriptors run short.
+priv fn save_mux_files(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    for m in 0..l.muxes.len() {
+        if l.muxes[m].tls is .Some(_) && l.muxes[m].slots.len() == 0 { close_mux(mut l, m) }
+    }
+    let dropped: Vec<ShelvedMux> = Shared.with_mutex<Board, Vec<ShelvedMux>>(l.board, |mut b: Board| -> Vec<ShelvedMux> {
+        let all: Vec<ShelvedMux> = std.mem.replace(mut b.mux_shelf, Vec.new_linear<ShelvedMux>())
+        for x in all {
+            for s in mut b.h2_servers {
+                if s.port == x.port && s.near == x.near && s.host == x.host {
+                    if s.muxes > 0 { s.muxes -= 1 }
+                    break
+                }
+            }
+        }
+        all
+    })
+    close_shelved_muxes(move dropped)
+}
+
+/// Closes idle muxes on `l` that have exceeded [[MUX_IDLE_NS]] or have write failures.
+priv fn tend_muxes(mut l: Loop, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for m in 0..l.muxes.len() {
+        if l.muxes[m].tls is .None { continue }
+        if l.muxes[m].write_failed {
+            fail_mux(mut l, m, FAULT_IO)
+            continue
+        }
+        if l.muxes[m].slots.len() == 0 {
+            if l.muxes[m].draining || l.muxes[m].h2.goaway_received() || l.muxes[m].h2.is_broken() {
+                close_mux(mut l, m)
+            } else if l.muxes[m].idle_ns > 0 && now > l.muxes[m].idle_ns + MUX_IDLE_NS {
+                close_mux(mut l, m)
+            }
+        }
+    }
+}

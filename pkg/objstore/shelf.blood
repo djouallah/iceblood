@@ -14,8 +14,9 @@ linear struct Shelved {
 /// More than this are closed, the longest unused first.
 priv const SHELF_ROOM: u64 = 256
 
-/// Puts all idle connections of `l` where the other loops find them.
-priv fn shelve_idle(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+/// Puts all idle connections and idle HTTP/2 muxes of `l` where the other loops find them.
+priv fn shelve_idle(mut l: Loop) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    shelve_idle_muxes(mut l)
     let out: Vec<Shelved> = Vec.new_linear<Shelved>()
     for c in 0..l.conns.len() {
         if l.conns[c].job is .Some(_) || l.conns[c].writing || l.conns[c].tx.len() > l.conns[c].tx_at || l.conns[c].rx.len() > 0 { continue }
@@ -93,7 +94,7 @@ priv fn watch_link(mut l: Loop, c: u64, k: Link) -> bool needs { std.sys.Poll } 
         .Dialing { fd } => watch(mut l, c, fd.borrow(), true)
         .Tunnel { fd } => watch(mut l, c, fd.borrow(), l.conns[c].tx.len() > l.conns[c].tx_at)
         .Shaking { hs } => watch(mut l, c, hs.borrow_fd(), hs.wants_write())
-        .Free => false
+        .Free | .Stream { .. } => false
     }
 }
 
@@ -104,7 +105,7 @@ priv fn forget_link(mut p: std.sys.Poller, k: Link) needs { std.sys.Poll } {
         .Dialing { fd } => { std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? () }
         .Tunnel { fd } => { std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? () }
         .Shaking { hs } => { std.sys.Poll.deregister_fd(mut p, hs.borrow_fd()) ?? () }
-        .Free => {}
+        .Free | .Stream { .. } => {}
     }
 }
 
@@ -112,7 +113,7 @@ priv fn close_shelved(move xs: Vec<Shelved>) needs { std.sys.Net } {
     for x in move xs {
         let Shelved { link, .. } = move x
         match move link {
-            .Free => {}
+            .Free | .Stream { .. } => {}
             .Dialing { fd } => std.sys.Net.close_quiet(move fd)
             .Tunnel { fd } => std.sys.Net.close_quiet(move fd)
             .Plain { fd } => std.sys.Net.close_quiet(move fd)
@@ -129,6 +130,8 @@ linear struct Unfinished {
     priv dialed_ns: u64,
     priv found_ns: u64,
     priv joined_ns: u64,
+    priv for_h2: bool,
+    priv offered_h2: bool,
 }
 
 /// Gives the connections that the validator's loop is still opening to the first worker's, which asks for a changed table's manifest
@@ -142,7 +145,7 @@ fn Pool.hand_over(p: Pool) needs { objstore.Host } {
             let k: Link = take_link(mut l, c)
             forget_link(mut l.poller, k)
             l.conns[c].freed_turn = l.turn
-            out.push_linear(Unfinished { address: l.servers[l.conns[c].server].address.clone(), link: move k, dialed_ns: l.conns[c].dialed_ns, found_ns: l.conns[c].found_ns, joined_ns: l.conns[c].joined_ns })
+            out.push_linear(Unfinished { address: l.servers[l.conns[c].server].address.clone(), link: move k, dialed_ns: l.conns[c].dialed_ns, found_ns: l.conns[c].found_ns, joined_ns: l.conns[c].joined_ns, for_h2: l.conns[c].for_h2, offered_h2: l.conns[c].offered_h2 })
         }
         out
     })
@@ -150,7 +153,7 @@ fn Pool.hand_over(p: Pool) needs { objstore.Host } {
 }
 
 priv fn take_unfinished(mut l: Loop, move x: Unfinished) needs { objstore.Host } {
-    let Unfinished { address, link, dialed_ns, found_ns, joined_ns } = move x
+    let Unfinished { address, link, dialed_ns, found_ns, joined_ns, for_h2, offered_h2 } = move x
     let host: Option<u64> = (try server_for(mut l, move address)).ok()
     let c: u64 = free_slot(mut l, host ?? 0)
     let ok: bool = host is .Some(_) && watch_link(mut l, c, link)
@@ -161,4 +164,6 @@ priv fn take_unfinished(mut l: Loop, move x: Unfinished) needs { objstore.Host }
     l.conns[c].dialed_ns = dialed_ns
     l.conns[c].found_ns = found_ns
     l.conns[c].joined_ns = joined_ns
+    l.conns[c].for_h2 = for_h2
+    l.conns[c].offered_h2 = offered_h2
 }

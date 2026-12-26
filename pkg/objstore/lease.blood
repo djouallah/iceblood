@@ -44,6 +44,10 @@ priv linear struct Board {
     priv asides: u64 = 0,
     /// Connections that wait for a request, the last used last. See shelf.blood.
     priv shelf: Vec<Shelved> = [],
+    /// Idle HTTP/2 mux connections shared across loops. See mux.blood.
+    priv mux_shelf: Vec<ShelvedMux> = [],
+    /// HTTP/2 capability and pool-wide live mux counts per server. See mux.blood.
+    priv h2_servers: Vec<H2Server> = [],
     priv gate: Gate,
     /// Requests in flight over all loops. See borrow.blood.
     priv flying: u64 = 0,

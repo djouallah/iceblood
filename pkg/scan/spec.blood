@@ -829,6 +829,8 @@ pub enum Shortcut {
     /// Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't
     /// either, to group by them.
     Gather,
+    /// Brief TLS reads and catalog calls share HTTP/2 connections when the server negotiates `h2`.
+    Http2,
     /// UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY`, and those that two scans are joined on, are numbers of 64 or 128 bits.
     IdKeys,
     /// Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits.
@@ -924,7 +926,7 @@ pub enum Shortcut {
 
 /// Every shortcut by its name on the command line, in alphabetical order, as in [[Shortcut]] and docs/performance.md, so that
 /// two branches that add one rarely conflict.
-pub const SHORTCUTS: [(str, Shortcut); 62] = [
+pub const SHORTCUTS: [(str, Shortcut); 63] = [
     ("ahead", .Ahead),
     ("apart", .Apart),
     ("bar", .Bar),
@@ -943,6 +945,7 @@ pub const SHORTCUTS: [(str, Shortcut); 62] = [
     ("fewer-keys", .FewerKeys),
     ("fuse", .Fuse),
     ("gather", .Gather),
+    ("http2", .Http2),
     ("id-keys", .IdKeys),
     ("id-texts", .IdTexts),
     ("joined-winners", .JoinedWinners),

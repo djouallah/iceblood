@@ -6,26 +6,65 @@ namespace objstore
 /// Whether connection `c` is still being opened for a request.
 priv fn is_dialing_for(l: Loop, c: u64) -> bool { l.conns[c].job is .Some(_) && (l.conns[c].link is .Dialing { .. } || l.conns[c].link is .Tunnel { .. } || l.conns[c].link is .Shaking { .. }) }
 
-/// Moves requests that wait for a connection to idle ones, of this loop or from the shelf.
+/// Moves requests that wait for a connection to idle ones or open HTTP/2 muxes, and closes
+/// surplus h2 dials that carry no request. Dials that offered only `http/1.1` stay for long reads.
 priv fn bind_late(mut l: Loop) needs { objstore.Host } {
     let d: u64 = 0
     while d < l.conns.len() {
         if is_dialing_for(l, d) {
             let host: u64 = l.conns[d].server
-            let to: Option<u64> = .None
-            for c in 0..l.conns.len() { if l.conns[c].job is .None && l.conns[c].server == host && is_up(l, c) && stands(mut l, c) { to = .Some(c); break } }
-            if to is .None {
-                let c: u64 = free_slot(mut l, host)
-                if unshelve(mut l, c, host) { to = .Some(c) }
+            let moved: bool = false
+            if l.conns[d].job is .Some(p) && is_brief_h2(l, p) && !p.anew && server_h2(mut l, host) == .Yes {
+                if pick_mux(mut l, host, .None, true) is .Some(m) {
+                    let spread_wait: bool = (l.muxes[m].outstanding >= MUX_SPREAD_BYTES || l.muxes[m].slots.len() >= MUX_SPREAD_STREAMS)
+                        && local_mux_count(l, host) < MUXES
+                        && board_mux_count(l, host) < POOL_MUXES
+                        && local_h2_dials(l, host) > 0
+                    if !spread_wait {
+                        let c: u64 = free_slot(mut l, host)
+                        l.conns[c].job = std.mem.replace(mut l.conns[d].job, .None)
+                        if open_stream_on_mux(mut l, m, c, true, false) {
+                            if l.conns[d].raced { l.stats.race_wins += 1 }
+                            moved = true
+                        } else {
+                            l.conns[d].job = std.mem.replace(mut l.conns[c].job, .None)
+                        }
+                    }
+                }
             }
-            if to is .Some(c) {
-                if l.conns[d].raced { l.stats.race_wins += 1 }
-                l.conns[c].job = std.mem.replace(mut l.conns[d].job, .None)
-                l.conns[c].waited = true
-                send_request(mut l, c)
-                flush_plain(mut l, c)
+            if !moved {
+                let to: Option<u64> = .None
+                for c in 0..l.conns.len() { if l.conns[c].job is .None && l.conns[c].server == host && is_up(l, c) && stands(mut l, c) { to = .Some(c); break } }
+                if to is .None {
+                    let c: u64 = free_slot(mut l, host)
+                    if unshelve(mut l, c, host) { to = .Some(c) }
+                }
+                if to is .Some(c) {
+                    if l.conns[d].raced { l.stats.race_wins += 1 }
+                    l.conns[c].job = std.mem.replace(mut l.conns[d].job, .None)
+                    l.conns[c].waited = true
+                    send_request(mut l, c)
+                    flush_plain(mut l, c)
+                    moved = true
+                }
+            }
+            if moved && l.conns[d].for_h2 && server_h2(mut l, host) == .Yes {
+                let dials: u64 = local_h2_dials(l, host)
+                if local_mux_count(l, host) + dials > MUXES || board_mux_count(l, host) + dials > POOL_MUXES {
+                    hang_up(mut l, d)
+                }
             }
         }
         d += 1
     }
+    for c in 0..l.conns.len() {
+        if l.conns[c].job is .None && l.conns[c].for_h2 && (l.conns[c].link is .Dialing { .. } || l.conns[c].link is .Tunnel { .. } || l.conns[c].link is .Shaking { .. }) {
+            let host: u64 = l.conns[c].server
+            let dials: u64 = local_h2_dials(l, host)
+            if server_h2(mut l, host) == .Yes && (local_mux_count(l, host) + dials > MUXES || board_mux_count(l, host) + dials > POOL_MUXES) {
+                hang_up(mut l, c)
+            }
+        }
+    }
+    flush_muxes(mut l)
 }
