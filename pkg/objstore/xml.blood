@@ -180,3 +180,29 @@ priv fn listing_page(data: [u8], azure: bool, url: str, previous: str) -> Listin
     if previous.len() > 0 && previous == page.next { fail .Http { url: url.clone(), status: FAULT_PROTOCOL } }
     page
 }
+
+/// Multipart initiation must name exactly one upload. A prefix of a response cannot establish its id.
+priv fn upload_id(data: [u8]) -> str fails { BadXml } {
+    let x = xml_input(data)
+    let id: str = ""
+    while x.closed(data)? is .Some(e) {
+        if e.name != "UploadId" { continue }
+        if x.stack.len() != 1 || id.len() > 0 { fail BadXml {} }
+        id = e.text()?
+        if id.trim().len() == 0 { fail BadXml {} }
+    }
+    if x.root != "InitiateMultipartUploadResult" || id.len() == 0 { fail BadXml {} }
+    id
+}
+
+/// S3 may send an Error document after it already sent status 200. Azure returns an empty response.
+priv fn completed_upload(data: [u8], azure: bool) -> bool {
+    if azure { return data.len() == 0 }
+    let x = xml_input(data)
+    loop {
+        let item = x.closed(data) catch { BadXml {} => return false }
+        if item is .None { break }
+        if item is .Some(e) && e.name == "Error" { return false }
+    }
+    x.root == "CompleteMultipartUploadResult"
+}

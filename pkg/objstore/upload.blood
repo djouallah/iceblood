@@ -212,8 +212,9 @@ priv fn begin(p: Pool, mut us: Vec<Upload>, wanted: Vec<bool>) needs { objstore.
     // All that were named are noted before one fails, so that they can be dropped.
     let bad: Option<StoreError> = .None
     for i in 0..new.len() {
-        let ids: Vec<str> = between(std.text.from_utf8_lossy(got[i].body), "<UploadId>", "</UploadId>")
-        if !went_well(got[i]) || ids.len() != 1 { bad = .Some(turned_away(p, us[new[i]].url, got[i].status)) } else { us[new[i]].id = plain_xml(ids[0]) }
+        if !went_well(got[i]) { bad = .Some(turned_away(p, us[new[i]].url, got[i].status)); continue }
+        if (try upload_id(got[i].body)) is .Ok(id) { us[new[i]].id = id }
+        else { bad = .Some(.Http { url: us[new[i]].url.clone(), status: FAULT_PROTOCOL }) }
     }
     if bad is .Some(e) { fail e }
 }
@@ -271,7 +272,7 @@ pub fn finish_all(p: Pool, mut us: Vec<Upload>) needs { objstore.Host, std.sys.F
         let got: Vec<Reply> = p.call(asks)?
         for i in 0..asks.len() {
             let r: view Reply = got[i]
-            if went_well(r) && !std.text.from_utf8_lossy(r.body).contains("<Error>") { continue }
+            if went_well(r) && completed_upload(r.body, us[cut[i]].on_azure()) { continue }
             // When a connection breaks, the request is sent again, and the upload is gone if the first one made the object.
             if r.status == 404 && p.size_beside(asks[i].url)? == us[cut[i]].size { continue }
             if !went_well(r) { fail turned_away(p, asks[i].url, r.status) }

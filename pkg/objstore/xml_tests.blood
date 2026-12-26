@@ -26,3 +26,20 @@ test "an incomplete or malformed listing cannot be used as a complete directory"
         "<ListBucketResult><Contents><Key>a</Name><Size>7</Size></Contents></ListBucketResult>",
     ] { assert (try listing_page(body, false, "s3://b/d", "again")) is .Err(.Http { status: FAULT_PROTOCOL, .. }) }
 }
+
+test "a multipart id must be unique and in a complete response" {
+    let begin = "<InitiateMultipartUploadResult>"
+    let end = "</InitiateMultipartUploadResult>"
+    let id = "<UploadId>abc&#x2B;1&amp;</UploadId>"
+    assert (try upload_id("$begin$id$end")) is .Ok(s) && s == "abc+1&"
+    for bad in ["$begin$id", "$begin$id$id$end", "$begin<UploadId/>$end", "<Error>$id</Error>"] {
+        assert (try upload_id(bad)).is_err()
+    }
+}
+
+test "a success status cannot disguise a multipart error or partial response" {
+    assert completed_upload("  <CompleteMultipartUploadResult/>", false)
+    assert completed_upload("", true)
+    assert !completed_upload("<s:Error xmlns:s='x'><Code>InternalError</Code></s:Error>", false)
+    assert !completed_upload("<CompleteMultipartUploadResult>", false)
+}
