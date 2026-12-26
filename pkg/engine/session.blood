@@ -605,7 +605,7 @@ priv fn Prepared.run_heeding(p: Prepared, pool: objstore.Pool, opt: scan.ScanOpt
     // What a recording asks for costs a look at the clock for each batch and step.
     let run: u64 = pool.trace.begin("run")
     defer pool.trace.end(run)
-    let from: Since = if measure || run > 0 { Since { ns: std.perf.now_ns(), net: pool.stats() } } else { Since {} }
+    let from: Since = if measure || run > 0 { Since { ns: profile_now(), net: pool.stats() } } else { Since {} }
     let sizes: u64 = pool.trace.begin("read statistics")
     let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts)) catch { e => fail located("", e) }
     pool.trace.end(sizes)

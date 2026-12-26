@@ -211,7 +211,11 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         if s.fronts() && (p[1] == "namespaces" || p[1] == "tables") { return front_pass(mut c, mut d, s, r, "")? }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         match p[1] {
-            "server" => out.push_str("{\"name\":\"iceblood\",\"version\":\"${version.NUMBER}\",\"commit\":\"${version.commit()}\",\"protocol\":1,\"codecs\":[\"lz4\",\"zstd\"],\"max_streams\":$MAX_STREAMS,\"parameters\":true,\"transactions\":${s.fronts() && s.cfg.max_transactions > 0}}"),
+            "server" => out.push_str(std.json.encode(sqlwire.Info {
+                name: "iceblood", version: version.NUMBER.clone(), commit: version.commit(), protocol: 1,
+                codecs: ["lz4", "zstd"], max_streams: MAX_STREAMS.to_i64(), parameters: true,
+                transactions: s.fronts() && s.cfg.max_transactions > 0,
+            })),
             "namespaces" => push_names(mut out, "namespaces", list(d, s, r, r.param("parent"), false)?),
             "tables" => push_names(mut out, "tables", list(d, s, r, r.param("namespace"), true)?),
             _ => fail fault(404, "08P01", "there is nothing here"),
@@ -308,7 +312,7 @@ fn Site.begin_wait(s: Site) fails { Fault } {
 
 fn Site.end_wait(s: Site) { let _ = s.waiting.fetch_sub(1, .AcqRel) }
 
-priv fn leave(s: Site, k: u64) {
+priv fn leave(s: Site, k: u64) needs { std.sys.Clock } {
     s.free.with(|mut f: Vec<u64>| { f.push(k) })
     s.end_turn()
 }
@@ -555,7 +559,7 @@ priv fn take_slot(s: Site, r: Request, id: str) -> u64 needs { std.sys.Clock } f
     k
 }
 
-priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory } {
+priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory, std.sys.Clock } {
     // Giving memory back takes time, so a part of the next query's stays.
     if s.cfg.engine { s.slots[k].pool.tidy(s.cfg.keep) }
     s.queries.with(|mut q: Registry| { q.unslot(id) })
