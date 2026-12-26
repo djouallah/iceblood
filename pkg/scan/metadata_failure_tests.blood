@@ -1,0 +1,30 @@
+namespace scan
+
+priv layer DeniedMetadata: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path.ends_with("/v2.metadata.json") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read(path)?
+    }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path.ends_with("/metadata") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.list(path)?
+    }
+    ..
+}
+
+test "a scan propagates a refused next version and a refused listing without a hint" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = "${std.sys.temp_dir()}/iceblood-unreadable-${std.Uuid.v4()?.text()}"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        pool.put(objstore.hint_of(d), b"1".to_vec())?
+        pool.put("$d/metadata/v1.metadata.json", b"{}".to_vec())?
+        assert read_metadata([d.clone()], pool)?[0].0 == "$d/metadata/v1.metadata.json"
+        provide { DeniedMetadata } {
+            assert (try read_metadata([d.clone()], pool)) is .Err(.Store { error: .Local { kind: .Some(.Denied), .. } })
+            assert (try read_metadata(["$d/nohint"], pool)) is .Err(.Store { error: .Local { kind: .Some(.Denied), .. } })
+            assert (try newest_from("https://example.test/v2.metadata.json", .Err(.Http { url: "https://example.test/v2.metadata.json", status: 403 }), pool)) is .Err(.Store { error: .Http { status: 403, .. } })
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}

@@ -236,8 +236,8 @@ pub fn version_after(url: str) -> Option<str> {
     if n is .Some(v) && v < std.u64.MAX { .Some("${url[0..slash]}/v${v + 1}.metadata.json") } else { .None }
 }
 
-/// Whether a read failed because there is no such object. S3 answers 403 to those who may not list the bucket.
-pub fn is_absent(e: StoreError) -> bool { e is .Http { status: 404 | 403, .. } | .Local { .. } }
+/// Only a definite miss proves a cached version is current. S3's 403 without ListBucket is ambiguous.
+pub fn is_absent(e: StoreError) -> bool { e is .Http { status: 404, .. } | .Local { kind: .Some(.NotFound), .. } }
 
 /// Names of the `*.metadata.json` files in `found`, a listing of `dir/metadata`.
 pub fn metadata_names(dir: str, found: Option<Vec<Found>>) -> Option<Vec<str>> {
