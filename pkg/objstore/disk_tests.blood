@@ -311,3 +311,19 @@ test "memory goes back between statements, but not again and again for what can'
         Shared.release_mutex<Heap>(move h)
     }
 }
+
+test "a caller can change a disk hit without changing the bytes promoted to memory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        let writer: Cache = disk_cache(dir, 0, 1 << 20, "")
+        writer.put(URL, "footer")
+        writer.close()
+        let reader: Cache = disk_cache(dir, 1024, 1 << 20, "")
+        let bytes: Vec<u8> = reader.get(URL) ?? []
+        bytes.push(0)
+        std.sys.Fs.remove_tree(dir) ?? ()
+        let kept: Option<Vec<u8>> = reader.get(URL)
+        reader.close()
+        assert bytes.len() == 7 && kept == .Some(std.bytes.of_str("footer"))
+    }
+}
