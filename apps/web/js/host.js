@@ -262,6 +262,7 @@ export class Host {
     this.answer = { rows: [], error: null, stats: null }
     this.memory = null
     this.tags = 0
+    this.seed = 0n
   }
 
   addFile(name, data) {
@@ -323,6 +324,7 @@ export class Host {
         this.connections[fd] = null
       },
       web_wait: wait,
+      web_next_seed: () => ++this.seed,
       web_now: () => performance.now(),
       web_wall: () => performance.timeOrigin + performance.now(),
       web_random: (at, n) => {

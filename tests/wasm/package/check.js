@@ -86,6 +86,24 @@ const checks = {
       same(all, Array.from({ length: 20 }, (_, k) => [k]))
     }),
 
+  cursors: () =>
+    connected({ memory: 24, cacheMemory: 1 }, async (c) => {
+      const pending = await c.query('select range as n from range(3000000) order by n desc')
+      same(pending.rowCount, 3000000)
+      const other = await c.query('select range from range(200000)')
+      same(await other.first(), { range: 0n })
+      await other.cancel()
+      same(await other.first(), undefined)
+      let count = 0
+      for await (const batch of pending.batches()) {
+        if (batch.numRows > 65536) throw new Error('unbounded batch')
+        same(batch.get(0).n, BigInt(2999999 - count))
+        count += batch.numRows
+        if (count === batch.numRows) same(await one(c, 'select 99::int'), [99])
+      }
+      same(count, 3000000)
+    }),
+
   files: () =>
     connected({}, async (c) => {
       const url = await c.addFile('a b.csv', new Blob(['a,b\n1,x\n2,y\n']))
