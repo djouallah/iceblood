@@ -147,3 +147,24 @@ test "rows of a wide table are sent before there is a row group for each worker"
         assert got == [(0, 0, 60), (0, 1, 60), (0, 2, 60)]
     }
 }
+
+test "rows behind a file that isn't done are sent once they take half the room" {
+    provide { std.tasks.PoolTasks } {
+        let o: Outlet = line_outlet(100)?
+        for r in 1..5 { leave_some(o, 0, r, 10 * r) }
+        assert o.relieve()
+        assert o.line_up.with(|mut l: LineUp| -> bool {
+            for i in 0..4 { l.waiting[i].bytes = if i == 2 { (1 << 27) + 1 } else { 1 << 27 } }
+            l.waiting.len() == 4
+        })
+        // 512 MB of 1 GB: the largest goes, and then there is room.
+        assert o.relieve()
+        leave_some(o, 0, 0, 5)
+        assert o.settle(0, 5, 1, false)
+        o.send_waiting(1)
+        let got: Vec<(u64, u64, u64)> = groups_sent(o)
+        o.close()
+        // Nothing joins across the one that was sent.
+        assert got == [(0, 0, 35), (0, 3, 30), (0, 4, 40)]
+    }
+}
