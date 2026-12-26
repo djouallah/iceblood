@@ -77,6 +77,18 @@ def rows(x, y):
         lambda: f'(select x.id, y.g, x.v, y.s from {x} x left join (select id, arg_max(g, v) g, arg_max(s, v) s from {y} where v is not null group by id) y on x.id = y.id)' if y[0] == "'" else x,
         lambda: f'(select id, g, v, s from {x} where v > (select avg(v) from {y}) or g = any (select g from {y} where v < 5))',
         lambda: f'(select x.id, x.g, x.v, x.s from {x} x anti join {y} y on x.id = y.id + 1)',
+        lambda: f"(select x.id, x.g, sum(y.v)::int v, min(x.s) s from {x} x join {y} y on y.v between x.v - 20 and x.v group by x.id, x.g)",
+        lambda: f"(select x.id, x.g, (select count(*) from {y} y where y.v <= x.v and y.g = x.g)::int v, x.s from {x} x)",
+        lambda: f"(select id, max(u)::int g, count(*)::int v, 'r' s from (select id, unnest([g, v, 3, null]) u from {y}) group by id)",
+        lambda: f"(select id, max(t.k)::int g, sum(coalesce(v, 0) * t.k)::int v, min(s) s from {y}, (values (1), (2), (5)) t(k) group by id)",
+        lambda: f"(select distinct x.id, x.g, x.v, x.s from {x} x join {y} y on x.g = y.g)",
+        lambda: f"(select x.id, max(y.g) g, max(y.v) v, min(y.s) s from {x} x join {y} y on x.g = y.g group by x.id)",
+        lambda: f"(select id, g, v, s from (select *, row_number() over (partition by g order by v desc, id) r from {x}) where r <= 3)",
+        lambda: f"(select distinct on (g) id, g, v, s from {x} order by g, v desc, id)",
+        lambda: f"(select x.id, x.g, l.v, l.s from {x} x left join lateral (select v, s from {y} y where y.g = x.g order by v desc, id limit 1) l on true)",
+        lambda: f"(select g::int id, len(list(distinct v))::int g, list_sum(max(v, 3))::int v, min(s) s from {y} where g is not null group by g)",
+        lambda: f"(select min(id)::int id, max(g) g, min(v) v, max(s) s from {x})",
+        lambda: f"(select id, g, v, s from {x} where s collate nocase >= 'M' order by s collate nocase, id limit 40)",
         lambda: x,
     ])()
 
