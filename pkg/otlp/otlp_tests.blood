@@ -100,3 +100,15 @@ test "a statement's span has its tables, and its values only when asked" {
     describe(mut r, 1, "create secret (type s3, secret 'hush')", .Full, "42000", .None)
     assert !"${r.spans}".contains("hush") && r.spans[0].failed == "42000"
 }
+
+test "the exporter waits for shutdown only through the deadline and its grace period" {
+    provide { std.sim.SimClockStore, std.sim.SimClock } {
+        let e: Exporter = Exporter.new(Settings { url: "" }, "1")
+        std.sim.ClockCtrl.advance(1_000_000_000)
+        e.finish(12)
+        std.sim.ClockCtrl.advance(11_000_000)
+        assert !e.has_ended()
+        assert std.sim.ClockCtrl.peek_ns() == 1_112_000_000
+        e.close()
+    }
+}
