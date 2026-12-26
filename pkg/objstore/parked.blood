@@ -53,4 +53,4 @@ pub fn Pool.unpark(p: Pool, key: str) -> Option<(pgclient.Conn, u64)> needs { st
     out
 }
 
-fn close_parked(move all: Vec<Parked>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { all.drain_with(|move x: Parked| { let Parked { conn, .. } = move x; conn.close() }) }
+pub fn close_parked(move all: Vec<Parked>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { all.drain_with(|move x: Parked| { let Parked { conn, .. } = move x; conn.close() }) }

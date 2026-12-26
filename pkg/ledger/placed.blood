@@ -5,7 +5,7 @@ namespace ledger
 
 /// Tries once to make the changes `xs`, all or none of them. The metadata files that it wrote for nothing are gone again, unless
 /// the outcome isn't known.
-fn place_all(xs: Vec<Asking>, mut cat: catalog.Catalog, pool: objstore.Pool) -> catalog.Outcome needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+pub fn place_all(xs: Vec<Asking>, mut cat: catalog.Catalog, pool: objstore.Pool) -> catalog.Outcome needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let swaps: Vec<catalog.Swap> = []
     let files: Vec<(str, Vec<u8>)> = []
     let old: Vec<str> = []
@@ -58,7 +58,7 @@ priv fn with_changes(was: Open, x: Asking) -> Open needs { std.sys.Clock } fails
 
 /// The number of the metadata file after `url`, as Iceberg's own writers count them, `00012-<uuid>.metadata.json`. The first is 0, and so is one after
 /// a file of another name.
-fn next_file(url: str) -> str {
+pub fn next_file(url: str) -> str {
     let name: str = url[(if (try url.rfind("/")).ok() is .Some(i) { i + 1 } else { 0 })..url.len()].clone()
     let old: Option<u64> = if (try name.find("-")).ok() is .Some(i) { try std.text.parse_u64(name[0..i]) } else { .None }
     let n: str = "${if old is .Some(k) { k + 1 } else { 0 }}"
@@ -123,7 +123,7 @@ priv fn logged(d: Doc) -> Vec<str> {
 }
 
 /// [[new_named]] in such a catalog, which hears of the table with its first commit.
-fn new_placed(t: NewTable, mut cat: catalog.Catalog, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+pub fn new_placed(t: NewTable, mut cat: catalog.Catalog, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let free: Option<str> = cat.place_for(t.name, t.location, pool) catch { e => fail catalog_error(e) }
     let .Some(at) = free else { fail .Exists { name: t.name.clone() } }
     let text: str = first_metadata(t, at, fresh_name()?, objstore.wall_ms().to_i64())?
@@ -140,7 +140,7 @@ fn new_placed(t: NewTable, mut cat: catalog.Catalog, pool: objstore.Pool) -> Ope
 priv const VIEW_LOOKS: u64 = 5
 
 /// Makes `d` the metadata of view `name`, which is new or was `old`. Returns false if the name of a new one is taken.
-fn place_view(name: Vec<str>, old: Option<View>, d: Doc, mut cat: catalog.Catalog, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+pub fn place_view(name: Vec<str>, old: Option<View>, d: Doc, mut cat: catalog.Catalog, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let was: str = ""
     if old is .Some(v) {
         let now: Option<(str, str)> = cat.hold_view(name, pool) catch { e => fail catalog_error(e) }

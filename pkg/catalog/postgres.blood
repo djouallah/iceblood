@@ -3,7 +3,7 @@
 namespace catalog
 
 /// How a statement failed.
-enum Trouble {
+pub enum Trouble {
     /// It was never sent.
     Unsent { what: str }
     /// The server refused it, and so changed nothing.
@@ -15,11 +15,11 @@ enum Trouble {
 }
 
 /// SQLSTATEs.
-const NO_RELATION: str = "42P01"
-const NOT_UNIQUE: str = "23505"
+pub const NO_RELATION: str = "42P01"
+pub const NOT_UNIQUE: str = "23505"
 
 /// What the server says when another client is in the way: a deadlock, a serialization failure, a lock that didn't come in time.
-fn is_in_the_way(code: str) -> bool { code is "40P01" | "40001" | "55P03" }
+pub fn is_in_the_way(code: str) -> bool { code is "40P01" | "40001" | "55P03" }
 
 /// A connection that was idle for longer is tried with an empty query before a change goes out on it. If the server has closed it
 /// meanwhile, nobody could say what became of the change.
@@ -54,7 +54,7 @@ priv fn trouble_of(e: pgclient.Error) -> Trouble {
 
 /// Runs the statements of `text`, all in one transaction, and returns what each answered. A `change` is sent once. What only reads
 /// is asked for again if the connection was an old one.
-fn Link.run(c: Link, text: str, pool: objstore.Pool, change: bool = false) -> Vec<pgclient.Answer> needs { objstore.Host, std.sys.Fs } fails { Trouble } {
+pub fn Link.run(c: Link, text: str, pool: objstore.Pool, change: bool = false) -> Vec<pgclient.Answer> needs { objstore.Host, std.sys.Fs } fails { Trouble } {
     loop {
         let (conn, old) = c.dial(pool, change)?
         let got: Result<Vec<pgclient.Answer>, pgclient.Error> = try conn.query_until(text, || !change && pool.stopped())
@@ -68,7 +68,7 @@ fn Link.run(c: Link, text: str, pool: objstore.Pool, change: bool = false) -> Ve
 
 /// Runs `parts`, each of which has to change exactly one row, in one transaction. Returns whether each did, and else
 /// none is made.
-fn Link.run_all(c: Link, parts: Vec<str>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { Trouble } {
+pub fn Link.run_all(c: Link, parts: Vec<str>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { Trouble } {
     if parts.len() == 1 {
         let one: Vec<pgclient.Answer> = c.run("$LOCK_WAIT; ${parts[0]}", pool, true)?
         return one.len() == 2 && one[1].affected == .Some(1)
@@ -92,10 +92,10 @@ fn Link.run_all(c: Link, parts: Vec<str>, pool: objstore.Pool) -> bool needs { o
 }
 
 /// How long a change waits for a row that another client has locked. For changes in a transaction only.
-const LOCK_WAIT: str = "SET LOCAL lock_timeout = '10s'"
+pub const LOCK_WAIT: str = "SET LOCAL lock_timeout = '10s'"
 
 /// `t` as an error of the catalog.
-fn Link.trouble(c: Link, t: Trouble) -> CatalogError {
+pub fn Link.trouble(c: Link, t: Trouble) -> CatalogError {
     match t {
         .Unsent { what } => .Database { place: c.given.uri.clone(), code: "", message: what.clone() },
         .Said { code, message } => .Database { place: c.given.uri.clone(), code: code.clone(), message: message.clone() },
