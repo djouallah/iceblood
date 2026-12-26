@@ -86,7 +86,7 @@ priv fn values_in(b: [u8], width: u64) -> Option<Vec<Option<str>>> {
         }
         let end: u64 = at + len.to_u64()
         if end > b.len() { return .None }
-        let s: str = std.text.from_utf8_slice(b[at..end]) catch { _ => return .None }
+        let s: str = std.text.from_utf8_slice(b[at..end]) catch { std.Malformed { .. } => return .None }
         out.push(.Some(move s))
         at = end
     }

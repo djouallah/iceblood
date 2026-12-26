@@ -25,23 +25,30 @@ priv fn Salted.fits(s: Salted, salt: str, rounds: u64, of: [u8]) -> bool { s.sal
 
 priv fn login(what: str) -> Error { Error.Login { code: "", message: what.clone() } }
 
-/// Answers the server's challenge. `user` is empty for PostgreSQL, which takes the one of the startup message.
-priv fn scram_answer(user: str, password: str, nonce: str, challenge: str, had: Option<Salted>) -> Proof fails { Error } {
+/// Who logs in. `user` is empty for PostgreSQL, which takes the one of the startup message.
+priv struct Login {
+    priv user: str = "",
+    priv password: str,
+    priv nonce: str,
+}
+
+/// Answers the server's challenge.
+priv fn scram_answer(who: Login, challenge: str, had: Option<Salted>) -> Proof fails { Error } {
     let parts: Vec<str> = challenge.split(",")
     if parts.len() < 3 || !parts[0].starts_with("r=") || !parts[1].starts_with("s=") || !parts[2].starts_with("i=") { fail login("the server's SCRAM challenge can't be read") }
     let both: str = parts[0][2..parts[0].len()].clone()
     let salt: str = parts[1][2..parts[1].len()].clone()
     let rounds: u64 = std.num.parse_u64(parts[2][2..parts[2].len()]) catch { _ => fail login("the server's SCRAM challenge can't be read") }
-    if !both.starts_with(nonce) || both.len() == nonce.len() { fail login("the server's SCRAM challenge isn't for this login") }
+    if !both.starts_with(who.nonce) || both.len() == who.nonce.len() { fail login("the server's SCRAM challenge isn't for this login") }
     if rounds == 0 || rounds > MOST_ROUNDS { fail login("the server asks for $rounds rounds of SCRAM") }
-    let of: [u8; 32] = std.crypto.sha256(password)
+    let of: [u8; 32] = std.crypto.sha256(who.password)
     let salted: Salted = if had is .Some(h) && h.fits(salt, rounds, of) { h.clone() } else {
         let raw: Vec<u8> = std.enc.base64_decode_vec(salt, .Standard) catch { _ => fail login("the server's SCRAM challenge can't be read") }
-        Salted { salt: salt.clone(), rounds: rounds, of: of.to_vec(), key: stretch(password, raw, rounds) }
+        Salted { salt: salt.clone(), rounds: rounds, of: of.to_vec(), key: stretch(who.password, raw, rounds) }
     }
     let client_key: [u8; 32] = std.crypto.hmac_sha256(salted.key, "Client Key")
     let bare: str = "c=biws,r=$both"
-    let all: str = "n=$user,r=$nonce,$challenge,$bare"
+    let all: str = "n=${who.user},r=${who.nonce},$challenge,$bare"
     let signature: [u8; 32] = std.crypto.hmac_sha256(std.crypto.sha256(client_key), all)
     let proof: Vec<u8> = [client_key[k] ^ signature[k] for k in 0..32u64]
     let expected: [u8; 32] = std.crypto.hmac_sha256(std.crypto.hmac_sha256(salted.key, "Server Key"), all)
@@ -53,7 +60,7 @@ priv fn scram_proves(last: str, expected: [u8]) -> bool {
     if expected.len() != 32 { return false }
     for part in last.split(",") {
         if !part.starts_with("v=") { continue }
-        let got: Vec<u8> = std.enc.base64_decode_vec(part[2..part.len()], .Standard) catch { _ => return false }
+        let got: Vec<u8> = std.enc.base64_decode_vec(part[2..part.len()], .Standard) catch { std.Malformed { .. } => return false }
         return std.slice.eq<u8>(got, expected)
     }
     false

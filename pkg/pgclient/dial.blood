@@ -277,7 +277,7 @@ priv fn answer(mut state: Scram, c: Config, kind: u32, rest: Vec<u8>, encrypted:
         }
         (11, .Begun { nonce }) => {
             let challenge: str = std.text.from_utf8(rest) catch { _ => fail login("the server's SCRAM challenge can't be read") }
-            let p: Proof = scram_answer("", c.password, nonce, challenge, c.salted)?
+            let p: Proof = scram_answer(Login { password: c.password.clone(), nonce: move nonce }, challenge, c.salted)?
             let Proof { text, expected, salted } = move p
             state = .Answered { expected: move expected, salted: move salted }
             .Some(std.bytes.of_str(text))

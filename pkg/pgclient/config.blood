@@ -149,7 +149,7 @@ priv fn parse_uri(rest: str) -> Config fails { Error } {
 }
 
 priv fn at_or_end(s: str, what: str) -> u64 {
-    s.find(what) catch { _ => s.len() }
+    s.find(what) catch { std.NotFound => s.len() }
 }
 
 /// As libpq: values with blanks are in single quotes, and `\` takes the next character as it is.
