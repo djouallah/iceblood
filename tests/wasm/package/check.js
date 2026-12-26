@@ -52,6 +52,14 @@ const checks = {
       await fails(async () => (await c.query('SELECT 9007199254740993')).rows(), RangeError)
     }),
 
+  profiling: () =>
+    connected({}, async (c) => {
+      const [, text] = await one(c, 'explain (analyze, format json) select sum(i % 13) from range(1500000) r(i)')
+      const { pipelines } = JSON.parse(text)
+      if (!pipelines.some((p) => p.elapsed_ns > 0)) throw new Error(text)
+      if (!pipelines.some((p) => p.steps.some((step) => step.workers_ns === null))) throw new Error(text)
+    }),
+
   parameters: () =>
     connected({}, async (c) => {
       const at = new Date('2024-01-01T05:00:00.123Z')
