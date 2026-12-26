@@ -185,7 +185,8 @@ test "an unreadable successor cannot validate a cached version" {
         }
         std.sys.Fs.remove_tree(d)?
         for at in ["s3://b/t", "https://example.test/t", "gs://b/t"] {
-            assert !is_absent(.Http { url: at.clone(), status: 403 })
+            assert !is_absent(.Http { url: at.clone(), status: 403 }) && is_unseen(.Http { url: at.clone(), status: 403 })
+            assert !is_unseen(.Http { url: at.clone(), status: 503 })
             assert is_absent(.Http { url: at.clone(), status: 404 })
         }
     }
