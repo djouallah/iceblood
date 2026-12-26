@@ -106,7 +106,7 @@ priv fn why_of(t: TextCall) -> Why {
     match op {
         .Cast => .Cast,
         .Call(f) => match f {
-            .Distance => .Vector,
+            .Distance(_) | .ScannedDistance => .Vector,
             .MapOf | .MapOfEntries | .VarOfPairs => .Keys,
             .RepeatList => .Large,
             .Spread(_) => .Range,

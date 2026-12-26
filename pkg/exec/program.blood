@@ -916,7 +916,7 @@ pub fn Compiler.call(mut c: Compiler, f: Func, e: Ex) -> u32 fails { Error } {
 priv fn Compiler.call_in(mut c: Compiler, f: Func, e: Ex, rs: Vec<u32>) -> u32 fails { Error } {
     let t: Type = e.typ
     let from: Type = c.typ(rs[0])
-    if f == .Distance && rs.len() == 1 { return c.emit(.Conv(.Alike), rs, .Double, .None) }
+    if f == .ScannedDistance { return c.emit(.Conv(.Alike), rs, .Double, .None) }
     match f {
         .Year | .Month | .Day | .Quarter | .Dow | .Hour | .Minute | .Second | .TruncYear | .TruncQuarter | .TruncMonth | .TruncWeek | .TruncDay => {
             let x: u32 = if from is .Date | .Time | .Timestamp | .TimestampTz { rs[0] } else { c.convert(rs[0], .Timestamp)? }

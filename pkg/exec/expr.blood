@@ -118,9 +118,10 @@ pub enum Func {
     FieldOf
     /// Whether a list has the element `args[1]`.
     Holds
-    /// The distance between two lists of doubles by the [[vector.Metric]] with code `v`. With one argument,
-    /// the distance that a scan gave as an integer: its bits, or [[scan.UNLIKE]], which fails the row.
-    Distance
+    /// The distance between two lists of doubles.
+    Distance(vector.Metric)
+    /// The distance that a scan gave as an integer: its bits, or [[scan.UNLIKE]], which fails the row.
+    ScannedDistance
     /// A map's keys or values as a list.
     KeysOf
     ValuesOf
