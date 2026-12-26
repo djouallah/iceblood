@@ -101,7 +101,7 @@ priv fn start_json(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan,
 /// The parts of a file of text, which is read as one if `whole`.
 priv fn queue_text(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, i: u64, whole: bool) {
     let f: view DataFile = plan.files[i]
-    if f.size == 0 { return queue_parts(lock, pool, i, []) }
+    if f.size == 0 { return queue_parts(lock, pool, plan, i, []) }
     let out: Vec<Unit> = []
     let each: u64 = plan.opt.part
     if plan.src[i].local { each = std.num.clamp(f.size / (plan.opt.workers * 4 / std.num.max(plan.files.len(), 1) + 1) + 1, 1_048_576, each) }
@@ -110,7 +110,7 @@ priv fn queue_text(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan,
         let to: u64 = if k + 1 == n { f.size } else { (k + 1) * each }
         out.push(avro_unit(i, f, plan.spec, AvroPart { from: k * each, to: to, cut: k > 0, home: k * each, slack: if to == f.size { 0 } else { JSON_SLACK }, row: 0 }))
     }
-    queue_parts(lock, pool, i, move out)
+    queue_parts(lock, pool, plan, i, move out)
 }
 
 /// Most rows are far shorter.
@@ -458,6 +458,12 @@ pub fn read_head(k: u64, f: PlainFile, n: u64, pool: objstore.Pool) -> Vec<u8> n
     if f.end.len() == f.size { return objstore.copy_of(f.end[..len]) }
     let got: Vec<Vec<u8>> = pool.read_ends_on(k, [f.url.clone()], [objstore.Range { off: 0, len: len }]) catch { e => fail .Store { error: e.clone() } }
     got[0].clone()
+}
+
+/// The same for several files, with no more round trips than for one where they are in a store. Gives none if they are local, where there is nothing to gain.
+pub fn read_heads(k: u64, files: [PlainFile], n: u64, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if files.any(|f: PlainFile| -> bool { f.size == 0 || objstore.is_local(f.url) || f.end.len() == f.size }) { return [] }
+    pool.read_ends_on(k, [f.url.clone() for f in files], [objstore.Range { off: 0, len: std.num.min(n, f.size) } for f in files]) catch { e => fail .Store { error: e.clone() } }
 }
 
 /// A message for an error of JSON files.

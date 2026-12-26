@@ -98,7 +98,7 @@ priv fn avro_local(i: u64, f: DataFile, data: [u8], spec: ScanSpec, opt: ScanOpt
 }
 
 /// Queues the parts of file `i` that is then done with as such.
-priv fn queue_parts(lock: std.sync.Mutex<State>, pool: objstore.Pool, i: u64, move units: Vec<Unit>) {
+priv fn queue_parts(lock: std.sync.Mutex<State>, pool: objstore.Pool, plan: Plan, i: u64, move units: Vec<Unit>) {
     let q: Vec<Unit> = move units
     for k in 0..q.len() { q[k].seq_rank = i << 32 | k }
     q.reverse()
@@ -111,6 +111,8 @@ priv fn queue_parts(lock: std.sync.Mutex<State>, pool: objstore.Pool, i: u64, mo
         for u in q { s.settled.add(u.seq_rank, 1) }
         s.settled.plan(i)
         while q.try_pop() is .Some(u) { s.ready.push(move u) }
+        // The last one is taken first, and rows wait for those of all that come before theirs.
+        if plan.spec.emit_ordered { s.ready.sort_by_key(|u: Unit| -> u64 { std.u64.MAX - u.seq_rank }) }
     })
 }
 
@@ -123,11 +125,11 @@ priv fn start_avro(
         let m: std.ReadMap = open_map(from.at)?
         defer close_map(move m)
         let units: Vec<Unit> = avro_local(i, f, m.view_of(), plan.spec, plan.opt, plan.files.len()) catch { e => fail avro_error(from.at, e) }
-        return queue_parts(lock, pool, i, move units)
+        return queue_parts(lock, pool, plan, i, move units)
     }
     if f.size == 0 { fail .Store { error: .BadUrl { url: from.at.clone() } } }
     if f.size <= plan.opt.part || asks_places(f, plan.spec) {
-        return queue_parts(lock, pool, i, [avro_unit(i, f, plan.spec, AvroPart { from: 0, to: f.size, cut: false, slack: 0, row: 0 })])
+        return queue_parts(lock, pool, plan, i, [avro_unit(i, f, plan.spec, AvroPart { from: 0, to: f.size, cut: false, slack: 0, row: 0 })])
     }
     fetch_head(mut io, mut net, lock, plan, i, AVRO_HEAD)?
 }
@@ -147,7 +149,7 @@ priv fn head_landed(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<
         }
         e => fail avro_error(url, e)
     }
-    queue_parts(lock, pool, i, avro_parts(i, f, h, plan.spec, plan.opt))
+    queue_parts(lock, pool, plan, i, avro_parts(i, f, h, plan.spec, plan.opt))
 }
 
 priv fn run_rows<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
