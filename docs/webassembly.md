@@ -69,7 +69,7 @@ Compared with the Node.js package, there are no transactions, no `interrupt()`, 
 
 ## Build from source
 
-The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
+The module uses Blood 0.0.24 and the same workspace and lock file as the native engine.
 
 ```sh
 tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-check, also tests it in Chromium
@@ -122,7 +122,7 @@ The package is tested in Chromium 159 and Firefox 162, not in Safari.
 [The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
 
 ```sh
-apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
+apps/notebook/web/build.sh dist/demo
 ```
 
 - **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.

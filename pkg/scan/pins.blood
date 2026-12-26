@@ -94,7 +94,7 @@ fn Lending.end(move l: Lending, pool: objstore.Pool, url: str) needs { std.sys.F
 }
 
 /// Runs `body` with all that is lent.
-fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R {
+fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R from {} {
     if l.pins.len() == 0 { return body(.None) }
     let pins: [objstore.Pin] = l.pins.view_linear()
     lend_four<R>(pins, 0, |a: [parquet.Pinned]| -> R {
@@ -110,7 +110,7 @@ fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R {
 }
 
 /// Runs `body` with four buffers from the one numbered `at` on. Those past the end are empty.
-priv fn lend_four<R>(pins: [objstore.Pin], at: u64, body: |[parquet.Pinned]| -> R from {}) -> R {
+priv fn lend_four<R>(pins: [objstore.Pin], at: u64, body: |[parquet.Pinned]| -> R from {}) -> R from {} {
     lend<R>(pins, at, |a: parquet.Pinned| -> R {
         lend<R>(pins, at + 1, |b: parquet.Pinned| -> R {
             lend<R>(pins, at + 2, |c: parquet.Pinned| -> R {
@@ -120,7 +120,7 @@ priv fn lend_four<R>(pins: [objstore.Pin], at: u64, body: |[parquet.Pinned]| -> 
     })
 }
 
-priv fn lend<R>(pins: [objstore.Pin], at: u64, body: |parquet.Pinned| -> R from {}) -> R {
+priv fn lend<R>(pins: [objstore.Pin], at: u64, body: |parquet.Pinned| -> R from {}) -> R from {} {
     if at >= pins.len() { return body(parquet.Pinned { bytes: [] }) }
     pins[at].with<R>(|b: [u8]| -> R { body(parquet.Pinned { bytes: b }) })
 }
