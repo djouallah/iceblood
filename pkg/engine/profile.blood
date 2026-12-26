@@ -327,37 +327,128 @@ pub fn Answer.profile_text(a: Answer, plan_ns: u64, log: trace.Recording, peak: 
 
 // ---- As JSON ----
 
-priv fn json_scan(b: u64, s: scan.ScanStats) -> str {
-    let xs: [(str, u64); 17] = [
-        ("branch", b), ("files", s.files), ("files_skipped", s.files_pruned), ("manifests", s.manifests), ("manifests_skipped", s.manifests_pruned), ("row_groups", s.groups),
-        ("row_groups_skipped", s.groups_pruned), ("pages", s.cursors.pages), ("pages_skipped", s.pages_pruned + s.cursors.pages_skipped), ("page_bytes", s.cursors.bytes_read),
-        ("gap_bytes", s.gap_bytes), ("memory_bytes", s.memory_bytes), ("rows_read", s.rows_in), ("rows", s.rows_out), ("files_counted", s.counted), ("bloom_skipped", s.bloom_pruned),
-        ("past_bar", s.past_bar),
-    ]
-    "{${std.text.join(["\"$name\":$n" for (name, n) in xs], ",")}}"
+@derive(std.Json)
+priv struct ScanJson {
+    pub branch: u64,
+    pub files: u64,
+    pub files_skipped: u64,
+    pub manifests: u64,
+    pub manifests_skipped: u64,
+    pub row_groups: u64,
+    pub row_groups_skipped: u64,
+    pub pages: u64,
+    pub pages_skipped: u64,
+    pub page_bytes: u64,
+    pub gap_bytes: u64,
+    pub memory_bytes: u64,
+    pub rows_read: u64,
+    pub rows: u64,
+    pub files_counted: u64,
+    pub bloom_skipped: u64,
+    pub past_bar: u64,
 }
 
-priv fn json_stage(s: exec.Stage) -> str {
-    let what: str = std.json.encode<str>(s.what)
-    let ns = if has_ticks(s) { if s.is_alone() { "${s.alone_ns}" } else { "${s.busy_ns}" } } else { "null" }
-    if s.is_alone() { return "{\"step\":$what,\"elapsed_ns\":$ns}" }
-    let guess: str = if s.guess is .Some(g) { ",\"expected_rows\":${rounded(g)}" } else { "" }
-    "{\"step\":$what,\"branch\":${s.branch}$guess,\"rows\":${s.rows},\"workers_ns\":$ns}"
+priv fn json_scan(b: u64, s: scan.ScanStats) -> ScanJson {
+    ScanJson {
+        branch: b,
+        files: s.files,
+        files_skipped: s.files_pruned,
+        manifests: s.manifests,
+        manifests_skipped: s.manifests_pruned,
+        row_groups: s.groups,
+        row_groups_skipped: s.groups_pruned,
+        pages: s.cursors.pages,
+        pages_skipped: s.pages_pruned + s.cursors.pages_skipped,
+        page_bytes: s.cursors.bytes_read,
+        gap_bytes: s.gap_bytes,
+        memory_bytes: s.memory_bytes,
+        rows_read: s.rows_in,
+        rows: s.rows_out,
+        files_counted: s.counted,
+        bloom_skipped: s.bloom_pruned,
+        past_bar: s.past_bar,
+    }
+}
+
+/// Serial stages have elapsed time. Parallel stages have worker time and a row count, even when zero.
+/// Omit the other kind of time, but encode a missing runtime clock as JSON null.
+@derive(std.Json)
+priv struct StageJson {
+    pub step: str,
+    @std.Json(raw: true, omit_empty: true) pub elapsed_ns: str = "",
+    @std.Json(omit_empty: true) pub branch: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub expected_rows: Option<u64> = .None,
+    @std.Json(omit_empty: true) pub rows: Option<u64> = .None,
+    @std.Json(raw: true, omit_empty: true) pub workers_ns: str = "",
+}
+
+priv fn json_stage(s: exec.Stage) -> StageJson {
+    if s.is_alone() { return StageJson { step: s.what.clone(), elapsed_ns: if has_ticks(s) { "${s.alone_ns}" } else { "null" } } }
+    StageJson {
+        step: s.what.clone(), branch: .Some(s.branch),
+        expected_rows: if s.guess is .Some(g) { .Some(rounded(g)) } else { .None },
+        rows: .Some(s.rows), workers_ns: if has_ticks(s) { "${s.busy_ns}" } else { "null" },
+    }
+}
+
+@derive(std.Json)
+priv struct PipelineJson {
+    pub what: str,
+    pub rows: u64,
+    pub elapsed_ns: u64,
+    pub bytes: u64,
+    pub requests: u64,
+    pub wait_ns: u64,
+    pub receive_ns: u64,
+    pub decode_ns: u64,
+    pub idle_ns: u64,
+    pub cpu_ns: u64,
+    pub core_wait_ns: u64,
+    pub held_bytes: u64,
+    pub spill_written_bytes: u64,
+    pub spill_read_bytes: u64,
+    pub scans: Vec<ScanJson>,
+    pub steps: Vec<StageJson>,
+}
+
+priv fn json_pipeline(p: Profile) -> PipelineJson {
+    let (cpu, queued): (u64, u64) = core_times(p)
+    PipelineJson {
+        what: p.what.clone(), rows: p.rows, elapsed_ns: p.ns, bytes: p.bytes, requests: p.requests,
+        wait_ns: p.wait_ns, receive_ns: p.receive_ns, decode_ns: p.decode_ns, idle_ns: idle_time(p),
+        cpu_ns: cpu, core_wait_ns: queued, held_bytes: p.held, spill_written_bytes: p.wrote, spill_read_bytes: p.read,
+        scans: [json_scan(b, s) for (b, s) in p.scans], steps: [json_stage(s) for s in p.stages],
+    }
+}
+
+@derive(std.Json)
+priv struct PhaseJson { pub what: str, pub elapsed_ns: u64 }
+
+@derive(std.Json)
+priv struct ProfileJson {
+    pub rows: u64,
+    pub planning_ns: u64,
+    pub phases: Vec<PhaseJson>,
+    pub peak_bytes: u64,
+    pub operator_peak_bytes: u64,
+    pub cache_bytes: u64,
+    pub read_buffer_bytes: u64,
+    pub delete_bitmap_bytes: u64,
+    pub spill_written_bytes: u64,
+    pub spill_read_bytes: u64,
+    pub pipelines: Vec<PipelineJson>,
 }
 
 /// [[Answer.profile_text]] as one JSON object.
 pub fn Answer.profile_json(a: Answer, plan_ns: u64, log: trace.Recording, peak: (u64, u64)) -> str {
-    let parts: Vec<str> = []
-    for p in a.runner.profile {
-        let scans: str = std.text.join([json_scan(b, s) for (b, s) in p.scans], ",")
-        let stages: str = std.text.join([json_stage(s) for s in p.stages], ",")
-        let (cpu, queued): (u64, u64) = core_times(p)
-        parts.push("{\"what\":${std.json.encode<str>(p.what)},\"rows\":${p.rows},\"elapsed_ns\":${p.ns},\"bytes\":${p.bytes},\"requests\":${p.requests},\"wait_ns\":${p.wait_ns},\"receive_ns\":${p.receive_ns},\"decode_ns\":${p.decode_ns},\"idle_ns\":${idle_time(p)},\"cpu_ns\":${cpu},\"core_wait_ns\":${queued},\"held_bytes\":${p.held},\"spill_written_bytes\":${p.wrote},\"spill_read_bytes\":${p.read},\"scans\":[$scans],\"steps\":[$stages]}")
-    }
     let (wrote, read) = a.runner.ctx.spilled()
     let (fetched, deleted) = scan_memory(a.runner)
-    let before: str = std.text.join(["{\"what\":\"$what\",\"elapsed_ns\":$ns}" for (what, ns) in phases(log)], ",")
-    "{\"rows\":${a.rows()},\"planning_ns\":$plan_ns,\"phases\":[$before],\"peak_bytes\":${most_held(a.runner, peak)},\"operator_peak_bytes\":${a.runner.ctx.peak},\"cache_bytes\":${peak.1},\"read_buffer_bytes\":$fetched,\"delete_bitmap_bytes\":$deleted,\"spill_written_bytes\":$wrote,\"spill_read_bytes\":$read,\"pipelines\":[${std.text.join(parts, ",")}]}"
+    std.json.encode(ProfileJson {
+        rows: a.rows(), planning_ns: plan_ns, phases: [PhaseJson { what: what.clone(), elapsed_ns: ns } for (what, ns) in phases(log)],
+        peak_bytes: most_held(a.runner, peak), operator_peak_bytes: a.runner.ctx.peak, cache_bytes: peak.1,
+        read_buffer_bytes: fetched, delete_bitmap_bytes: deleted, spill_written_bytes: wrote, spill_read_bytes: read,
+        pipelines: [json_pipeline(p) for p in a.runner.profile],
+    })
 }
 
 // ---- As spans ----
