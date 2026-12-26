@@ -130,7 +130,12 @@ priv fn run_statement(h: u64) -> (Reader, i64) needs { client.Host } fails { cli
 /// No client was borrowed, so return_client won't remove the id.
 priv fn abandon_pending(connection: u64, statement: u64, id: str) needs { std.sys.Clock } {
     // A connection already closed has dropped its list.
-    with_connection<()>(connection, |mut c: Connection| { c.running.retain { r => r.id != id } }) catch { client.Error { .. } => () }
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(connection, "connection")
+    if move held is .Ok(pair) {
+        let (lease, c) = move pair
+        c.running.retain { r => r.id != id }
+        std.hot.box_restore(move lease, move c)
+    }
     forget_query(statement, id)
 }
 
