@@ -5,17 +5,21 @@ namespace iceblood
 priv struct Interrupts {
     priv pending: std.sync.Mutex<Vec<(u64, bool)>>,
     priv gone: std.sync.WaitFlag,
+    priv backlog: std.sync.Mutex<Backlog>,
+    priv bad_input: std.sync.WaitFlag,
     /// Only one statement or result waits at a time. Its state is sticky, so one wake suffices for any number of changes.
     priv changes: std.sync.Channel<u8>,
 }
 
 priv fn interrupts() -> Interrupts {
-    Interrupts { pending: std.sync.Mutex.new<Vec<(u64, bool)>>([]), gone: std.sync.WaitFlag.new(), changes: std.sync.Channel.new<u8>(1) }
+    Interrupts { backlog: std.sync.Mutex.new<Backlog>(Backlog {}), bad_input: std.sync.WaitFlag.new(), pending: std.sync.Mutex.new<Vec<(u64, bool)>>([]), gone: std.sync.WaitFlag.new(), changes: std.sync.Channel.new<u8>(1) }
 }
 
 priv fn close_interrupts(move stop: Interrupts) {
-    let Interrupts { pending, gone, changes } = move stop
+    let Interrupts { pending, gone, changes, backlog, bad_input } = move stop
     let _ = pending.into_inner()
+    let _ = backlog.into_inner()
+    bad_input.close()
     gone.close()
     changes.release()
 }

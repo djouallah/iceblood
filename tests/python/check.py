@@ -261,6 +261,21 @@ def check_attach():
         raises(iceblood.OperationalError, lambda: c.sql("SELECT * FROM lake.a.b"))
 
 
+def check_pipe_input_limits():
+    """No payload or EOF should be necessary to reject an impossible frame."""
+    from iceblood.engine import Engine
+    header = (2**64 - 1).to_bytes(8, "little")
+    for raw in (header, (2).to_bytes(8, "little") + b"{}" + header):
+        engine = Engine(["--no-init"])
+        try:
+            engine._process.stdin.write(raw)
+            assert engine._process.wait(timeout=10) == 1
+            engine._errors.seek(0)
+            assert b"too much input" in engine._errors.read()
+        finally:
+            engine.close()
+
+
 def check_pipe_without_reader():
     """A broken reply cannot wait for another command, even if stdin is still open."""
     from iceblood.engine import Engine

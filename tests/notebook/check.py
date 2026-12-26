@@ -113,6 +113,28 @@ def large(e):
     assert e.hear("Rows")["what"]
 
 
+def overfull(folder):
+    """A client that keeps queueing commands while a query runs gets a definite end."""
+    e = Engine(folder)
+    try:
+        e.say("Run", id=1, text=SLOW)
+        try:
+            e.p.stdin.write(b'{"Look":{"path":[]}}\n' * 4097)
+            e.p.stdin.flush()
+        except BrokenPipeError:
+            pass  # The query may itself have counted in the queue.
+        same(e.p.wait(10), 1)
+    finally:
+        if e.p.poll() is None:
+            e.p.kill()
+            e.p.wait()
+        try:
+            e.p.stdin.close()
+        except BrokenPipeError:
+            pass
+        e.p.stdout.close()
+
+
 def no_reader(folder):
     """Either the command loop or the block sender can lose the window first."""
     for blocks in (False, True):
@@ -135,6 +157,7 @@ def no_reader(folder):
 
 def main():
     with tempfile.TemporaryDirectory() as folder:
+        overfull(folder)
         no_reader(folder)
         e = Engine(folder)
         assert "select" in e.ready["loud"]
