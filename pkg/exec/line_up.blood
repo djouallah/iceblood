@@ -119,8 +119,8 @@ priv fn Outlet.find_runs(o: Outlet, branch: u64, rank: Option<u64>, most: u64) {
         for given in move all {
             let s: Remainder = move given
             let b: u64 = s.at.group >> RANK_BITS
-            // Between the rows of two branches others can come until the first one is done.
-            if rank is .Some(_) && b != last && last >= ended {
+            // Between the rows of two branches others can come until the first one is done, and those between them of which nothing waits.
+            if rank is .Some(_) && b != last && b > ended {
                 left.append_move(std.mem.take(mut run))
                 rows = 0
                 bytes = 0
