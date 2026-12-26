@@ -185,6 +185,12 @@ priv const MADE_MARK: str = "generated"
 
 /// The rows of `DESCRIBE` for table `t`, called `name`.
 priv fn table_columns(t: tabular.Table, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<sql.Expr>> needs { std.sys.Fs, objstore.Host } {
+    let acc_opt: Option<auth.TableAccess> = if lake.acl.enabled {
+        let .Some(ctx) = lake.caller else { return [] }
+        let acc: auth.TableAccess = lake.acl.table_access(ctx, resolve_acl_path(lake, name), .Select)
+        if !acc.allowed { return [] }
+        .Some(acc)
+    } else { .None }
     let out: Vec<Vec<sql.Expr>> = []
     let at: Vec<u64> = []
     // Only the whole metadata has the defaults, which start with version 3 but for lists, maps and structs.
@@ -193,11 +199,17 @@ priv fn table_columns(t: tabular.Table, name: Vec<str>, mut lake: Lake, pool: ob
     for i in 0..t.fields.len() {
         let f: view tabular.Field = t.fields[i]
         if f.inside || f.hidden { continue }
+        if acc_opt is .Some(acc) && !acc.allows_column(f.name) { continue }
         at.push(i)
         let other: sql.Expr = if f.preset.len() > 0 { word(f.preset) } else if default_of(defaults, f) is .Some(s) { word(if f.typ is .Int | .Long | .Float | .Double | .Decimal { .. } | .Bool { s } else { "'${s.replace("'", "''")}'" }) } else { sql.Expr.Null }
         out.push([word(f.name), word(field_type_text(f)), word(if f.required && f.id > tabular.PLAIN_ID { "NO" } else { "YES" }), key_mark(f, t.rules), move other, sql.Expr.Null])
     }
-    placed_among(t.generated, t.fields, at, out, [.Some([word(g.name), word(g.typ), word("YES"), sql.Expr.Null, word(generated_cast(g, t.fields)), word(MADE_MARK)]) for g in t.generated])
+    let gen_rows: Vec<Option<Vec<sql.Expr>>> = [
+        if acc_opt is .Some(acc) && !acc.allows_column(g.name) { .None }
+        else { .Some([word(g.name), word(g.typ), word("YES"), sql.Expr.Null, word(generated_cast(g, t.fields)), word(MADE_MARK)]) }
+        for g in t.generated
+    ]
+    placed_among(t.generated, t.fields, at, out, gen_rows)
 }
 
 /// A row for each column of `q`.
@@ -206,6 +218,7 @@ priv fn described(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> 
     // Of a table more is known than of a query's columns.
     if whole_table(q) is .Some(name) {
         let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
+        check_tables_acl(lake, ts)?
         if ts.len() == 1 && ts[0].view.len() == 0 {
             return table_columns(ts[0].table, name, mut lake, pool)
         }

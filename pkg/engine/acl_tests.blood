@@ -110,3 +110,206 @@ test "native ACL enforces table grants, column grants, masking, tenant rows, and
         assert all_rows.len() == 3 && all_rows[1] == "2|999-88-7777|top2"
     }
 }
+
+test "native ACL masks preserve NULL and handle short values, missing @, Redact, and Null kinds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let _ = asked_within(dir, "create table pii (id int, email varchar, ssn varchar, birth varchar, note varchar, wiped varchar)")?
+        let _ = asked_within(dir, "insert into pii values (1, 'no-at-sign', '1234', '2024-06-01', 'secret', 'dropme'), (2, NULL, NULL, NULL, NULL, 'dropme2'), (3, 'a@b.co', '123456', '1999', 'x', NULL)")?
+
+        let policy = auth.AclPolicy {
+            enabled: true,
+            roles: [auth.AclRole {
+                name: "r",
+                tables: [auth.TableGrant {
+                    table: "pii",
+                    ops: [.Select],
+                    columns: ["id", "email", "ssn", "birth", "note", "wiped"],
+                    masks: [
+                        auth.ColumnMask { column: "email", mask: .EmailDomain },
+                        auth.ColumnMask { column: "ssn", mask: .LastFour },
+                        auth.ColumnMask { column: "birth", mask: .YearOnly },
+                        auth.ColumnMask { column: "note", mask: .Redact },
+                        auth.ColumnMask { column: "wiped", mask: .Null },
+                    ],
+                }],
+            }],
+            bindings: [auth.RoleBinding { role: "r", provider: "oidc:corp", group: "g" }],
+        }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).with_acl(policy)
+        defer lake.close()
+
+        lake.bind_caller(.Some(acl_ctx("alice", "acme", ["g"], [auth.SCOPE_EXECUTE.clone()])))
+        let rows: Vec<str> = run_text(mut lake, pool, "select id, coalesce(email, 'NULL'), coalesce(ssn, 'NULL'), coalesce(birth, 'NULL'), coalesce(note, 'NULL'), coalesce(wiped, 'NULL') from pii order by id")?
+        assert rows == [
+            "1|***|1234|2024|***|NULL",
+            "2|NULL|NULL|NULL|NULL|NULL",
+            "3|***@b.co|***3456|1999|***|NULL",
+        ]
+    }
+}
+
+test "Plan.Secure resists SELECT *, CTEs, subqueries, EXISTS, joins, UNION, and division-by-zero oracles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let _ = asked_within(dir, "create table customers (id int, tenant_id varchar, email varchar, ssn varchar, secret varchar)")?
+        let _ = asked_within(dir, "insert into customers values (1, 'acme', 'alice@acme.test', '123-45-6789', 'top1'), (2, 'beta', 'bob@beta.test', '999-88-7777', 'top2'), (3, 'acme', 'carol@acme.test', '555-12-3456', 'top3')")?
+
+        let policy = auth.AclPolicy {
+            enabled: true,
+            roles: [auth.AclRole {
+                name: "analyst",
+                tables: [auth.TableGrant {
+                    table: "customers",
+                    ops: [.Select],
+                    columns: ["id", "email", "ssn"],
+                    masks: [
+                        auth.ColumnMask { column: "email", mask: .EmailDomain },
+                        auth.ColumnMask { column: "ssn", mask: .LastFour },
+                    ],
+                }],
+            }],
+            bindings: [auth.RoleBinding { role: "analyst", provider: "oidc:corp", group: "analytics" }],
+            tenant_policies: [auth.TenantPolicy { table: "customers", column: "tenant_id" }],
+        }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).with_acl(policy)
+        defer lake.close()
+
+        lake.bind_caller(.Some(acl_ctx("alice", "acme", ["analytics"], [auth.SCOPE_EXECUTE.clone()])))
+
+        // SELECT * expands ONLY granted columns with masks and tenant rows.
+        let star: Vec<str> = run_text(mut lake, pool, "select * from customers order by id")?
+        assert star == ["1|***@acme.test|***6789", "3|***@acme.test|***3456"]
+
+        // CTE, derived subquery, correlated EXISTS, self-join, and UNION ALL cannot bypass barrier.
+        let cte: Vec<str> = run_text(mut lake, pool, "with c as (select * from customers) select id, ssn from c order by id")?
+        assert cte == ["1|***6789", "3|***3456"]
+        let subq: Vec<str> = run_text(mut lake, pool, "select id from (select * from customers) s where ssn = '123-45-6789'")?
+        assert subq.len() == 0
+        let ex: Vec<str> = run_text(mut lake, pool, "select 1 where exists (select 1 from customers where ssn = '123-45-6789' or id = 2)")?
+        assert ex.len() == 0
+        let joined: Vec<str> = run_text(mut lake, pool, "select a.id, b.email from customers a join customers b on a.id = b.id order by a.id")?
+        assert joined == ["1|***@acme.test", "3|***@acme.test"]
+        let uni: Vec<str> = run_text(mut lake, pool, "select id from customers union all select 99 order by id")?
+        assert uni == ["1", "3", "99"]
+
+        // Error-oracle probe against raw masked value must NOT divide by zero.
+        let m_oracle: Vec<str> = run_text(mut lake, pool, "select id from customers where 1 / case when ssn = '123-45-6789' then 0 else 1 end = 1 order by id")?
+        assert m_oracle == ["1", "3"]
+        // Error-oracle probe against cross-tenant row (beta's id=2) must NOT divide by zero!
+        let t_oracle: Vec<str> = run_text(mut lake, pool, "select id from customers where 1 / case when id = 2 then 0 else 1 end = 1 order by id")?
+        assert t_oracle == ["1", "3"]
+    }
+}
+
+test "native ACL filters DESCRIBE, SHOW TABLES, SHOW ALL TABLES, and information_schema metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let _ = asked_within(dir, "create table customers (id int, tenant_id varchar, email varchar, secret varchar)")?
+        let _ = asked_within(dir, "create table payroll (id int, salary int)")?
+
+        let policy = auth.AclPolicy {
+            enabled: true,
+            roles: [auth.AclRole {
+                name: "analyst",
+                tables: [auth.TableGrant {
+                    table: "customers",
+                    ops: [.Select],
+                    columns: ["id", "email"],
+                    masks: [auth.ColumnMask { column: "email", mask: .EmailDomain }],
+                }],
+            }],
+            bindings: [auth.RoleBinding { role: "analyst", provider: "oidc:corp", group: "analytics" }],
+            tenant_policies: [auth.TenantPolicy { table: "customers", column: "tenant_id" }],
+        }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).with_acl(policy)
+        defer lake.close()
+
+        lake.bind_caller(.Some(acl_ctx("alice", "acme", ["analytics"], [auth.SCOPE_EXECUTE.clone()])))
+
+        // DESCRIBE on ungranted table fails with Forbidden; DESCRIBE on granted table hides secret & tenant_id.
+        assert (try run_text(mut lake, pool, "describe payroll")) is .Err(.Forbidden { .. })
+        let desc: Vec<str> = run_text(mut lake, pool, "describe customers")?
+        assert desc.len() == 2 && desc[0].starts_with("id|") && desc[1].starts_with("email|")
+
+        // SHOW TABLES and SHOW ALL TABLES hide payroll and hide ungranted columns of customers.
+        let shown: Vec<str> = run_text(mut lake, pool, "show tables")?
+        assert shown == ["customers"]
+        let shown_all: Vec<str> = run_text(mut lake, pool, "show all tables")?
+        assert shown_all.len() == 1 && shown_all[0].contains("customers") && !shown_all[0].contains("secret") && !shown_all[0].contains("payroll")
+
+        // information_schema.columns hides payroll and ungranted columns.
+        let info: Vec<str> = run_text(mut lake, pool, "select table_name, column_name from information_schema.columns where table_name in ('customers', 'payroll') order by column_name")?
+        assert info == ["customers|email", "customers|id"]
+
+        // SHOW INDEXES on ungranted table and duckdb_secrets() fail with Forbidden for non-admins.
+        assert (try run_text(mut lake, pool, "show indexes from payroll")) is .Err(.Forbidden { .. })
+        assert (try run_text(mut lake, pool, "select * from duckdb_secrets()")) is .Err(.Forbidden { .. })
+    }
+}
+
+test "native ACL enforces DML permissions, blocks tenant/masked writes, checks expiry, and clears caller" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let _ = asked_within(dir, "create table notes (id int, body varchar)")?
+        let _ = asked_within(dir, "create table tenant_t (id int, tenant_id varchar)")?
+        let _ = asked_within(dir, "insert into tenant_t values (1, 'acme'), (2, 'beta')")?
+        let _ = asked_within(dir, "create table masked_t (id int, email varchar)")?
+        let _ = asked_within(dir, "insert into masked_t values (1, 'a@b.test')")?
+
+        let policy = auth.AclPolicy {
+            enabled: true,
+            roles: [auth.AclRole {
+                name: "editor",
+                tables: [
+                    auth.TableGrant { table: "notes", ops: [.Select, .Insert, .Update, .Delete] },
+                    auth.TableGrant { table: "tenant_t", ops: [.Select, .Update, .Delete] },
+                    auth.TableGrant { table: "masked_t", ops: [.Select, .Update, .Delete], masks: [auth.ColumnMask { column: "email", mask: .EmailDomain }] },
+                ],
+            }],
+            bindings: [auth.RoleBinding { role: "editor", provider: "oidc:corp", group: "editors" }],
+            tenant_policies: [auth.TenantPolicy { table: "tenant_t", column: "tenant_id" }],
+        }
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).with_acl(policy)
+        defer lake.close()
+
+        // Without SCOPE_MUTATE, INSERT into notes is Forbidden even though role grants Insert.
+        lake.bind_caller(.Some(acl_ctx("alice", "acme", ["editors"], [auth.SCOPE_EXECUTE.clone()])))
+        assert (try run_text(mut lake, pool, "insert into notes values (1, 'hi')")) is .Err(.Forbidden { .. })
+
+        // With SCOPE_MUTATE, INSERT/UPDATE/DELETE succeed on unmasked, non-tenant table notes.
+        let writer: auth.SecurityContext = acl_ctx("alice", "acme", ["editors"], [auth.SCOPE_EXECUTE.clone(), auth.SCOPE_MUTATE.clone()])
+        lake.bind_caller(.Some(writer.clone()))
+        let _ = run_text(mut lake, pool, "insert into notes values (1, 'hi')")?
+        let _ = run_text(mut lake, pool, "update notes set body = 'bye' where id = 1")?
+        assert run_text(mut lake, pool, "select body from notes")? == ["bye"]
+        let _ = run_text(mut lake, pool, "delete from notes where id = 1")?
+        assert run_text(mut lake, pool, "select count(*) from notes")? == ["0"]
+
+        // Non-admin UPDATE/DELETE on masked or tenant-isolated table MUST fail closed with Forbidden!
+        assert (try run_text(mut lake, pool, "update masked_t set email = 'x' where id = 1")) is .Err(.Forbidden { .. })
+        assert (try run_text(mut lake, pool, "delete from tenant_t where id = 1")) is .Err(.Forbidden { .. })
+        assert (try run_text(mut lake, pool, "update tenant_t set tenant_id = 'acme' where id = 2")) is .Err(.Forbidden { .. })
+        // Non-admin DDL fails with Forbidden.
+        assert (try run_text(mut lake, pool, "drop table notes")) is .Err(.Forbidden { .. })
+
+        // Expired grant fails closed.
+        let expired: auth.SecurityContext = writer.clone()
+        expired.grant.expires_at = .Some(1)
+        lake.bind_caller(.Some(expired))
+        assert (try run_text(mut lake, pool, "select 1")) is .Err(.Forbidden { .. })
+
+        // clear_caller() removes stale principal so subsequent queries fail closed.
+        lake.clear_caller()
+        assert (try run_text(mut lake, pool, "select 1")) is .Err(.Forbidden { .. })
+    }
+}
+

@@ -118,6 +118,9 @@ priv fn open_catalog_calls(calls: Vec<sql.TableRef>, view: Vec<str>, text: str, 
         let .Some((_, depth)) = catalog_view(low) else { continue }
         let of: Vec<str> = []
         // Names, places and accounts of secrets are no business of a session that is locked in, as in DuckDB.
+        if depth == .Secrets && lake.acl.enabled && !(lake.caller is .Some(ctx) && lake.acl.is_admin(ctx)) {
+            fail .Forbidden { what: "permission denied: $low requires administrator privileges" }
+        }
         if depth == .Secrets && !lake.lockdown.external_access { fail located(text, at_error(at, "$low can't be read while enable_external_access is false")) }
         if depth == .Secrets && low == "which_secret" {
             let b: Binder = new_binder([], known)
@@ -414,16 +417,20 @@ priv fn described_all(move out: Vec<Relation>, names: Vec<Vec<str>>, mut lake: L
             if docs[i].len() > 0 { out[i].docs = docs_on(docs[i], [shown_word(c[0]) for c in out[i].columns]) }
             continue
         }
+        let acc_opt: Option<auth.TableAccess> = if lake.acl.enabled {
+            if lake.caller is .Some(ctx) { .Some(lake.acl.table_access(ctx, resolve_acl_path(lake, names[i]), .Select)) } else { .Some(auth.TableAccess {}) }
+        } else { .None }
+        let hide_size: bool = acc_opt is .Some(acc) && acc.tenant_column is .Some(_) && !(lake.caller is .Some(ctx) && lake.acl.is_admin(ctx))
         out[i].lookups = opened[next].table.lookups.clone()
         // A key that `CREATE UNIQUE INDEX` made is shown as an index.
         out[i].rules = [x.clone() for x in opened[next].table.rules if !out[i].lookups.any(|k: tabular.Lookup| -> bool { k.unique && k.name == x.name })]
-        out[i].fields = [f.clone() for f in opened[next].table.fields if !f.inside]
+        out[i].fields = [f.clone() for f in opened[next].table.fields if !f.inside && (acc_opt is .None || (acc_opt is .Some(acc) && acc.allows_column(f.name)))]
         out[i].columns = table_columns(opened[next].table, names[i], mut lake, pool)
         out[i].note = opened[next].table.comment.clone()
-        out[i].generated = opened[next].table.generated.clone()
-        let all: Vec<tabular.Field> = opened[next].table.fields.clone()
-        out[i].docs = placed_among(out[i].generated, all, [n for n in 0..all.len() if !all[n].inside], [f.doc.clone() for f in all if !f.inside], [.Some("") for _ in out[i].generated])
-        if opened[next].source is .Some(_) { out[i].size = .None } else if opened[next].table.snapshot is .Some(s) { out[i].size = s.rows } else { out[i].size = .Some(0) }
+        out[i].generated = [g.clone() for g in opened[next].table.generated if acc_opt is .None || (acc_opt is .Some(acc) && acc.allows_column(g.name))]
+        let all: Vec<tabular.Field> = out[i].fields.clone()
+        out[i].docs = placed_among(out[i].generated, all, [n for n in 0..all.len()], [f.doc.clone() for f in all], [.Some("") for _ in out[i].generated])
+        if opened[next].source is .Some(_) || hide_size { out[i].size = .None } else if opened[next].table.snapshot is .Some(s) { out[i].size = s.rows } else { out[i].size = .Some(0) }
     }
     out
 }

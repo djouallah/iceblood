@@ -217,6 +217,7 @@ pub fn AclPolicy.table_access(p: AclPolicy, ctx: SecurityContext, path: Vec<str>
     let all_cols: bool = false
     let cols: Vec<str> = []
     let raw_cols: Vec<str> = []
+    let whole_grant_masks: Vec<Vec<str>> = []
     let masks: Vec<(str, MaskKind)> = []
 
     for rname in role_names {
@@ -228,6 +229,7 @@ pub fn AclPolicy.table_access(p: AclPolicy, ctx: SecurityContext, path: Vec<str>
                 allowed = true
                 if g.columns.len() == 0 {
                     all_cols = true
+                    whole_grant_masks.push([std.text.lower(m.column) for m in g.masks])
                 } else {
                     for c in g.columns {
                         let lc: str = std.text.lower(c)
@@ -249,7 +251,8 @@ pub fn AclPolicy.table_access(p: AclPolicy, ctx: SecurityContext, path: Vec<str>
     // If another grant explicitly gave unmasked whole-table or raw column access, drop the mask for that column.
     let final_masks: Vec<(str, MaskKind)> = []
     for (col, mk) in masks {
-        if !raw_cols.contains(col) { final_masks.push((col.clone(), mk)) }
+        let unmasked_by_whole: bool = whole_grant_masks.any(|wm: Vec<str>| -> bool { !wm.contains(col) })
+        if !raw_cols.contains(col) && !unmasked_by_whole { final_masks.push((col.clone(), mk)) }
     }
     TableAccess { allowed: allowed, all_columns: all_cols, columns: cols, masks: final_masks, tenant_column: tenant_col }
 }

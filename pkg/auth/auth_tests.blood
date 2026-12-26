@@ -202,3 +202,315 @@ test "ACL policy roles, inheritance, column grants, masking, and tenant filters"
     // Write denied because neither scope nor role grants INSERT.
     assert !cfg.acl.table_access(ctx, ["prod", "sales", "orders"], .Insert).allowed
 }
+
+test "config validation fails closed on every unsafe invariant" {
+    let bad_configs: Vec<str> = [
+        // Malformed JSON
+        "{not json",
+        // Duplicate OIDC profile name
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://a.example\",\"audiences\":[\"x\"]},{\"name\":\"a\",\"issuer\":\"https://b.example\",\"audiences\":[\"x\"]}]}",
+        // Duplicate OIDC issuer
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://dup.example\",\"audiences\":[\"x\"]},{\"name\":\"b\",\"issuer\":\"https://dup.example\",\"audiences\":[\"x\"]}]}",
+        // Plain HTTP OIDC issuer without allow_http
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"http://idp.example\",\"audiences\":[\"x\"]}]}",
+        // Unsupported JWT algorithm (alg=none / HS256)
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"],\"algorithms\":[\"HS256\"]}]}",
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"],\"algorithms\":[\"none\"]}]}",
+        // API key containing a dot (must remain disjoint from JWT envelopes)
+        "{\"api_keys\":{\"bad.key\":{\"subject\":\"s\",\"scopes\":[\"query:execute\"]}}}",
+        // Permanent SCRAM user using reserved df_ prefix while temp_scram is enabled
+        "{\"users\":{\"df_static\":{\"password\":\"pass\"}},\"temp_scram\":{\"enabled\":true}}",
+        // Temp SCRAM TTL out of bounds (0 and > 600)
+        "{\"temp_scram\":{\"enabled\":true,\"ttl_seconds\":0}}",
+        "{\"temp_scram\":{\"enabled\":true,\"ttl_seconds\":601}}",
+        // Capability TTL out of bounds (0 and > 300) and missing keys
+        "{\"capability\":{\"issuer\":\"cap:1\",\"audience\":\"api\",\"ttl_seconds\":0}}",
+        "{\"capability\":{\"issuer\":\"cap:1\",\"audience\":\"api\",\"ttl_seconds\":301}}",
+        // Browser SSO missing capability signing config
+        "{\"oidc\":[{\"name\":\"a\",\"issuer\":\"https://idp.example\",\"audiences\":[\"x\"]}],\"browser_sso\":{\"profile\":\"a\",\"client_id\":\"c\",\"authorization_endpoint\":\"https://idp.example/auth\",\"token_endpoint\":\"https://idp.example/tok\",\"redirect_uri\":\"https://srv.example/auth/browser/callback\"}}",
+        // Invalid mTLS fingerprint length
+        "{\"mtls\":{\"sha256:abcd\":{\"subject\":\"svc\"}}}",
+        // Out-of-range SCRAM iterations
+        "{\"users\":{\"bob\":{\"password\":\"pass\",\"iterations\":100}}}",
+    ]
+    for raw in bad_configs {
+        assert (try parse_config(std.bytes.of_str(raw))).is_err()
+    }
+    // Capability issuer colliding with OIDC issuer fails validate_config.
+    let (cfg, _, _) = make_test_config()?
+    let dup: Config = cfg.clone()
+    if dup.capability is .Some(c) {
+        let collided: CapabilityConfig = c.clone()
+        collided.issuer = "https://idp.example.com"
+        dup.capability = .Some(collided)
+    }
+    assert (try validate_config(dup)).is_err()
+    // Browser SSO redirect_uri not ending in /auth/browser/callback fails validate_config.
+    let bad_redir: Config = cfg.clone()
+    if bad_redir.browser_sso is .Some(b) {
+        let nb: BrowserSsoConfig = b.clone()
+        nb.redirect_uri = "https://sql.example.com/callback"
+        bad_redir.browser_sso = .Some(nb)
+    }
+    assert (try validate_config(bad_redir)).is_err()
+}
+
+test "JWT and multi-provider OIDC reject forgery, alg downgrade, cross-issuer keys, and bad claims" {
+    let (cfg, idp_d, cap_d) = make_test_config()?
+    let (idp2_d, idp2_k) = test_key(13)?
+    cfg.oidc.push(OidcProfile {
+        name: "partner",
+        issuer: "https://partner.example.com",
+        audiences: ["iceblood"],
+        inline_jwks: [idp2_k],
+        algorithms: ["ES256"],
+        groups_claim: "groups",
+    })
+    let good_claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"nbf\":1000,\"exp\":2000}"
+    let good_tok: str = oauth.sign_es256("k7", "at+jwt", good_claims, idp_d)
+    assert (try authenticate_bearer(cfg, good_tok, [], 1500)).is_ok()
+
+    // alg=none unsigned token rejected.
+    let none_hdr: str = oauth.base64url_encode(std.bytes.of_str("{\"alg\":\"none\",\"typ\":\"JWT\"}"))
+    let pay_b64: str = oauth.base64url_encode(std.bytes.of_str(good_claims))
+    assert (try authenticate_bearer(cfg, "$none_hdr.$pay_b64.", [], 1500)).is_err()
+
+    // HS256 downgrade rejected.
+    let hs_hdr: str = oauth.base64url_encode(std.bytes.of_str("{\"alg\":\"HS256\",\"kid\":\"k7\",\"typ\":\"JWT\"}"))
+    assert (try authenticate_bearer(cfg, "$hs_hdr.$pay_b64.AAAA", [], 1500)).is_err()
+
+    // Tampered signature rejected.
+    let parts: Vec<str> = good_tok.split(".")
+    let flipped_sig: str = if parts[2].starts_with("A") { "B${parts[2][1..parts[2].len()]}" } else { "A${parts[2][1..parts[2].len()]}" }
+    assert (try authenticate_bearer(cfg, "${parts[0]}.${parts[1]}.$flipped_sig", [], 1500)).is_err()
+
+    // Tampered payload rejected.
+    let evil_pay: str = oauth.base64url_encode(std.bytes.of_str("{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"admin\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"nbf\":1000,\"exp\":2000}"))
+    assert (try authenticate_bearer(cfg, "${parts[0]}.$evil_pay.${parts[2]}", [], 1500)).is_err()
+
+    // Cross-issuer key substitution: partner's key signs a token claiming corp's issuer -> UnknownKey.
+    let cross_tok: str = oauth.sign_es256("k13", "at+jwt", good_claims, idp2_d)
+    assert (try authenticate_bearer(cfg, cross_tok, [], 1500)) is .Err(.UnknownKey { .. })
+
+    // Missing exp, future nbf (>60s), future iat (>60s), wrong aud, failed required_claims, invalid group name.
+    let bad_claim_sets: Vec<str> = [
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"iat\":1000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"nbf\":1600,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"iat\":1600,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"wrong-aud\",\"sub\":\"u1\",\"email_verified\":true,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":false,\"exp\":2000}",
+        "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"email_verified\":true,\"groups\":[\"bad\\ngroup\"],\"exp\":2000}",
+    ]
+    for bc in bad_claim_sets {
+        let bt: str = oauth.sign_es256("k7", "at+jwt", bc, idp_d)
+        assert (try authenticate_bearer(cfg, bt, [], 1500)).is_err()
+    }
+
+    // Verifier-only capability config verifies capabilities with frozen scopes but cannot mint new ones.
+    let .Some(cap_cfg) = cfg.capability else { assert false; return }
+    let src_ctx: SecurityContext = authenticate_bearer(cfg, good_tok, [], 1500)?
+    let minted: MintedCapability = mint_capability(cap_cfg, src_ctx, "jti-frozen", 1500)?
+    let vo_cfg: Config = cfg.clone()
+    vo_cfg.rules = [] // Policy rules cleared after minting -> capability scopes remain frozen!
+    let vo_cap: CapabilityConfig = cap_cfg.clone()
+    vo_cap.signing_d = .None
+    vo_cfg.capability = .Some(vo_cap.clone())
+    let verified_cap: SecurityContext = authenticate_bearer(vo_cfg, minted.access_token, [], 1510)?
+    assert verified_cap.can_read() && verified_cap.principal.auth_method == .Capability
+    assert (try mint_capability(vo_cap, src_ctx, "jti-vo", 1510)) is .Err(.Forbidden { .. })
+    let _ = cap_d
+}
+
+test "SCRAM-SHA-256 rejects unknown users, wrong proofs, nonce tampering, and channel binding" {
+    let (cfg, _, _) = make_test_config()?
+    let secret: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let temp: TempScramStore = TempScramStore.new(cfg.temp_scram)
+
+    // Unknown user gets synthetic verifier and scram_finish MUST fail even with a proof computed from it.
+    let (sv, uopt, synth) = lookup_scram_user(cfg, mut temp, secret, "ghost_user", 1000)
+    assert synth && uopt is .None
+    let (sch, sfirst) = scram_start("n,,n=ghost_user,r=cnonce123456", [1u8, 2, 3, 4, 5, 6, 7, 8], sv, synth)?
+    let fake_proof: str = std.enc.base64_str([0u8; 32], .Standard)
+    assert (try scram_finish(sch, "c=biws,r=${sch.full_nonce},p=$fake_proof")).is_err()
+    let _ = sfirst
+
+    // Known user: wrong password proof, tampered nonce, channel binding, malformed GS2 header, empty client nonce.
+    let (v, _, real_synth) = lookup_scram_user(cfg, mut temp, secret, "alice", 1000)
+    assert !real_synth
+    assert (try scram_start("p=tls-unique,,n=alice,r=cnonce123456", [1u8; 8], v, false)).is_err()
+    assert (try scram_start("badheader,n=alice,r=cnonce123456", [1u8; 8], v, false)).is_err()
+    assert (try scram_start("n,,n=alice,r=", [1u8; 8], v, false)).is_err()
+    let (ch, sf) = scram_start("n,,n=alice,r=cnonce123456", [2u8; 8], v, false)?
+    // Compute proof with wrong password
+    let bad_salted: [u8; 32] = pbkdf2_sha256("wrongpw", v.salt, v.iterations)
+    let bad_ckey: [u8; 32] = std.crypto.hmac_sha256(bad_salted, "Client Key")
+    let bad_skey: [u8; 32] = std.crypto.sha256(bad_ckey)
+    let wp: str = "c=biws,r=${ch.full_nonce}"
+    let csig: [u8; 32] = std.crypto.hmac_sha256(bad_skey, "${ch.client_first_bare},$sf,$wp")
+    let bad_proof: [u8; 32] = [0; 32]
+    for i in 0..32 { bad_proof[i] = bad_ckey[i] ^ csig[i] }
+    assert (try scram_finish(ch, "$wp,p=${std.enc.base64_str(bad_proof, .Standard)}")).is_err()
+    // Nonce mismatch in client-final
+    assert (try scram_finish(ch, "c=biws,r=tamperednonce,p=${std.enc.base64_str(bad_proof, .Standard)}")).is_err()
+}
+
+test "OAUTHBEARER rejects malformed SASL, authzid mismatch, mcp_only, expired, and missing scope" {
+    let (cfg, idp_d, _) = make_test_config()?
+    let claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"oid\":\"oid-1\",\"email\":\"a@acme.test\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"exp\":2000}"
+    let tok: str = oauth.sign_es256("k7", "at+jwt", claims, idp_d)
+
+    // Malformed SASL initial responses.
+    assert (try authenticate_oauthbearer(cfg, "oid-1", "not-sasl", SCOPE_EXECUTE, [], 1500)).is_err()
+    assert (try authenticate_oauthbearer(cfg, "oid-1", "n,,\u{01}auth=Basic abc\u{01}\u{01}", SCOPE_EXECUTE, [], 1500)).is_err()
+    // authzid mismatch with startup_user.
+    assert (try authenticate_oauthbearer(cfg, "oid-1", "n,a=someone_else,\u{01}auth=Bearer $tok\u{01}\u{01}", SCOPE_EXECUTE, [], 1500)).is_err()
+    // Missing required write scope -> Forbidden.
+    assert (try authenticate_oauthbearer(cfg, "oid-1", "n,,\u{01}auth=Bearer $tok\u{01}\u{01}", SCOPE_MUTATE, [], 1500)) is .Err(.Forbidden { .. })
+    // Expired token -> Unauthenticated.
+    assert (try authenticate_oauthbearer(cfg, "oid-1", "n,,\u{01}auth=Bearer $tok\u{01}\u{01}", SCOPE_EXECUTE, [], 2000)) is .Err(.Unauthenticated { .. })
+    // mcp_only profile refused on PgWire -> Forbidden.
+    let mcp_cfg: Config = cfg.clone()
+    mcp_cfg.oidc[0].mcp_only = true
+    assert (try authenticate_oauthbearer(mcp_cfg, "oid-1", "n,,\u{01}auth=Bearer $tok\u{01}\u{01}", SCOPE_EXECUTE, [], 1500)) is .Err(.Forbidden { .. })
+}
+
+test "LoginLimiter buckets IPv6 /64, caps private backoff at 30s, and resets on success" {
+    let lim: LoginLimiter = LoginLimiter.new()
+    // Two IPv6 addresses in the same /64 share one bucket; a different /64 is unaffected.
+    for _ in 0..6 { lim.record_failure("alice", "[2001:db8:abcd:1::1]:5432", 1000) }
+    assert lim.check("alice", "[2001:db8:abcd:1::ff]:5432", 1000) is .Some(_)
+    assert lim.check("alice", "[2001:db8:abcd:2::1]:5432", 1000) is .None
+    // Success clears throttle immediately.
+    lim.record_success("alice", "[2001:db8:abcd:1::ff]:5432")
+    assert lim.check("alice", "[2001:db8:abcd:1::1]:5432", 1000) is .None
+
+    // Private/loopback backoff caps at <= 30s even after 15 failures; public exceeds 30s.
+    for _ in 0..15 {
+        lim.record_failure("bob", "127.0.0.1:1234", 2000)
+        lim.record_failure("bob", "198.51.100.7:1234", 2000)
+    }
+    let priv_wait: u64 = lim.check("bob", "127.0.0.1:9999", 2000) ?? 0
+    let pub_wait: u64 = lim.check("bob", "198.51.100.7:9999", 2000) ?? 0
+    assert priv_wait > 0 && priv_wait <= 30
+    assert pub_wait > 30
+    // After backoff window elapses, check returns None.
+    assert lim.check("bob", "127.0.0.1:9999", 2000 + priv_wait.to_i64()) is .None
+}
+
+test "Browser SSO rejects PKCE mismatch, confirmation brute-force lockout, expiry, and peer floods" {
+    let (cfg, _, _) = make_test_config()?
+    let .Some(bcfg) = cfg.browser_sso else { assert false; return }
+    let broker: BrowserBroker = BrowserBroker.new()
+    let v1: str = "verifier_one_0123456789abcdefghijklmnopqrstuvwxyz"
+    let c1: str = pkce_s256(v1)
+    let _ = broker.start(bcfg, c1, "198.51.100.5:1111", 0, BrowserStartEntropy { login_id: "l1", state: "s1", nonce: "n1", provider_verifier: "pv1_0123456789012345678901234567890123456789" }, 1000)?
+
+    // Wrong PKCE verifier rejected while pending.
+    assert broker.poll_or_renew("l1", "wrong_verifier_0123456789abcdefghijklmnopqrstuvwxyz", "", 1005) is .Denied { status: 401, .. }
+
+    // Complete callback, then brute-force confirmation code 3 times -> session discarded!
+    let cons: ConsumedCallback = broker.consume_callback("s1", 1010) ?? { assert false; return }
+    let real_code: str = broker.finish_callback(cons, "id-tok", 5000, [1u8, 2, 3, 4, 5], 1010)
+    // Wrong PKCE verifier rejected after callback too.
+    assert broker.poll_or_renew("l1", "wrong_verifier_0123456789abcdefghijklmnopqrstuvwxyz", real_code, 1011) is .Denied { status: 401, .. }
+    // Missing confirmation code before first redemption -> 400.
+    assert broker.poll_or_renew("l1", v1, "", 1011) is .Denied { status: 400, .. }
+    // 3 wrong codes discard the session so even the real code afterward gets 404.
+    for _ in 0..3 { assert broker.poll_or_renew("l1", v1, "0000-0000", 1012) is .Denied { status: 401, .. } }
+    assert broker.poll_or_renew("l1", v1, real_code, 1013) is .Denied { status: 404, .. }
+
+    // Expired pending state cannot be consumed.
+    let _ = broker.start(bcfg, c1, "198.51.100.6:1111", 0, BrowserStartEntropy { login_id: "l_exp", state: "s_exp", nonce: "n_exp", provider_verifier: "pv2_0123456789012345678901234567890123456789" }, 2000)?
+    assert broker.consume_callback("s_exp", 5000) is .None
+
+    // Per-peer pending flood limit returns Throttled.
+    let throttled: bool = false
+    for k in 0..20u64 {
+        let r: Result<BrowserStarted, Error> = try broker.start(bcfg, c1, "198.51.100.99:1234", 0, BrowserStartEntropy { login_id: "fl_$k", state: "fs_$k", nonce: "fn_$k", provider_verifier: "pv_flood_012345678901234567890123456789012345" }, 6000)
+        if r is .Err(.Throttled { .. }) { throttled = true; break }
+    }
+    assert throttled
+}
+
+test "ACL policy handles cyclic role inheritance, whole-table mask overrides, wildcards, active_role, and admin scope" {
+    let policy = AclPolicy {
+        enabled: true,
+        admins: ["oidc~corp~boss"],
+        roles: [
+            AclRole {
+                name: "cycle_a",
+                inherits: ["cycle_b"],
+                catalogs: ["prod"],
+                schemas: ["sales"],
+                tables: [TableGrant {
+                    table: "prod.sales.*",
+                    ops: [.Select],
+                    columns: ["id", "email"],
+                    masks: [ColumnMask { column: "email", mask: .EmailDomain }],
+                }],
+            },
+            AclRole {
+                name: "cycle_b",
+                inherits: ["cycle_a"],
+                tables: [TableGrant {
+                    table: "orders",
+                    ops: [.Select],
+                    columns: ["total"],
+                }],
+            },
+            AclRole {
+                name: "raw_reader",
+                tables: [TableGrant {
+                    table: "prod.sales.orders",
+                    ops: [.Select],
+                    columns: [],
+                    masks: [],
+                }],
+            },
+        ],
+        bindings: [
+            RoleBinding { role: "cycle_a", provider: "oidc:corp", group: "g_cycle" },
+            RoleBinding { role: "raw_reader", provider: "oidc:corp", group: "g_raw" },
+        ],
+    }
+
+    // Cyclic inheritance terminates and unions grants; wildcard matches sales.orders but not hr.payroll.
+    let u_cycle = SecurityContext {
+        principal: Principal { id: "oidc~corp~u1", subject: "u1", provider_id: "oidc:corp", kind: .Human, groups: ["g_cycle"], auth_method: .OidcToken },
+        grant: ExecutionGrant { scopes: [SCOPE_EXECUTE.clone()] },
+        binding_id: "b1",
+    }
+    let acc1: TableAccess = policy.table_access(u_cycle, ["prod", "sales", "orders"], .Select)
+    assert acc1.allowed && acc1.allows_column("id") && acc1.allows_column("email") && acc1.allows_column("total")
+    assert acc1.mask_for("email") == .Some(.EmailDomain)
+    assert !policy.table_access(u_cycle, ["prod", "hr", "payroll"], .Select).allowed
+
+    // Holding raw_reader (whole-table unmasked) overrides cycle_a's email mask.
+    let u_both: SecurityContext = u_cycle.clone()
+    u_both.principal.groups = ["g_cycle", "g_raw"]
+    let acc_both: TableAccess = policy.table_access(u_both, ["prod", "sales", "orders"], .Select)
+    assert acc_both.allowed && acc_both.all_columns && acc_both.mask_for("email") is .None
+
+    // active_role narrows to a held role, and unheld active_role yields zero access.
+    let u_narrow: SecurityContext = u_both.clone()
+    u_narrow.active_role = "cycle_a"
+    let acc_narrow: TableAccess = policy.table_access(u_narrow, ["prod", "sales", "orders"], .Select)
+    assert acc_narrow.allowed && !acc_narrow.all_columns && acc_narrow.mask_for("email") == .Some(.EmailDomain)
+    let u_bogus_role: SecurityContext = u_both.clone()
+    u_bogus_role.active_role = "nonexistent"
+    assert !policy.table_access(u_bogus_role, ["prod", "sales", "orders"], .Select).allowed
+
+    // Bearer admin WITHOUT query:admin scope does NOT bypass ACLs; WITH query:admin scope DOES.
+    let boss_no_scope = SecurityContext {
+        principal: Principal { id: "oidc~corp~boss", subject: "boss", provider_id: "oidc:corp", kind: .Human, auth_method: .OidcToken },
+        grant: ExecutionGrant { scopes: [SCOPE_EXECUTE.clone()] },
+        binding_id: "bb",
+    }
+    assert !policy.is_admin(boss_no_scope)
+    assert !policy.table_access(boss_no_scope, ["prod", "hr", "payroll"], .Select).allowed
+    let boss_admin: SecurityContext = boss_no_scope.clone()
+    boss_admin.grant.scopes = [SCOPE_EXECUTE.clone(), SCOPE_ADMIN.clone()]
+    assert policy.is_admin(boss_admin)
+    assert policy.table_access(boss_admin, ["prod", "hr", "payroll"], .Select).allowed
+}
+

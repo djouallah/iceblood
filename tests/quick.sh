@@ -31,6 +31,7 @@ logic/selftest.py
 notebook/check.py
 mcp/check.py
 mcp/oauth.py
+server/auth.py
 mcp/hostile.py 1 12 6
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15

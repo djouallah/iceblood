@@ -133,8 +133,13 @@ pub fn Config.has_bearer_profile(c: Config) -> bool {
 
 /// Parses an `--auth-config` JSON document and validates all startup invariants.
 pub fn parse_config(json: [u8]) -> Config fails { ConfigError } {
-    let c: std.json.Cursor = std.json.Cursor.new(json)
-    let _ = c.kind() catch { _ => fail ConfigError { what: "auth config is not valid JSON" } }
+    let trimmed: str = std.text.from_utf8_lossy(json).trim()
+    let trimmed_bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    let c: std.json.Cursor = std.json.Cursor.new(trimmed_bytes)
+    let k: std.json.Kind = c.kind() catch { _ => fail ConfigError { what: "auth config is not valid JSON" } }
+    if !(k is .Object) { fail ConfigError { what: "auth config root must be a JSON object" } }
+    let root: [u8] = c.raw() catch { _ => fail ConfigError { what: "auth config is not valid JSON" } }
+    if root.len() != trimmed_bytes.len() { fail ConfigError { what: "auth config has trailing content after root JSON object" } }
     let cfg = Config {}
     if (try c.get_field("oidc")) is .Ok(.Some(arr)) { cfg.oidc = parse_oidc_list(arr)? }
     if (try c.get_field("api_keys")) is .Ok(.Some(obj)) { cfg.api_keys = parse_api_keys(obj)? }

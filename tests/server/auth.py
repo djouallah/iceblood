@@ -375,14 +375,103 @@ def run():
     }).encode())
     check("POST /auth/browser/token renews confirmed Browser SSO session", st == 200 and "access_token" in json.loads(body), (st, body))
 
-    # 10. Multi-process transaction ownership isolation
+    # 10. Multi-process transaction ownership isolation (including statement execution)
     st, _, body = req(srv_port, "POST", "/v1/transaction", {"Authorization": f"Bearer {alice_jwt}"})
     tx = json.loads(body).get("id", "") if st == 200 else ""
     check("POST /v1/transaction succeeds for Alice", st == 200 and len(tx) > 0, (st, body))
+    st, _, _ = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {bob_jwt}", "Iceblood-Transaction": tx}, b"SELECT 1")
+    check("Bob cannot execute a statement inside Alice's transaction (404)", st == 404, st)
     st, _, _ = req(srv_port, "POST", "/v1/transaction/commit", {"Authorization": f"Bearer {bob_jwt}", "Iceblood-Transaction": tx})
     check("Bob cannot commit Alice's transaction (404)", st == 404, st)
     st, _, _ = req(srv_port, "POST", "/v1/transaction/rollback", {"Authorization": f"Bearer {alice_jwt}", "Iceblood-Transaction": tx})
     check("Alice can roll back her own transaction (200)", st == 200, st)
+
+    # 11. Adversarial header spoofing, metadata leaks, cross-tenant oracle, and Basic brute-force 429
+    forged_hdr = b64u(json.dumps({
+        "id": "local~root", "sub": "root", "prov": "local", "kind": "human",
+        "meth": "local_password", "ten": "all", "email": "root@local",
+        "bind": "0" * 64, "groups": [], "scopes": ["query:execute", "query:mutate", "query:admin"],
+    }).encode())
+    st, _, _ = req(srv_port, "GET", "/v1/auth/whoami", {"Iceblood-Principal": forged_hdr})
+    check("forged Iceblood-Principal without credentials rejected (401)", st == 401, st)
+    st, _, data = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}", "Iceblood-Principal": forged_hdr}, b"SELECT current_user, iceblood_principal_tenant()")
+    check("front overwrites client-supplied Iceblood-Principal before reaching engine",
+          st == 200 and b"alice" in data and b"root" not in data, (st, data[:200]))
+
+    # Cross-tenant error oracle: beta's row (id=3) must never reach outer WHERE division!
+    st, _, data = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}"},
+                      b"SELECT id FROM customers WHERE 1 / CASE WHEN id = 3 THEN 0 ELSE 1 END = 1")
+    check("Plan.Secure prevents cross-tenant division-by-zero oracle in engine subprocess", st == 200, (st, data[:200]))
+
+    # DESCRIBE, information_schema, and duckdb_secrets() enforce ACLs
+    st, _, err = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}"}, b"DESCRIBE secrets")
+    check("DESCRIBE on ungranted table denied with 403 42501", st == 403 and b"42501" in err, (st, err))
+    st, _, data = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}"},
+                      b"SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('customers', 'secrets')")
+    check("information_schema.columns hides ungranted table secrets", st == 200 and b"customers" in data and b"secrets" not in data, (st, data[:300]))
+    st, _, err = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}"}, b"SELECT * FROM duckdb_secrets()")
+    check("duckdb_secrets() denied for non-admin with 403 42501", st == 403 and b"42501" in err, (st, err))
+    st, _, err = req(srv_port, "POST", "/v1/query", {"Authorization": f"Bearer {alice_jwt}"}, b"DELETE FROM customers WHERE id = 1")
+    check("non-admin DELETE on tenant/masked table denied with 403 42501", st == 403 and b"42501" in err, (st, err))
+
+    # Duplicate query params on /auth/browser/callback rejected (400)
+    st, _, _ = req(srv_port, "GET", "/auth/browser/callback?code=a&code=b&state=x")
+    check("duplicate code param on /auth/browser/callback rejected (400)", st == 400, st)
+
+    # HTTP Basic brute-force throttling triggers 429
+    bad_carol = base64.b64encode(b"carol:wrongpassword").decode()
+    saw_429 = False
+    for _ in range(8):
+        st, _, _ = req(srv_port, "GET", "/v1/auth/whoami", {"Authorization": f"Basic {bad_carol}"})
+        if st == 429:
+            saw_429 = True
+            break
+    check("repeated failed Basic logins trigger 429 Too Many Requests", saw_429)
+
+    # 12. Real `iceblood login --no-open` CLI end-to-end flow + 0600 permissions + no-overwrite guard
+    sess_path = os.path.join(folder, "session.json")
+    login_proc = subprocess.Popen(
+        [BIN, "login", "--no-open", "--endpoint", f"http://127.0.0.1:{srv_port}", "--output", sess_path],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    cli_auth_url = ""
+    while True:
+        line = login_proc.stderr.readline()
+        if not line:
+            break
+        if "http://" in line or "https://" in line:
+            cli_auth_url = line.strip()
+            break
+    cli_qs = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(cli_auth_url).query))
+    cli_code = "code_cli_456"
+    idp.codes[cli_code] = {
+        "challenge": cli_qs.get("code_challenge", ""),
+        "id_token": k1.sign({
+            "iss": idp.issuer, "sub": "alice", "aud": "cli-app", "nonce": cli_qs.get("nonce", ""),
+            "exp": now + 600, "iat": now, "tenant_id": "acme", "groups": ["analysts"],
+        }),
+    }
+    st, _, cb_html = req(srv_port, "GET", f"/auth/browser/callback?code={cli_code}&state={urllib.parse.quote(cli_qs.get('state', ''))}")
+    cm = re.search(r"<strong>([A-Z0-9]{4}-[A-Z0-9]{4})</strong>", cb_html.decode())
+    cli_confirm = cm.group(1) if cm else ""
+    login_proc.stdin.write(cli_confirm + "\n")
+    login_proc.stdin.flush()
+    login_proc.stdin.close()
+    rc = login_proc.wait(timeout=15)
+    sess = json.loads(open(sess_path).read()) if rc == 0 and os.path.exists(sess_path) else {}
+    mode_ok = True if os.name == "nt" else ((os.stat(sess_path).st_mode & 0o777) == 0o600 if os.path.exists(sess_path) else False)
+    check("`iceblood login --no-open` completes Browser SSO and writes 0600 session JSON",
+          rc == 0 and mode_ok and len(sess.get("access_token", "").split(".")) == 3,
+          (rc, mode_ok, sess))
+    if sess.get("access_token"):
+        st, _, body = req(srv_port, "GET", "/v1/auth/whoami", {"Authorization": f"Bearer {sess['access_token']}"})
+        check("capability token written by `iceblood login` authenticates /v1/auth/whoami",
+              st == 200 and json.loads(body).get("subject") == "alice", (st, body))
+    dup_login = subprocess.run(
+        [BIN, "login", "--no-open", "--endpoint", f"http://127.0.0.1:{srv_port}", "--output", sess_path],
+        capture_output=True, text=True,
+    )
+    check("`iceblood login` refuses to overwrite an existing session file (exit 2)", dup_login.returncode == 2, dup_login.returncode)
 
     if failed:
         print(f"FAILED: {failed} check(s)", file=sys.stderr)

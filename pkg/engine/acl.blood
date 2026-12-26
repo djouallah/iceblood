@@ -44,9 +44,12 @@ priv fn check_statement_acl(lake: Lake, s: sql.Statement, now_sec: i64) fails { 
     if !is_write && !ctx.can_read() { fail .Forbidden { what: "permission denied: missing read scope (${auth.SCOPE_EXECUTE})" } }
 
     if !lake.acl.enabled || lake.acl.is_admin(ctx) { return }
-    // Under ACL enforcement, non-admins may only run SELECT/EXPLAIN/DESCRIBE/SHOW/DML on granted tables.
+    // Under ACL enforcement, non-admins may only run SELECT/EXPLAIN/DESCRIBE/SUMMARIZE/SHOW/DML on granted tables.
     match s {
-        .Query { .. } | .Explain { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases => {}
+        .Query { .. } | .Explain { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases => {}
+        .Begin { .. } | .Commit | .Rollback => {
+            if !ctx.can_transact() { fail .Forbidden { what: "permission denied: missing transaction scope (${auth.SCOPE_TRANSACTION})" } }
+        }
         .Insert { name, .. } => check_write_table_acl(lake, ctx, name, .Insert, false)?
         .Update { name, .. } => check_write_table_acl(lake, ctx, name, .Update, true)?
         .Delete { name, .. } => check_write_table_acl(lake, ctx, name, .Delete, true)?
@@ -67,13 +70,14 @@ priv fn statement_mutates(s: sql.Statement) -> bool {
     }
 }
 
-priv fn check_write_table_acl(lake: Lake, ctx: auth.SecurityContext, name: Vec<str>, op: auth.TableOp, block_masked: bool) fails { Error } {
+priv fn check_write_table_acl(lake: Lake, ctx: auth.SecurityContext, name: Vec<str>, op: auth.TableOp, block_restricted: bool) fails { Error } {
     let resolved: Vec<str> = resolve_acl_path(lake, name)
     let acc: auth.TableAccess = lake.acl.table_access(ctx, resolved, op)
     if !acc.allowed { fail .Forbidden { what: "permission denied for table" } }
-    if block_masked {
+    if block_restricted {
         let sel: auth.TableAccess = lake.acl.table_access(ctx, resolved, .Select)
         if sel.masks.len() > 0 { fail .Forbidden { what: "permission denied: cannot modify a table with masked columns" } }
+        if sel.tenant_column is .Some(_) { fail .Forbidden { what: "permission denied: cannot modify a tenant-isolated table without administrator privileges" } }
     }
 }
 
@@ -84,6 +88,12 @@ priv fn check_tables_acl(lake: Lake, tables: Vec<TableInfo>) fails { Error } {
     if !ctx.is_authenticated() { fail .Forbidden { what: "permission denied: authentication required" } }
     for t in tables {
         if t.held.len() > 0 || t.lent is .Some(_) { continue }
+        if t.view.len() > 0 {
+            if !lake.acl.is_admin(ctx) && catalog_view_at(t.path) is .Some(cv) && (cv is "duckdb_logs" | "duckdb_log_contexts") {
+                fail .Forbidden { what: "permission denied: $cv requires administrator privileges" }
+            }
+            continue
+        }
         let acc: auth.TableAccess = lake.acl.table_access(ctx, t.path, .Select)
         if !acc.allowed { fail .Forbidden { what: "permission denied for table ${path_text(t.path)}" } }
     }

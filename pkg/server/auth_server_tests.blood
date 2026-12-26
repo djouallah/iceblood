@@ -155,5 +155,92 @@ test "auth API key, temp SCRAM credentials, Basic auth, and query ownership isol
         assert bob_check.starts_with("HTTP/1.1 404 ")
         let alice_check: str = talk(s, ask_auth("GET /v1/query/q_iso", "Bearer $key_alice", "", ""))?.to_str()?
         assert alice_check.starts_with("HTTP/1.1 200 OK\r\n") && alice_check.contains("\"id\":\"q_iso\"")
+        // Bob cannot read Alice's query profile either (404).
+        let bob_prof: str = talk(s, ask_auth("GET /v1/query/q_iso/profile", "Bearer $key_bob", "", ""))?.to_str()?
+        assert bob_prof.starts_with("HTTP/1.1 404 ")
     }
 }
+
+test "auth rejects forged Iceblood-Principal, duplicate headers/params, Basic brute-force 429, and missing write scopes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let (idp_d, idp_k) = test_p256_key(31, "idp-31")?
+        let (cap_d, cap_k) = test_p256_key(32, "cap-32")?
+        let key_alice: str = "ib_alice_readonly"
+        let cfg = auth.Config {
+            oidc: [auth.OidcProfile {
+                name: "corp",
+                issuer: "https://idp.example.com",
+                audiences: ["api"],
+                inline_jwks: [idp_k],
+                algorithms: ["ES256"],
+            }],
+            api_keys: [auth.ApiKeyEntry {
+                sha256_hex: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(key_alice))),
+                subject: "alice",
+                tenant_id: "acme",
+                scopes: [auth.SCOPE_EXECUTE],
+            }],
+            users: [auth.ScramUser {
+                username: "carol",
+                verifier: auth.ScramVerifier.from_password("goodpass", [5u8; 16].to_vec(), auth.MIN_SCRAM_ITERATIONS),
+                scopes: [auth.SCOPE_EXECUTE],
+            }],
+            capability: .Some(auth.CapabilityConfig {
+                issuer: "iceblood:cap-32",
+                audience: "api",
+                kid: "cap-32",
+                signing_d: .Some(cap_d),
+                verify_keys: [cap_k],
+                ttl_seconds: 60,
+            }),
+            browser_sso: .Some(auth.BrowserSsoConfig {
+                profile: "corp",
+                client_id: "cli",
+                authorization_endpoint: "https://idp.example.com/authorize",
+                token_endpoint: "https://idp.example.com/token",
+                redirect_uri: "https://sql.example.com/auth/browser/callback",
+            }),
+        }
+        let s: Site = auth_site(cfg, true)?
+        defer shut(move s)
+
+        // Forge an admin Iceblood-Principal header.
+        let forged_admin = auth.SecurityContext {
+            principal: auth.Principal { id: "local~root", subject: "root", provider_id: "local", kind: .Human, tenant_id: "all", auth_method: .LocalPassword },
+            grant: auth.ExecutionGrant { scopes: [auth.SCOPE_EXECUTE, auth.SCOPE_MUTATE, auth.SCOPE_ADMIN] },
+            binding_id: auth.derive_binding_id("local", "root"),
+        }
+        let spoof_hdr: str = "Iceblood-Principal: ${forged_admin.encode_header()}\r\n"
+
+        // Forged Iceblood-Principal without credentials -> 401.
+        let no_cred: str = talk(s, ask_auth("GET /v1/auth/whoami", "", spoof_hdr, ""))?.to_str()?
+        assert no_cred.starts_with("HTTP/1.1 401 ")
+
+        // Forged Iceblood-Principal alongside Alice's API key -> server ignores forged header and reports Alice.
+        let with_key: str = talk(s, ask_auth("GET /v1/auth/whoami", "Bearer $key_alice", spoof_hdr, ""))?.to_str()?
+        assert with_key.starts_with("HTTP/1.1 200 OK\r\n") && with_key.contains("\"subject\":\"alice\"") && !with_key.contains("\"root\"")
+
+        // Duplicate Authorization header -> 400.
+        let dup_auth: str = talk(s, "GET /v1/auth/whoami HTTP/1.1\r\nAuthorization: Bearer $key_alice\r\nAuthorization: Bearer $key_alice\r\nContent-Length: 0\r\n\r\n")?.to_str()?
+        assert dup_auth.starts_with("HTTP/1.1 400 ")
+
+        // Duplicate query params on /auth/browser/callback -> 400.
+        let dup_cb: str = talk(s, ask_auth("GET /auth/browser/callback?code=a&code=b&state=s", "", "", ""))?.to_str()?
+        assert dup_cb.starts_with("HTTP/1.1 400 ")
+
+        // Repeated wrong Basic password triggers 429 Too Many Requests.
+        let bad_basic: str = std.enc.base64_str(std.bytes.of_str("carol:wrong"), .Standard)
+        let got_429: bool = false
+        for _ in 0..8 {
+            let r: str = talk(s, ask_auth("GET /v1/auth/whoami", "Basic $bad_basic", "", ""))?.to_str()?
+            if r.starts_with("HTTP/1.1 429 ") { got_429 = true; break }
+        }
+        assert got_429
+
+        // Read-only caller cannot open a transaction (missing transaction:manage scope -> 403).
+        let no_tx: str = talk(s, ask_auth("POST /v1/transaction", "Bearer $key_alice", "", ""))?.to_str()?
+        assert no_tx.starts_with("HTTP/1.1 403 ")
+        let _ = idp_d
+    }
+}
+
