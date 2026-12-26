@@ -3,6 +3,7 @@ namespace scan
 @derive(Copy, Eq)
 priv enum Delivery { Batches, Totals, RejectValues }
 
+@derive(Copy)
 priv struct CheckTotals {
     priv rows: u64 = 0,
     priv sum: i64 = 0,
