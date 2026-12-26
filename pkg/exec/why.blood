@@ -109,7 +109,7 @@ priv fn why_of(t: TextCall) -> Why {
             .Distance => .Vector,
             .MapOf | .MapOfEntries | .VarOfPairs => .Keys,
             .RepeatList => .Large,
-            .Spread => .Range,
+            .Spread(_) => .Range,
             .StepOf => .Step,
             .Reshape => if t.v > 0 { .Length } else { .Cast },
             .VarOfJson => .Json,

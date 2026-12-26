@@ -190,7 +190,8 @@ pub fn Func.traits(f: Func) -> Traits {
         .Ln | .Exp | .Power => (true, true, .Call),
         .JoinTexts => (false, false, .Call),
         .MapOf | .MapOfEntries | .Reshape | .Distance | .VarOf | .VarOfJson | .VarOfPairs | .VarItem | .VarTo | .RepeatList => (true, true, .Call),
-        .StepOf | .Thinned | .Spread | .ShapeOfText | .ShapeOfBytes | .ShapeOfJson | .ShapeJson | .ShapeKind
+        .Spread(k) => (true, k.fails(), .Call),
+        .StepOf | .Thinned | .ShapeOfText | .ShapeOfBytes | .ShapeOfJson | .ShapeJson | .ShapeKind
         | .ShapePlace | .ShapeEdge | .ShapesMeet | .ShapesTouch | .ShapeHolds | .ShapesNear => (true, true, .Call),
         .Statistic(.Mean | .Bins | .ExactBins | .Widths) => (true, true, .Call),
         .Statistic(.Between | .OneOf | .Around | .Before | .Mode | .Mad | .Entropy | .Histogram | .Top | .Differing) => (true, false, .Call),
