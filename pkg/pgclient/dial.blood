@@ -184,6 +184,8 @@ priv fn why(e: tls.Error, host: str) -> str {
             .UnknownIssuer => "the certificate isn't from an authority that is trusted: name one with sslrootcert"
             .NameMismatch => "the certificate isn't for ${plain(host)}"
             .Expired => "the certificate has expired"
+            // libpq takes one that is in `sslrootcert` itself. The TLS library doesn't.
+            .CaAsLeaf => "the server uses the certificate of an authority as its own. Sign one for the server with it, and leave the authority's in sslrootcert"
             f => "the certificate was refused ($f)"
         }
         .Io { .. } | .Truncated { .. } => "the server closed the connection"
