@@ -164,11 +164,11 @@ Homebrew covers macOS on Apple Silicon and Linux. The [Python](docs/python.md) a
 
 ### Build from source
 
-Install [Blood](https://blood-lang.org) 0.0.19 (Linux requires Clang 16+), then build:
+Install [Blood](https://blood-lang.org) 0.0.24 (Linux requires Clang 16+), then build:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh --version 0.0.19
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
+sh install.sh --version 0.0.24
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood

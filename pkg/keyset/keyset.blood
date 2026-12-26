@@ -107,6 +107,9 @@ fn KeyExtent.join(mut x: KeyExtent, y: KeyExtent) {
 /// Whether it has no keys.
 pub fn KeySet.is_empty(s: KeySet) -> bool { s.extent.newest == std.i64.MIN }
 
+/// Whether membership needs only the bitmap.
+pub fn KeySet.is_plain(s: KeySet) -> bool { s.plain }
+
 pub fn KeySet.none() -> KeySet { KeySet { cols: [], high: [], extent: KeyExtent.none(0) } }
 
 /// The set of the keys in `given`, which workers gathered: of each key, its values, 0 for a null, then its null bits and its

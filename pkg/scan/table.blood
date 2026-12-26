@@ -1558,8 +1558,8 @@ priv fn read_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabul
 /// Applies the positions that scan found.
 priv fn place_positions(mut p: Plan, data: Vec<tabular.Entry>, deletes: Vec<tabular.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let k: u64 = 0
-    for d in deleted_sets(move got.parts, [e.rows for e in data]) {
-        let one: Deleted = move d
+    let sets: Vec<Deleted> = deleted_sets(move got.parts, [e.rows for e in data])
+    for one in move sets {
         // After a vector's positions, which are all there are for its file.
         if one.all && !p.files[k].vector { remember_dead(data[k], deletes, pool) }
         if one.any { p.files[k].deleted = move one.rows }

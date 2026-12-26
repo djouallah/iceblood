@@ -29,7 +29,7 @@ jobs:
       # What main last compiled, as CI saves it.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .blood
+          path: ${{ runner.temp }}/iceblood-store
           key: store-linux-x86_64-${{ steps.blood.outputs.version }}-${{ github.sha }}
           restore-keys: store-linux-x86_64-${{ steps.blood.outputs.version }}-
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -38,6 +38,8 @@ jobs:
           cache: pip
           cache-dependency-path: tests/requirements.txt
       - name: Build iceblood, and install DuckDB and PyIceberg
+        env:
+          BLOOD_DB: ${{ runner.temp }}/iceblood-store
         run: |
           pip install -q -r tests/requirements.txt &
           blood build iceblood.main --release -o "$RUNNER_TEMP/iceblood"
