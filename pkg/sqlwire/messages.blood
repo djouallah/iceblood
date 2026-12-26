@@ -31,5 +31,6 @@ pub struct Status {
     pub id: str,
     pub state: str,
     @std.Json(omit_empty: true) pub runs: Option<bool>,
+    @std.Json(omit_empty: true) pub stuck: Option<bool>,
     @std.Json(omit_empty: true) pub error: Option<Failure>,
 }
