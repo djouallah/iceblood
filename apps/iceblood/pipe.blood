@@ -32,6 +32,7 @@ priv fn answer_pipe(a: Args, out: Option<view otlp.Exporter>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { std.sys.IoError }
 {
+    std.sys.Process.ignore_sigpipe()
     let lake: engine.Lake = engine.Lake.start(a.start) catch { e => { greet(.Some(server.fault_of(e)))?; return 1 } }
     defer lake.close()
     lake.frame_stdout()
@@ -49,7 +50,13 @@ priv fn answer_pipe(a: Args, out: Option<view otlp.Exporter>) -> u8
         defer ear.join_ok()
         while next_ask(asks, pool) is .Some(w) {
             defer finish_request(stop, w.id)
-            answer(a, w, stop, mut lake, mut pool, out, mut watch)?
+            answer(a, w, stop, mut lake, mut pool, out, mut watch) catch { e => {
+                // A reader blocked on stdin cannot see task cancellation. The client can still hold its write end open.
+                let _ = lake.leave(pool)
+                lake.close()
+                std.sys.Process.exit(1)
+                fail e
+            } }
         }
     }
     let _ = lake.leave(pool)

@@ -28,6 +28,7 @@ priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { engine.Error, objstore.StoreError, std.sys.IoError }
 {
+    std.sys.Process.ignore_sigpipe()
     let lake: engine.Lake = engine.Lake.start(a.start)?
     defer lake.close()
     let pool: objstore.Pool = open_pool(a, lake.grants())?
@@ -53,25 +54,44 @@ priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
     scope {
         let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, blocks, stop) }
         defer ear.join_ok()
-        let hand: std.tasks.Task<(), std.tasks.NoError> = fork { send_blocks(blocks, asks, results, line) }
-        defer hand.join_ok()
-        while (try asks.recv()).ok() is .Some(ask) {
-            defer { if request_id(ask) is .Some(id) { finish_request(stop, id) } }
-            match ask {
-                .Run { id, text } => {
-                    let forget: bool = run_cell(a, id, text, stop, results, line, mut lake, mut pool, out, mut watch)?
-                    if forget { names.forget() }
-                }
-                .Stop { .. } => {}
-                .Look { path } => say(line, desk.look(path, mut lake, pool))?,
-                .Columns { path } => say(line, desk.columns(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                .Define { path } => say(line, desk.define(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                .Suggest { id, text, at } => say(line, names.suggest(id, text, at, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
-                .Forget { results: ids } => results.with(|mut d: desk.Desk| { d.forget(ids) }),
-                _ => about_result(a, ask, stop, results, line, mut lake, pool)?,
+        let lost = std.sync.WaitFlag.new()
+        let hand: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if (try send_blocks(blocks, asks, results, line)).is_err() {
+                lost.notify_all()
+                disconnected(stop)
+                asks.close()
             }
         }
+        let wrote: Result<(), std.sys.IoError> = try {
+            while (try asks.recv()).ok() is .Some(ask) {
+                if lost.is_set() { break }
+                defer { if request_id(ask) is .Some(id) { finish_request(stop, id) } }
+                match ask {
+                    .Run { id, text } => {
+                        let forget: bool = run_cell(a, id, text, stop, results, line, mut lake, mut pool, out, mut watch)?
+                        if forget { names.forget() }
+                    }
+                    .Stop { .. } => {}
+                    .Look { path } => say(line, desk.look(path, mut lake, pool))?,
+                    .Columns { path } => say(line, desk.columns(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
+                    .Define { path } => say(line, desk.define(path, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
+                    .Suggest { id, text, at } => say(line, names.suggest(id, text, at, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))?,
+                    .Forget { results: ids } => results.with(|mut d: desk.Desk| { d.forget(ids) }),
+                    _ => about_result(a, ask, stop, results, line, mut lake, pool)?,
+                }
+            }
+        }
+        blocks.close()
+        hand.join_ok()
+        if wrote.is_err() || lost.is_set() {
+            // The input reader can still be blocked when stdout is gone. Clean up before exiting this subprocess.
+            results.with(|mut d: desk.Desk| { d.close() })
+            let _ = lake.leave(pool)
+            lake.close()
+            std.sys.Process.exit(1)
+        }
     }
+    let _ = lake.leave(pool)
     0
 }
 
@@ -86,7 +106,7 @@ priv fn say_with(line: view std.sync.Mutex<()>, r: notebook.Reply, rows: std.byt
 }
 
 /// Sends the blocks that the window wants, also while a query runs. What only a query can open is left to who runs those.
-priv fn send_blocks(blocks: std.sync.Channel<notebook.Ask>, asks: std.sync.Channel<notebook.Ask>, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn send_blocks(blocks: std.sync.Channel<notebook.Ask>, asks: std.sync.Channel<notebook.Ask>, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let into: std.sync.Sink<notebook.Ask> = asks.sink()
     defer into.release()
     while (try blocks.recv()).ok() is .Some(first) {
@@ -98,9 +118,9 @@ priv fn send_blocks(blocks: std.sync.Channel<notebook.Ask>, asks: std.sync.Chann
             if spans.len() == 0 { break }
             let s: notebook.Span = spans[0]
             match results.with(|mut d: desk.Desk| -> desk.Got { d.block(s) }) {
-                .Rows { bytes } => { if (try say_with(line, .Rows { span: s, what: "" }, bytes)).is_err() { return } }
+                .Rows { bytes } => say_with(line, .Rows { span: s, what: "" }, bytes)?,
                 .Later => { let _ = into.send(notebook.Ask.Rows { spans: [s] }) }
-                .Failed { error } => { if (try say(line, .Rows { span: s, what: engine.reason(error) })).is_err() { return } }
+                .Failed { error } => say(line, .Rows { span: s, what: engine.reason(error) })?,
             }
             next = .Rows { spans: spans[1..spans.len()].to_vec() }
         }
@@ -149,7 +169,11 @@ priv fn attend(id: u64, stop: Interrupts, done: std.sync.WaitFlag, pool: objstor
         }
         if !(stop.changes.recv_timeout(REPORT_NS) is .Err(.Timeout)) { continue }
         let ppm: u64 = pool.progress.ppm() ?? 0
-        if line is .Some(l) && ppm != told { told = ppm; say(l, .Going { id: id, ppm: ppm }) ?? () }
+        if line is .Some(l) && ppm != told {
+            told = ppm
+            // The final reply reports the broken pipe to the main thread.
+            if (try say(l, .Going { id: id, ppm: ppm })).is_err() { pool.stop(); return }
+        }
     }
 }
 

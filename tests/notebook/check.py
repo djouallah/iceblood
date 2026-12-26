@@ -113,8 +113,29 @@ def large(e):
     assert e.hear("Rows")["what"]
 
 
+def no_reader(folder):
+    """Either the command loop or the block sender can lose the window first."""
+    for blocks in (False, True):
+        e = Engine(folder)
+        try:
+            if blocks:
+                result = e.run("select range from range(25000)")["result"]
+            e.p.stdout.close()
+            if blocks:
+                e.say("Rows", spans=[dict(result=result, view_id=0, row=0, column=0)])
+            else:
+                e.say("Run", id=1, text="select 1")
+            same(e.p.wait(10), 1)
+        finally:
+            e.p.stdin.close()
+            if e.p.poll() is None:
+                e.p.kill()
+                e.p.wait()
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder:
+        no_reader(folder)
         e = Engine(folder)
         assert "select" in e.ready["loud"]
         # A cell of several statements shows the last that has a result, and what it makes stays.

@@ -261,6 +261,18 @@ def check_attach():
         raises(iceblood.OperationalError, lambda: c.sql("SELECT * FROM lake.a.b"))
 
 
+def check_pipe_without_reader():
+    """A broken reply cannot wait for another command, even if stdin is still open."""
+    from iceblood.engine import Engine
+    engine = Engine(["--no-init"])
+    try:
+        engine._process.stdout.close()
+        engine.ask(1, "select 1")
+        assert engine._process.wait(timeout=10) == 1
+    finally:
+        engine.close()
+
+
 def check_queued_stops():
     """Both requests were sent before either stop. The second must not mask the first."""
     from iceblood.engine import Engine
