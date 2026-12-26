@@ -64,8 +64,14 @@ impl PlanVisitor for ObservedScans {
             let rest: Vec<exec.Ex> = []
             let t: view tabular.Table = v.tables[table].table
             let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, v.columns, mut rest)
-            for f in fields { if f != PLACE { v.out[table].ids.push(t.fields[f].id) } }
-            for (_, f) in extra { if f != PLACE { v.out[table].ids.push(t.fields[f].id) } }
+            for i in 0..fields.len() {
+                let f = fields[i]
+                if f != PLACE { let id: i32 = v.tables[table].table.fields[f].id; v.out[table].ids.push(id) }
+            }
+            for i in 0..extra.len() {
+                let f = extra[i].1
+                if f != PLACE { let id: i32 = v.tables[table].table.fields[f].id; v.out[table].ids.push(id) }
+            }
             v.out[table].specs.push(move d.spec)
         }
         visit_inputs(p, mut v)

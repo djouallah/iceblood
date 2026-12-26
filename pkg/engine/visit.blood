@@ -22,7 +22,7 @@ priv trait ExpressionVisitor {
 }
 
 priv fn visit_list<V: ExpressionVisitor>(es: Vec<exec.Ex>, mut v: V) -> bool {
-    for e in es { if v.expression(e) { return true } }
+    for i in 0..es.len() { if v.expression(es[i]) { return true } }
     false
 }
 
@@ -140,42 +140,42 @@ priv fn draws_in(p: Plan) -> bool {
 }
 
 priv fn visit_parts<V: PlanVisitor>(inner: Region, mut v: V) -> bool {
-    for q in inner.parts { if v.node(q) { return true } }
-    for h in inner.hung { if v.node(h.plan) { return true } }
+    for i in 0..inner.parts.len() { if v.node(inner.parts[i]) { return true } }
+    for i in 0..inner.hung.len() { if v.node(inner.hung[i].plan) { return true } }
     false
 }
 
 priv fn visit_aggregates<V: ExpressionVisitor>(agg: AggInfo, mut v: V) -> bool {
-    for (_, e) in agg.keys { if v.expression(e) { return true } }
-    for a in agg.aggs { if visit_list(a.arg, mut v) || visit_list(a.filter, mut v) { return true } }
+    for i in 0..agg.keys.len() { if v.expression(agg.keys[i].1) { return true } }
+    for i in 0..agg.aggs.len() { if visit_list(agg.aggs[i].arg, mut v) || visit_list(agg.aggs[i].filter, mut v) { return true } }
     false
 }
 
 priv fn visit_predicates<V: ExpressionVisitor>(inner: Region, mut v: V) -> bool {
     if visit_list(inner.all, mut v) { return true }
-    for h in inner.hung { if visit_list(h.join.on, mut v) { return true } }
-    for (_, e) in inner.made { if v.expression(e) { return true } }
+    for i in 0..inner.hung.len() { if visit_list(inner.hung[i].join.on, mut v) { return true } }
+    for i in 0..inner.made.len() { if v.expression(inner.made[i].1) { return true } }
     false
 }
 
 priv fn visit_match_tests<V: ExpressionVisitor>(spec: exec.Matching, mut v: V) -> bool {
-    for all in spec.tests { if visit_list(all, mut v) { return true } }
-    for all in spec.later { if visit_list(all, mut v) { return true } }
+    for i in 0..spec.tests.len() { if visit_list(spec.tests[i], mut v) { return true } }
+    for i in 0..spec.later.len() { if visit_list(spec.later[i], mut v) { return true } }
     false
 }
 
 priv fn visit_cycle<V: PlanVisitor>(cycle: Cycle, mut v: V) -> bool {
     if cycle.keyed is .Some(k) { if v.node(k.view().fold) || v.node(k.view().merge) { return true } }
-    for q in cycle.unseen { if v.node(q) { return true } }
+    for i in 0..cycle.unseen.len() { if v.node(cycle.unseen[i]) { return true } }
     false
 }
 
 priv fn visit_literals<V: ExpressionVisitor>(rows: Vec<Vec<exec.Ex>>, mut v: V) -> bool {
-    for r in rows { if visit_list(r, mut v) { return true } }
+    for i in 0..rows.len() { if visit_list(rows[i], mut v) { return true } }
     false
 }
 
 priv fn visit_items<V: ExpressionVisitor>(items: Vec<(u64, exec.Ex)>, mut v: V) -> bool {
-    for (_, e) in items { if v.expression(e) { return true } }
+    for i in 0..items.len() { if v.expression(items[i].1) { return true } }
     false
 }
