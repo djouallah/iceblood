@@ -1,0 +1,462 @@
+/// JSON auth configuration loader and startup invariant validation.
+namespace auth
+
+@derive(Eq, Show)
+pub struct ConfigError { pub what: str }
+
+/// One configured OIDC identity provider profile.
+@derive(Eq, Show)
+pub struct OidcProfile {
+    pub name: str,
+    pub issuer: str,
+    pub audiences: Vec<str> = [],
+    pub jwks_uri: str = "",
+    pub discovery_url: str = "",
+    pub inline_jwks: Vec<oauth.Key> = [],
+    pub algorithms: Vec<str> = ["RS256", "ES256"],
+    pub subject_claims: Vec<str> = ["sub"],
+    pub groups_claim: str = "",
+    pub roles_claim: str = "",
+    pub tenant_claim: str = "tenant_id",
+    pub email_claim: str = "email",
+    pub access_token_type: str = "",
+    pub token_use: str = "",
+    pub required_claims: Vec<(str, str)> = [],
+    pub allow_http: bool = false,
+    /// True only for legacy `--oauth-issuer` MCP mode where external `scope`/`scp` claims map to `iceblood.read`/`iceblood.write`.
+    pub trust_token_scopes: bool = false,
+    /// True only for legacy `--oauth-issuer` profiles restricted to `/mcp`.
+    pub mcp_only: bool = false,
+}
+
+/// SHA-256-hashed opaque API key record. Raw keys are never retained in memory.
+@derive(Eq, Show)
+pub struct ApiKeyEntry {
+    pub sha256_hex: str,
+    pub subject: str,
+    pub tenant_id: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+}
+
+/// Local SCRAM-SHA-256 user account.
+@derive(Eq, Show)
+pub struct ScramUser {
+    pub username: str,
+    pub verifier: ScramVerifier,
+    pub tenant_id: str = "",
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+}
+
+/// Mapped mTLS client leaf certificate identity (`sha256:<lowercase hex>`).
+@derive(Eq, Show)
+pub struct MtlsIdentity {
+    pub fingerprint: str,
+    pub subject: str,
+    pub tenant_id: str = "",
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+}
+
+/// Conjunctive authorization rule mapping verified principal attributes to execution scopes.
+@derive(Eq, Show)
+pub struct PolicyRule {
+    pub provider: str = "",
+    pub subject: str = "",
+    pub tenant: str = "",
+    pub group: str = "",
+    pub scopes: Vec<str> = [],
+}
+
+/// Short-lived ES256 P-256 capability issuer/verifier configuration (`POST /auth/token`).
+@derive(Eq)
+pub struct CapabilityConfig {
+    pub issuer: str,
+    pub audience: str,
+    pub kid: str = "",
+    /// Private P-256 scalar for minting (absent on verifier-only servers).
+    pub signing_d: Option<[u8; 32]> = .None,
+    pub verify_keys: Vec<oauth.Key> = [],
+    /// 1..300 seconds (default 60).
+    pub ttl_seconds: u64 = 60,
+}
+
+/// Server-owned Browser SSO configuration (`/auth/browser/*`).
+@derive(Eq, Show)
+pub struct BrowserSsoConfig {
+    /// Named OIDC profile ID (e.g. `oidc:company` or `company`).
+    pub profile: str,
+    pub client_id: str,
+    pub client_secret: str = "",
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub redirect_uri: str,
+    pub scopes: Vec<str> = ["openid", "profile", "email"],
+    pub allow_loopback_http: bool = false,
+}
+
+/// Temporary SCRAM-SHA-256 broker settings (`POST /auth/pgwire-credentials`).
+@derive(Copy, Eq, Show)
+pub struct TempScramConfig {
+    pub enabled: bool = false,
+    pub ttl_seconds: u64 = 300,
+    pub max_credentials: u64 = 1024,
+    pub max_per_binding: u64 = 4,
+}
+
+/// Complete authentication and authorization configuration.
+@derive(Eq)
+pub struct Config {
+    /// Legacy static bearer token (`ICEBLOOD_TOKEN`).
+    pub static_token: str = "",
+    pub oidc: Vec<OidcProfile> = [],
+    pub api_keys: Vec<ApiKeyEntry> = [],
+    pub users: Vec<ScramUser> = [],
+    pub mtls: Vec<MtlsIdentity> = [],
+    pub rules: Vec<PolicyRule> = [],
+    pub capability: Option<CapabilityConfig> = .None,
+    pub browser_sso: Option<BrowserSsoConfig> = .None,
+    pub temp_scram: TempScramConfig = TempScramConfig {},
+    pub acl: AclPolicy = AclPolicy {},
+}
+
+pub fn Config.has_auth(c: Config) -> bool {
+    c.static_token.len() > 0 || c.oidc.len() > 0 || c.api_keys.len() > 0 || c.users.len() > 0 || c.mtls.len() > 0 || c.capability is .Some(_)
+}
+
+pub fn Config.has_bearer_profile(c: Config) -> bool {
+    c.static_token.len() > 0 || c.oidc.len() > 0 || c.api_keys.len() > 0 || c.capability is .Some(_)
+}
+
+/// Parses an `--auth-config` JSON document and validates all startup invariants.
+pub fn parse_config(json: [u8]) -> Config fails { ConfigError } {
+    let c: std.json.Cursor = std.json.Cursor.new(json)
+    let _ = c.kind() catch { _ => fail ConfigError { what: "auth config is not valid JSON" } }
+    let cfg = Config {}
+    if (try c.get_field("oidc")) is .Ok(.Some(arr)) { cfg.oidc = parse_oidc_list(arr)? }
+    if (try c.get_field("api_keys")) is .Ok(.Some(obj)) { cfg.api_keys = parse_api_keys(obj)? }
+    if (try c.get_field("users")) is .Ok(.Some(obj)) { cfg.users = parse_users(obj)? }
+    if (try c.get_field("mtls")) is .Ok(.Some(obj)) { cfg.mtls = parse_mtls(obj)? }
+    if (try c.get_field("authorization")) is .Ok(.Some(authz)) {
+        if (try authz.get_field("rules")) is .Ok(.Some(arr)) { cfg.rules = parse_rules(arr)? }
+    } else if (try c.get_field("rules")) is .Ok(.Some(arr)) {
+        cfg.rules = parse_rules(arr)?
+    }
+    if (try c.get_field("capability")) is .Ok(.Some(cap)) { cfg.capability = .Some(parse_capability(cap)?) }
+    if (try c.get_field("browser_sso")) is .Ok(.Some(bsso)) { cfg.browser_sso = .Some(parse_browser_sso(bsso)?) }
+    if (try c.get_field("temp_scram")) is .Ok(.Some(ts)) { cfg.temp_scram = parse_temp_scram(ts) }
+    if (try c.get_field("acl")) is .Ok(.Some(acl)) { cfg.acl = parse_acl(acl)? }
+    validate_config(cfg)?
+    cfg
+}
+
+/// Validates cross-section startup invariants (fail closed).
+pub fn validate_config(config: Config) fails { ConfigError } {
+    let names: Vec<str> = []
+    let issuers: Vec<str> = []
+    for p in config.oidc {
+        if p.name.len() == 0 { fail ConfigError { what: "OIDC profile requires a non-empty name" } }
+        if names.contains(p.name) { fail ConfigError { what: "duplicate OIDC profile name ${p.name}" } }
+        names.push(p.name.clone())
+        if p.issuer.len() == 0 { fail ConfigError { what: "OIDC profile ${p.name} requires issuer" } }
+        if !url_ok(p.issuer, p.allow_http) { fail ConfigError { what: "OIDC profile ${p.name} issuer must use https://" } }
+        if issuers.contains(p.issuer) { fail ConfigError { what: "duplicate OIDC issuer ${p.issuer}" } }
+        issuers.push(p.issuer.clone())
+        if p.audiences.len() == 0 { fail ConfigError { what: "OIDC profile ${p.name} requires at least one audience" } }
+        if p.jwks_uri.len() > 0 && !url_ok(p.jwks_uri, p.allow_http) { fail ConfigError { what: "OIDC profile ${p.name} jwks_uri must use https://" } }
+        if p.discovery_url.len() > 0 && !url_ok(p.discovery_url, p.allow_http) { fail ConfigError { what: "OIDC profile ${p.name} discovery_url must use https://" } }
+        for a in p.algorithms {
+            if !(a is "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES384") {
+                fail ConfigError { what: "OIDC profile ${p.name} has unsupported algorithm $a" }
+            }
+        }
+    }
+    if config.capability is .Some(cap) {
+        if cap.issuer.len() == 0 || cap.audience.len() == 0 { fail ConfigError { what: "capability config requires issuer and audience" } }
+        if issuers.contains(cap.issuer) { fail ConfigError { what: "capability issuer ${cap.issuer} collides with an OIDC profile issuer" } }
+        if cap.ttl_seconds == 0 || cap.ttl_seconds > 300 { fail ConfigError { what: "capability ttl_seconds must be 1..300" } }
+        if cap.signing_d is .None && cap.verify_keys.len() == 0 { fail ConfigError { what: "capability config requires signing_jwk or verify_jwks" } }
+    }
+    if config.browser_sso is .Some(b) {
+        let pname: str = if b.profile.starts_with("oidc:") { b.profile[5..b.profile.len()].clone() } else { b.profile.clone() }
+        if !names.contains(pname) { fail ConfigError { what: "browser_sso references unknown OIDC profile ${b.profile}" } }
+        if config.capability is .None { fail ConfigError { what: "browser_sso requires capability signing configuration" } }
+        if b.client_id.len() == 0 { fail ConfigError { what: "browser_sso requires client_id" } }
+        if !url_ok(b.authorization_endpoint, b.allow_loopback_http) || !url_ok(b.token_endpoint, b.allow_loopback_http) || !url_ok(b.redirect_uri, b.allow_loopback_http) {
+            fail ConfigError { what: "browser_sso endpoints must use https:// (or loopback with allow_loopback_http)" }
+        }
+        if !b.redirect_uri.ends_with("/auth/browser/callback") {
+            fail ConfigError { what: "browser_sso redirect_uri must end with /auth/browser/callback" }
+        }
+    }
+    if config.temp_scram.enabled {
+        if config.temp_scram.ttl_seconds == 0 || config.temp_scram.ttl_seconds > 600 { fail ConfigError { what: "temp_scram ttl_seconds must be 1..600" } }
+        for u in config.users {
+            if u.username.starts_with("df_") { fail ConfigError { what: "permanent user ${u.username} cannot use reserved df_ prefix while temp_scram is enabled" } }
+        }
+    }
+}
+
+/// Checks whether a URL is safe for auth metadata/endpoints (HTTPS, or loopback when allowed; no userinfo/whitespace).
+pub fn url_ok(url: str, allow_http: bool) -> bool {
+    if url.contains(" ") || url.contains("\r") || url.contains("\n") || url.contains("\"") || url.contains("\\") || url.contains("@") || url.contains("#") { return false }
+    if url.starts_with("https://") { return url.len() > 8 }
+    if !url.starts_with("http://") { return false }
+    let rest: str = url[7..url.len()].clone()
+    let host: str = rest[0..(try rest.find("/")).ok() ?? rest.len()].clone()
+    if allow_http { return host.len() > 0 }
+    host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]")
+}
+
+priv fn parse_oidc_list(arr: std.json.Cursor) -> Vec<OidcProfile> fails { ConfigError } {
+    let out: Vec<OidcProfile> = []
+    let at: std.json.Cursor = arr
+    while (try at.next_elem()) is .Ok(.Some(item)) {
+        let name: str = json_str(item, "name") ?? fail ConfigError { what: "OIDC profile missing name" }
+        let issuer: str = json_str(item, "issuer") ?? fail ConfigError { what: "OIDC profile $name missing issuer" }
+        let auds: Vec<str> = json_strs(item, "audiences")
+        if json_str(item, "audience") is .Some(a) && !auds.contains(a) { auds.push(a) }
+        let algs: Vec<str> = json_strs(item, "algorithms")
+        let sub_claims: Vec<str> = json_strs(item, "subject_claims")
+        let inline: Vec<oauth.Key> = if (try item.get_field("jwks")) is .Ok(.Some(jwks)) {
+            let jwks_raw: [u8] = jwks.raw() catch { _ => fail ConfigError { what: "OIDC profile $name inline jwks can't be read" } }
+            oauth.read_keys_strict(jwks_raw) catch { oauth.BadDocument { what } => fail ConfigError { what: "OIDC profile $name inline jwks: $what" } }
+        } else { [] }
+        let reqs: Vec<(str, str)> = []
+        if (try item.get_field("required_claims")) is .Ok(.Some(rc)) {
+            let cur: std.json.Cursor = rc
+            while (try cur.next_field()) is .Ok(.Some(f)) {
+                let k: str = std.text.from_utf8_lossy(f.key_raw)
+                let v: str = json_scalar_str(f.value) ?? fail ConfigError { what: "OIDC profile $name required_claims.$k must be a string, bool, or integer" }
+                reqs.push((k, v))
+            }
+        }
+        out.push(OidcProfile {
+            name: name, issuer: issuer, audiences: auds,
+            jwks_uri: json_str(item, "jwks_uri") ?? json_str(item, "jwks_url") ?? "",
+            discovery_url: json_str(item, "discovery_url") ?? "",
+            inline_jwks: inline,
+            algorithms: if algs.len() > 0 { algs } else { ["RS256", "ES256"] },
+            subject_claims: if sub_claims.len() > 0 { sub_claims } else { ["sub"] },
+            groups_claim: json_str(item, "groups_claim") ?? "",
+            roles_claim: json_str(item, "roles_claim") ?? "",
+            tenant_claim: json_str(item, "tenant_claim") ?? "tenant_id",
+            email_claim: json_str(item, "email_claim") ?? "email",
+            access_token_type: std.text.lower(json_str(item, "access_token_type") ?? ""),
+            token_use: json_str(item, "token_use") ?? "",
+            required_claims: reqs,
+            allow_http: json_bool(item, "allow_http") ?? false,
+            trust_token_scopes: json_bool(item, "trust_token_scopes") ?? false,
+            mcp_only: json_bool(item, "mcp_only") ?? false,
+        })
+    }
+    out
+}
+
+priv fn parse_api_keys(obj: std.json.Cursor) -> Vec<ApiKeyEntry> fails { ConfigError } {
+    let out: Vec<ApiKeyEntry> = []
+    let at: std.json.Cursor = obj
+    while (try at.next_field()) is .Ok(.Some(f)) {
+        let raw_key: str = std.text.from_utf8_lossy(f.key_raw)
+        if raw_key.len() == 0 { fail ConfigError { what: "api_keys cannot contain an empty key" } }
+        if raw_key.contains(".") { fail ConfigError { what: "API keys must not contain dots (keeps routing disjoint from JWTs)" } }
+        let digest: str = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(raw_key)))
+        let sub: str = json_str(f.value, "subject") ?? fail ConfigError { what: "API key entry missing subject" }
+        out.push(ApiKeyEntry {
+            sha256_hex: digest, subject: sub,
+            tenant_id: json_str(f.value, "tenant_id") ?? "",
+            groups: json_strs(f.value, "groups"),
+            scopes: json_strs(f.value, "scopes"),
+        })
+    }
+    out
+}
+
+priv fn parse_users(obj: std.json.Cursor) -> Vec<ScramUser> fails { ConfigError } {
+    let out: Vec<ScramUser> = []
+    let at: std.json.Cursor = obj
+    while (try at.next_field()) is .Ok(.Some(f)) {
+        let username: str = std.text.from_utf8_lossy(f.key_raw)
+        if username.len() == 0 { fail ConfigError { what: "users cannot contain an empty username" } }
+        let iter: u32 = (json_u64(f.value, "iterations") ?? DEFAULT_SCRAM_ITERATIONS.to_u64()).to_u32()
+        if iter < MIN_SCRAM_ITERATIONS || iter > MAX_SCRAM_ITERATIONS { fail ConfigError { what: "user $username iterations out of range" } }
+        let verifier: ScramVerifier = if json_str(f.value, "stored_key") is .Some(sk_hex) {
+            let srv_hex: str = json_str(f.value, "server_key") ?? fail ConfigError { what: "user $username missing server_key" }
+            let salt_b64: str = json_str(f.value, "salt") ?? fail ConfigError { what: "user $username missing salt" }
+            let sk: Vec<u8> = decode_hex(sk_hex) ?? fail ConfigError { what: "user $username stored_key is not hex" }
+            let srv: Vec<u8> = decode_hex(srv_hex) ?? fail ConfigError { what: "user $username server_key is not hex" }
+            let salt: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(salt_b64), .Standard)).ok() ?? fail ConfigError { what: "user $username salt is not base64" }
+            if sk.len() != 32 || srv.len() != 32 || salt.len() < 8 { fail ConfigError { what: "user $username invalid SCRAM key lengths" } }
+            ScramVerifier { salt: salt, iterations: iter, stored_key: sk, server_key: srv }
+        } else if json_str(f.value, "password") is .Some(pw) {
+            // Convenience for test configs: convert to SCRAM verifier immediately, never retain plaintext.
+            let salt: [u8; 32] = std.crypto.sha256(std.bytes.of_str("iceblood-salt:$username"))
+            ScramVerifier.from_password(pw, salt[0..16].to_vec(), iter)
+        } else {
+            fail ConfigError { what: "user $username must specify stored_key/server_key/salt" }
+        }
+        let scopes: Vec<str> = json_strs(f.value, "scopes")
+        out.push(ScramUser {
+            username: username, verifier: verifier,
+            tenant_id: json_str(f.value, "tenant_id") ?? "",
+            email: json_str(f.value, "email") ?? "",
+            groups: json_strs(f.value, "groups"),
+            scopes: if scopes.len() > 0 { scopes } else { [SCOPE_EXECUTE.clone(), SCOPE_MUTATE.clone(), SCOPE_TRANSACTION.clone()] },
+        })
+    }
+    out
+}
+
+priv fn parse_mtls(obj: std.json.Cursor) -> Vec<MtlsIdentity> fails { ConfigError } {
+    let out: Vec<MtlsIdentity> = []
+    let at: std.json.Cursor = obj
+    while (try at.next_field()) is .Ok(.Some(f)) {
+        let fp: str = std.text.lower(std.text.from_utf8_lossy(f.key_raw))
+        if !fp.starts_with("sha256:") || fp.len() != 71 { fail ConfigError { what: "mTLS identity key must be sha256:<64 hex>" } }
+        let sub: str = json_str(f.value, "subject") ?? fail ConfigError { what: "mTLS identity missing subject" }
+        out.push(MtlsIdentity {
+            fingerprint: fp, subject: sub,
+            tenant_id: json_str(f.value, "tenant_id") ?? "",
+            email: json_str(f.value, "email") ?? "",
+            groups: json_strs(f.value, "groups"),
+            scopes: json_strs(f.value, "scopes"),
+        })
+    }
+    out
+}
+
+priv fn parse_rules(arr: std.json.Cursor) -> Vec<PolicyRule> fails { ConfigError } {
+    let out: Vec<PolicyRule> = []
+    let at: std.json.Cursor = arr
+    while (try at.next_elem()) is .Ok(.Some(item)) {
+        let scopes: Vec<str> = json_strs(item, "scopes")
+        if scopes.len() == 0 { fail ConfigError { what: "authorization rule requires non-empty scopes" } }
+        out.push(PolicyRule {
+            provider: json_str(item, "provider") ?? "",
+            subject: json_str(item, "subject") ?? "",
+            tenant: json_str(item, "tenant") ?? "",
+            group: json_str(item, "group") ?? "",
+            scopes: scopes,
+        })
+    }
+    out
+}
+
+priv fn parse_capability(c: std.json.Cursor) -> CapabilityConfig fails { ConfigError } {
+    let issuer: str = json_str(c, "issuer") ?? fail ConfigError { what: "capability missing issuer" }
+    let audience: str = json_str(c, "audience") ?? fail ConfigError { what: "capability missing audience" }
+    let ttl: u64 = json_u64(c, "ttl_seconds") ?? 60
+    let kid: str = ""
+    let signing_d: Option<[u8; 32]> = .None
+    let keys: Vec<oauth.Key> = []
+    if (try c.get_field("signing_jwk")) is .Ok(.Some(sj)) {
+        let sj_raw: [u8] = sj.raw() catch { _ => fail ConfigError { what: "capability signing_jwk can't be read" } }
+        let (k, d) = oauth.p256_private_from_jwk(sj_raw) ?? fail ConfigError { what: "capability signing_jwk must be a valid ES256 P-256 private JWK with non-empty kid" }
+        kid = k.clone()
+        signing_d = .Some(d)
+        if oauth.key_from_p256_scalar(k, d) is .Some(pub_k) { keys.push(pub_k) }
+    }
+    if (try c.get_field("verify_jwks")) is .Ok(.Some(vj)) {
+        let vj_raw: [u8] = vj.raw() catch { _ => fail ConfigError { what: "capability verify_jwks can't be read" } }
+        let extra: Vec<oauth.Key> = oauth.read_keys_strict(vj_raw) catch { oauth.BadDocument { what } => fail ConfigError { what: "capability verify_jwks: $what" } }
+        for k in extra { keys.push(k.clone()) }
+    }
+    CapabilityConfig { issuer: issuer, audience: audience, kid: kid, signing_d: signing_d, verify_keys: keys, ttl_seconds: ttl }
+}
+
+priv fn parse_browser_sso(c: std.json.Cursor) -> BrowserSsoConfig fails { ConfigError } {
+    let sc: Vec<str> = json_strs(c, "scopes")
+    BrowserSsoConfig {
+        profile: json_str(c, "profile") ?? fail ConfigError { what: "browser_sso missing profile" },
+        client_id: json_str(c, "client_id") ?? fail ConfigError { what: "browser_sso missing client_id" },
+        client_secret: json_str(c, "client_secret") ?? "",
+        authorization_endpoint: json_str(c, "authorization_endpoint") ?? fail ConfigError { what: "browser_sso missing authorization_endpoint" },
+        token_endpoint: json_str(c, "token_endpoint") ?? fail ConfigError { what: "browser_sso missing token_endpoint" },
+        redirect_uri: json_str(c, "redirect_uri") ?? fail ConfigError { what: "browser_sso missing redirect_uri" },
+        scopes: if sc.len() > 0 { sc } else { ["openid", "profile", "email"] },
+        allow_loopback_http: json_bool(c, "allow_loopback_http") ?? false,
+    }
+}
+
+priv fn parse_temp_scram(c: std.json.Cursor) -> TempScramConfig {
+    TempScramConfig {
+        enabled: json_bool(c, "enabled") ?? true,
+        ttl_seconds: json_u64(c, "ttl_seconds") ?? 300,
+        max_credentials: json_u64(c, "max_credentials") ?? 1024,
+        max_per_binding: json_u64(c, "max_per_binding") ?? 4,
+    }
+}
+
+priv fn parse_acl(c: std.json.Cursor) -> AclPolicy fails { ConfigError } {
+    let enabled: bool = json_bool(c, "enabled") ?? true
+    let admins: Vec<str> = json_strs(c, "admins")
+    let roles: Vec<AclRole> = []
+    if (try c.get_field("roles")) is .Ok(.Some(arr)) {
+        let at: std.json.Cursor = arr
+        while (try at.next_elem()) is .Ok(.Some(item)) {
+            let name: str = json_str(item, "name") ?? fail ConfigError { what: "acl role missing name" }
+            let tables: Vec<TableGrant> = []
+            if (try item.get_field("tables")) is .Ok(.Some(tarr)) {
+                let tat: std.json.Cursor = tarr
+                while (try tat.next_elem()) is .Ok(.Some(tg)) {
+                    let tname: str = json_str(tg, "table") ?? fail ConfigError { what: "acl table grant missing table" }
+                    let ops: Vec<TableOp> = []
+                    for s in json_strs(tg, "ops") {
+                        ops.push(parse_table_op(s) ?? fail ConfigError { what: "unknown acl op $s" })
+                    }
+                    let masks: Vec<ColumnMask> = []
+                    if (try tg.get_field("masks")) is .Ok(.Some(mobj)) {
+                        let mat: std.json.Cursor = mobj
+                        while (try mat.next_field()) is .Ok(.Some(mf)) {
+                            let col: str = std.text.from_utf8_lossy(mf.key_raw)
+                            let ms: str = (try mf.value.as_str()).ok() ?? fail ConfigError { what: "acl mask for $col must be a string" }
+                            masks.push(ColumnMask { column: col, mask: parse_mask_kind(ms) ?? fail ConfigError { what: "unknown mask kind $ms" } })
+                        }
+                    }
+                    tables.push(TableGrant { table: tname, ops: ops, columns: json_strs(tg, "columns"), masks: masks })
+                }
+            }
+            roles.push(AclRole { name: name, inherits: json_strs(item, "inherits"), catalogs: json_strs(item, "catalogs"), schemas: json_strs(item, "schemas"), tables: tables })
+        }
+    }
+    let bindings: Vec<RoleBinding> = []
+    if (try c.get_field("bindings")) is .Ok(.Some(arr)) {
+        let at: std.json.Cursor = arr
+        while (try at.next_elem()) is .Ok(.Some(item)) {
+            bindings.push(RoleBinding {
+                role: json_str(item, "role") ?? fail ConfigError { what: "acl binding missing role" },
+                principal: json_str(item, "principal") ?? "",
+                provider: json_str(item, "provider") ?? "",
+                group: json_str(item, "group") ?? "",
+            })
+        }
+    }
+    let tenants: Vec<TenantPolicy> = []
+    if (try c.get_field("tenant_policies")) is .Ok(.Some(arr)) {
+        let at: std.json.Cursor = arr
+        while (try at.next_elem()) is .Ok(.Some(item)) {
+            tenants.push(TenantPolicy {
+                table: json_str(item, "table") ?? fail ConfigError { what: "tenant_policy missing table" },
+                column: json_str(item, "column") ?? fail ConfigError { what: "tenant_policy missing column" },
+            })
+        }
+    }
+    AclPolicy { enabled: enabled, admins: admins, roles: roles, bindings: bindings, tenant_policies: tenants, revision: 1 }
+}
+
+priv fn decode_hex(s: str) -> Option<Vec<u8>> {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    if b.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let hi: u8 = std.enc.hex_nibble(b[i])?
+        let lo: u8 = std.enc.hex_nibble(b[i + 1])?
+        out.push(hi * 16 + lo)
+        i += 2
+    }
+    .Some(out)
+}

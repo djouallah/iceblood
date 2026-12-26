@@ -1,0 +1,299 @@
+/// Native table, column, tenant-row, and column-masking ACL policy model and evaluator.
+/// Enforced directly inside `pkg/engine` without external extensions or C++ hooks.
+namespace auth
+
+/// Table operation checked by ACL grants.
+@derive(Copy, Eq, Hash, Show)
+pub enum TableOp {
+    Select
+    Insert
+    Update
+    Delete
+}
+
+/// Built-in column masking transformations evaluated before rows enter user expressions.
+@derive(Copy, Eq, Hash, Show)
+pub enum MaskKind {
+    /// Replaces non-null values with `'***'`.
+    Redact
+    /// Preserves only the last 4 characters, prefixing `'***'` when longer.
+    LastFour
+    /// Preserves only `'***@domain'` for email addresses, or `'***'` if no `@`.
+    EmailDomain
+    /// Keeps only the 4-character year prefix (for dates/timestamps/ISO strings).
+    YearOnly
+    /// Replaces every value with NULL.
+    Null
+}
+
+/// How a role is assigned to principals or provider-qualified groups.
+@derive(Eq, Show)
+pub struct RoleBinding {
+    pub role: str,
+    /// Optional exact `Principal.id` (e.g. `local~alice` or `oidc~company~sub1`).
+    pub principal: str = "",
+    /// Optional provider namespace (`oidc:company`, `local`, `api-key`, `mtls`).
+    pub provider: str = "",
+    /// Optional exact case-sensitive group name (or `role:<idp_role>`).
+    pub group: str = "",
+}
+
+/// A column masking rule attached to a role and table.
+@derive(Eq, Show)
+pub struct ColumnMask {
+    pub column: str,
+    pub mask: MaskKind,
+}
+
+/// Table-level grant assigned to a role.
+@derive(Eq, Show)
+pub struct TableGrant {
+    /// Table pattern: `catalog.schema.table`, `schema.table`, `table`, or `*` wildcard in last segment.
+    pub table: str,
+    pub ops: Vec<TableOp> = [],
+    /// Empty means all columns are granted for the listed operations; non-empty restricts to these columns (case-insensitive).
+    pub columns: Vec<str> = [],
+    /// Optional per-column masks applied on SELECT. Note: whole-table raw SELECT without masks wins if another role grants unmasked access.
+    pub masks: Vec<ColumnMask> = [],
+}
+
+/// Row-level tenant isolation policy on a table.
+@derive(Eq, Show)
+pub struct TenantPolicy {
+    pub table: str,
+    /// Column name that must equal `Principal.tenant_id`. If the caller has no `tenant_id`, zero rows are visible.
+    pub column: str,
+}
+
+/// Definition of one database role.
+@derive(Eq, Show)
+pub struct AclRole {
+    pub name: str,
+    /// Inherited role names (resolved transitively with cycle protection).
+    pub inherits: Vec<str> = [],
+    /// Catalogs this role has USAGE on (empty when no catalog-level restriction is defined in the policy).
+    pub catalogs: Vec<str> = [],
+    /// Schemas (`catalog.schema` or `schema`) this role has USAGE on.
+    pub schemas: Vec<str> = [],
+    pub tables: Vec<TableGrant> = [],
+}
+
+/// Complete ACL policy enforced inside `pkg/engine` when `enabled` is true.
+@derive(Eq, Show)
+pub struct AclPolicy {
+    pub enabled: bool = false,
+    /// Principal IDs that bypass table/column ACL checks as administrators (still require `query:admin` for bearer callers).
+    pub admins: Vec<str> = [],
+    pub roles: Vec<AclRole> = [],
+    pub bindings: Vec<RoleBinding> = [],
+    pub tenant_policies: Vec<TenantPolicy> = [],
+    /// Monotonic policy revision for cache/transaction invalidation.
+    pub revision: u64 = 1,
+}
+
+/// Resolved table access for one principal on one table.
+@derive(Eq, Show)
+pub struct TableAccess {
+    pub allowed: bool = false,
+    /// True if all columns are allowed without restriction.
+    pub all_columns: bool = false,
+    /// Allowed column names (lowercase) when `all_columns` is false.
+    pub columns: Vec<str> = [],
+    /// Effective masks on readable columns (`(lowercase_col, MaskKind)`).
+    pub masks: Vec<(str, MaskKind)> = [],
+    /// Optional tenant isolation column name (must match `Principal.tenant_id`).
+    pub tenant_column: Option<str> = .None,
+}
+
+pub fn parse_table_op(s: str) -> Option<TableOp> {
+    match std.text.lower(s) {
+        "select" => .Some(.Select),
+        "insert" => .Some(.Insert),
+        "update" => .Some(.Update),
+        "delete" => .Some(.Delete),
+        _ => .None,
+    }
+}
+
+pub fn parse_mask_kind(s: str) -> Option<MaskKind> {
+    match std.text.lower(s) {
+        "redact" => .Some(.Redact),
+        "last_four" => .Some(.LastFour),
+        "email_domain" => .Some(.EmailDomain),
+        "year_only" => .Some(.YearOnly),
+        "null" => .Some(.Null),
+        _ => .None,
+    }
+}
+
+/// Whether `ctx` is a configured ACL administrator.
+pub fn AclPolicy.is_admin(p: AclPolicy, ctx: SecurityContext) -> bool {
+    if !ctx.is_authenticated() { return false }
+    if !p.admins.contains(ctx.principal.id) { return false }
+    // Bearer admins also require explicit query:admin scope (matching DuckFlight).
+    if ctx.principal.auth_method is .OidcToken | .Capability | .ApiKey | .Mtls { return ctx.is_admin() }
+    true
+}
+
+/// Resolves all effective role names for `ctx`, including transitive inheritance (cycle-safe).
+pub fn AclPolicy.effective_roles(p: AclPolicy, ctx: SecurityContext) -> Vec<str> {
+    if !ctx.is_authenticated() { return [] }
+    let direct: Vec<str> = []
+    for b in p.bindings {
+        let hit: bool = if b.principal.len() > 0 {
+            b.principal == ctx.principal.id
+        } else if b.provider.len() > 0 && b.group.len() > 0 {
+            b.provider == ctx.principal.provider_id && ctx.principal.groups.contains(b.group)
+        } else {
+            false
+        }
+        if hit && !direct.contains(b.role) { direct.push(b.role.clone()) }
+    }
+    if ctx.active_role.len() > 0 {
+        // Active role override only narrows to a role the principal holds.
+        let all: Vec<str> = expand_roles(p, direct)
+        return if all.contains(ctx.active_role) { expand_roles(p, [ctx.active_role.clone()]) } else { [] }
+    }
+    expand_roles(p, direct)
+}
+
+priv fn expand_roles(p: AclPolicy, seeds: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let stack: Vec<str> = seeds.clone()
+    while stack.try_pop() is .Some(name) {
+        if out.contains(name) { continue }
+        out.push(name.clone())
+        for r in p.roles {
+            if r.name == name {
+                for parent in r.inherits {
+                    if !out.contains(parent) { stack.push(parent.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Matches a resolved table path (e.g. `["prod", "sales", "orders"]` or `["orders"]`) against a grant pattern.
+pub fn table_matches(pattern: str, path: Vec<str>) -> bool {
+    if pattern == "*" { return true }
+    let want: Vec<str> = [std.text.lower(x) for x in pattern.split(".") if x.len() > 0]
+    let got: Vec<str> = [std.text.lower(x) for x in path if x.len() > 0]
+    if want.len() == 0 || got.len() == 0 { return false }
+    if want.len() == got.len() {
+        for i in 0..want.len() {
+            if want[i] == "*" && i + 1 == want.len() { return true }
+            if want[i] != got[i] { return false }
+        }
+        return true
+    }
+    // Allow unqualified `table` or `schema.table` pattern to match the suffix of a qualified path.
+    if want.len() < got.len() {
+        let off: u64 = got.len() - want.len()
+        for i in 0..want.len() {
+            if want[i] == "*" && i + 1 == want.len() { return true }
+            if want[i] != got[off + i] { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Evaluates effective access for `ctx` performing `op` on table `path`.
+pub fn AclPolicy.table_access(p: AclPolicy, ctx: SecurityContext, path: Vec<str>, op: TableOp) -> TableAccess {
+    if !p.enabled { return TableAccess { allowed: true, all_columns: true } }
+    let tenant_col: Option<str> = p.tenant_column_for(path)
+    if p.is_admin(ctx) { return TableAccess { allowed: true, all_columns: true, tenant_column: tenant_col } }
+    if !ctx.is_authenticated() { return TableAccess { allowed: false } }
+    // Operation must also be permitted by the caller's ExecutionGrant scopes.
+    let scope_ok: bool = match op {
+        .Select => ctx.can_read(),
+        .Insert | .Update | .Delete => ctx.can_write(),
+    }
+    if !scope_ok { return TableAccess { allowed: false } }
+
+    let role_names: Vec<str> = p.effective_roles(ctx)
+    let allowed: bool = false
+    let all_cols: bool = false
+    let cols: Vec<str> = []
+    let raw_cols: Vec<str> = []
+    let masks: Vec<(str, MaskKind)> = []
+
+    for rname in role_names {
+        for role in p.roles {
+            if role.name != rname { continue }
+            if !role_has_container_usage(role, path) { continue }
+            for g in role.tables {
+                if !g.ops.contains(op) || !table_matches(g.table, path) { continue }
+                allowed = true
+                if g.columns.len() == 0 {
+                    all_cols = true
+                } else {
+                    for c in g.columns {
+                        let lc: str = std.text.lower(c)
+                        if !cols.contains(lc) { cols.push(lc.clone()) }
+                        let is_masked: bool = g.masks.any(|m: ColumnMask| -> bool { std.text.lower(m.column) == lc })
+                        if !is_masked && !raw_cols.contains(lc) { raw_cols.push(lc.clone()) }
+                    }
+                }
+                if op == .Select {
+                    for m in g.masks {
+                        let lc: str = std.text.lower(m.column)
+                        if !cols.contains(lc) { cols.push(lc.clone()) }
+                        if !masks.any(|x: (str, MaskKind)| -> bool { x.0 == lc }) { masks.push((lc, m.mask)) }
+                    }
+                }
+            }
+        }
+    }
+    // If another grant explicitly gave unmasked whole-table or raw column access, drop the mask for that column.
+    let final_masks: Vec<(str, MaskKind)> = []
+    for (col, mk) in masks {
+        if !raw_cols.contains(col) { final_masks.push((col.clone(), mk)) }
+    }
+    TableAccess { allowed: allowed, all_columns: all_cols, columns: cols, masks: final_masks, tenant_column: tenant_col }
+}
+
+/// Checks whether a role has catalog/schema USAGE if the role restricts them.
+priv fn role_has_container_usage(role: AclRole, path: Vec<str>) -> bool {
+    if role.catalogs.len() > 0 && path.len() >= 3 {
+        let cat: str = std.text.lower(path[0])
+        if !role.catalogs.any(|c: str| -> bool { c == "*" || std.text.lower(c) == cat }) { return false }
+    }
+    if role.schemas.len() > 0 && path.len() >= 2 {
+        let schema: str = std.text.lower(path[path.len() - 2])
+        let full_schema: str = if path.len() >= 3 { "${std.text.lower(path[0])}.$schema" } else { schema.clone() }
+        if !role.schemas.any(|s: str| -> bool { s == "*" || std.text.lower(s) == schema || std.text.lower(s) == full_schema }) { return false }
+    }
+    true
+}
+
+/// Returns the tenant isolation column configured for `path`, if any.
+pub fn AclPolicy.tenant_column_for(p: AclPolicy, path: Vec<str>) -> Option<str> {
+    for tp in p.tenant_policies {
+        if table_matches(tp.table, path) { return .Some(tp.column.clone()) }
+    }
+    .None
+}
+
+/// Whether `col` is readable under `access`.
+pub fn TableAccess.allows_column(a: TableAccess, col: str) -> bool {
+    if !a.allowed { return false }
+    if a.all_columns { return true }
+    a.columns.contains(std.text.lower(col))
+}
+
+/// Returns the mask applied to `col` on SELECT, if any.
+pub fn TableAccess.mask_for(a: TableAccess, col: str) -> Option<MaskKind> {
+    let lc: str = std.text.lower(col)
+    for (c, mk) in a.masks {
+        if c == lc { return .Some(mk) }
+    }
+    .None
+}
+
+/// Checks whether `ctx` may see table `path` in metadata listings (`GET /v1/tables`, Flight `GetTables`, `information_schema`).
+pub fn AclPolicy.can_discover_table(p: AclPolicy, ctx: SecurityContext, path: Vec<str>) -> bool {
+    if !p.enabled || p.is_admin(ctx) { return true }
+    p.table_access(ctx, path, .Select).allowed || p.table_access(ctx, path, .Insert).allowed
+}

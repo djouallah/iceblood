@@ -171,7 +171,7 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 
 | Option | Default | Description |
 |---|---|---|
-| `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN` or `--oauth-issuer` |
+| `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN`, `--oauth-issuer`, or `--auth-config` |
 | `--init PATH` | `~/.iceblood/init.sql` | Startup SQL file attaching catalogs (also configurable via `ICEBLOOD_INIT`) |
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
@@ -179,6 +179,8 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 | `--notebooks DIR` | none | Let [MCP](mcp.md#notebooks) clients read, run, and change the notebooks in this directory |
 | `--oauth-issuer URL`, `--public-url URL` | none | Accept access tokens of this identity provider at `/mcp`, and the address at which clients reach the server. See [OAuth](mcp.md#oauth) |
 | `--oauth-audience NAME` | none | Accept tokens for this audience too, beside `<public URL>/mcp` |
+| `--auth-config PATH` | none | JSON config (also `ICEBLOOD_AUTH_CONFIG`) for multi-provider OIDC, policy rules, API keys, SCRAM users, ES256 capabilities, Browser SSO, temp SCRAM, and native ACLs |
+| `--require-principals` | off (`on` if ACL enabled) | Fail closed (`403` / `42501`) on any query executed without an authenticated principal |
 | `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
 | `--queries N` | cores, 8 to 32 | Maximum concurrent queries, at most 32. See [sizing](#sizing) |
 | `--trials N` | a quarter of `--queries` | Waiting queries that are tried for half a second beside the running ones, at most 32. `0` turns that off. See [sizing](#sizing) |
@@ -200,8 +202,11 @@ A smaller `--queries` suits large queries: with 32 clients on 3 cores that repea
 ## Security
 
 - **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without `--allow-paths`, paths in statements (`location`, `write.*.path`, `add_files`, `register_table`, `staging_location`) must resolve inside `--folder`, or inside the table's own location for catalog tables. Writes to paths outside it are refused even if table metadata names them. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
-- **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback, unless `--oauth-issuer` is set). `/mcp` also takes [access tokens of an identity provider](mcp.md#oauth), which count nowhere else. There are no users or per-table permissions: every client can read everything that the attached catalogs' credentials can.
-- **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy. `/mcp` rejects a foreign `Origin` with a token too.
+- **Authentication and ACLs**: Set `ICEBLOOD_TOKEN` for single-token bearer auth, `--oauth-issuer` + `--public-url` for `/mcp`-only OAuth 2.1, or `--auth-config` (`ICEBLOOD_AUTH_CONFIG`) for full multi-provider authentication and authorization:
+  - **Multi-provider OIDC + policy-driven scopes**: Named OIDC profiles fetch and rotate JWKS independently, verify signatures and hard `exp` (`now >= exp`), ignore external token `scope` claims, and map verified claims (`provider`, `subject`, `tenant_id`, `groups`) to execution scopes (`query:execute`, `query:mutate`, `query:ingest`, `transaction:manage`, `query:admin`) via `authorization.rules`.
+  - **API keys, SCRAM users, capabilities, Browser SSO, and temp SCRAM**: Disjoint envelope routing separates JWTs (`3` dot-segments, dispatched by `iss`), capabilities (`POST /auth/token`, ES256 P-256 generated via `iceblood auth gen-key`, non-chaining, `<= 300s`), opaque API keys (hashed to SHA-256 digests on load), and `Authorization: Basic` SCRAM-SHA-256 users (`iceblood auth hash-password`) or temporary `df_*` credentials (`POST /auth/pgwire-credentials`). Interactive CLIs use `iceblood login` against `/auth/browser/*`. Failed password logins are equalized in CPU work and throttled per `(user, net)` with exponential backoff (`429`).
+  - **Principal Seam and native ACLs**: Authenticated principals propagate from the front process to engine subprocesses via `Iceblood-Principal`, bind ownership of queries and transactions via `binding_id = SHA256(provider \0 subject)`, and expose SQL identity functions (`current_user`, `session_user`, `user`, `current_role`, `iceblood_principal_{id,subject,provider,tenant,email,kind,groups}()`). When `acl.enabled` is true, table discovery (`GET /v1/tables`, `SHOW TABLES`) and table scans enforce default-deny role grants, tenant row predicates, column allowlists, and vectorized column masking (`null`, `redact`, `last_four`, `email_domain`, `year_only`) wrapped in `Plan.Secure` barriers to prevent filter pushdown and error-oracle leaks. See [docs/research/auth-oidc.md](research/auth-oidc.md).
+- **Origin validation**: Without a token or `--auth-config`, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. `/mcp` rejects a foreign `Origin` with a token too.
 - **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM.
 
 ## Execution

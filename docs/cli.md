@@ -12,6 +12,8 @@
 | `iceblood tables [NAMESPACE]` | Lists the namespaces of the current catalog, or the tables of a namespace |
 | `iceblood notebook [FILE]` | Opens a [notebook](notebook.md) window |
 | `iceblood serve [OPTIONS]` | Starts the [HTTP server](server.md), which has its own [options](server.md#server-options) |
+| `iceblood login [OPTIONS] ENDPOINT` | Signs in interactively via [Browser SSO](server.md#authentication-and-acls) and writes a `0600` session file |
+| `iceblood auth hash-password\|gen-key` | Generates a SCRAM-SHA-256 verifier entry (`hash-password`) or an ES256 P-256 capability `signing_jwk`/`verify_jwks` pair (`gen-key`) for `--auth-config` |
 | `iceblood mcp [OPTIONS]` | Offers tables and notebooks to AI models over standard input and output, see [MCP server](mcp.md) |
 | `iceblood pipe [OPTIONS]` | A session over standard input and output for language bindings, see the [pipe protocol](pipe.md) |
 | `iceblood fetch URL [KB]` | Downloads one object in ranges of 8 MiB, or of `KB`, and prints its length and SHA-256. Tests storage credentials and throughput without a table |
@@ -76,6 +78,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 | `ICEBLOOD_INIT` | Startup file, as with `--init` |
 | `ICEBLOOD_HISTORY` | [History file](shell.md#history) of the shell; an empty value disables it |
 | `ICEBLOOD_TOKEN` | Bearer token that [`serve`](server.md#security) requires from clients |
+| `ICEBLOOD_AUTH_CONFIG` | Path to JSON auth/OIDC/ACL config for [`serve`](server.md#authentication-and-acls), as with `--auth-config` |
 | `ICEBLOOD_TRACE_SQL` | SQL text in [traces](tracing.md): `redacted` (default), `off`, or `full` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OpenTelemetry Collector that receives [traces](tracing.md) |
 | `ICEBERG_CATALOG_*` | [A catalog without a startup file](storage.md#configuring-a-catalog-with-environment-variables) |

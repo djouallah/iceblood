@@ -1,0 +1,233 @@
+/// Native Principal Seam and SQL table/column/row/masking ACLs enforced inside `pkg/engine`.
+namespace engine
+
+/// Configures an ACL policy on `l` (implies principal enforcement).
+pub fn Lake.with_acl(move l: Lake, policy: auth.AclPolicy) -> Lake {
+    l.require_principal = l.require_principal || policy.enabled
+    l.acl = policy.clone()
+    l
+}
+
+/// Requires every statement on `l` to execute under a verified non-anonymous principal.
+pub fn Lake.requiring_principals(move l: Lake) -> Lake {
+    l.require_principal = true
+    l
+}
+
+/// Binds a verified [[auth.SecurityContext]] onto `l` for the next statement or transaction.
+pub fn Lake.bind_caller(mut l: Lake, ctx: Option<auth.SecurityContext>) { l.caller = ctx.clone() }
+
+/// Clears any bound principal from `l`.
+pub fn Lake.clear_caller(mut l: Lake) { l.caller = .None }
+
+/// Returns the active principal context, if any.
+pub fn Lake.caller_context(l: Lake) -> Option<auth.SecurityContext> { l.caller.clone() }
+
+/// Returns the active ACL policy.
+pub fn Lake.acl_policy(l: Lake) -> auth.AclPolicy { l.acl.clone() }
+
+/// Pre-execution Principal Seam and statement-level ACL check.
+priv fn check_statement_acl(lake: Lake, s: sql.Statement, now_sec: i64) fails { Error } {
+    let enforce: bool = lake.require_principal || lake.acl.enabled
+    let ctx_opt: Option<auth.SecurityContext> = lake.caller.clone()
+    if enforce {
+        let .Some(ctx) = ctx_opt else { fail .Forbidden { what: "permission denied: authenticated principal required" } }
+        if !ctx.is_authenticated() { fail .Forbidden { what: "permission denied: anonymous callers are not permitted" } }
+        if ctx.is_expired(now_sec) { fail .Forbidden { what: "permission denied: credential has expired" } }
+    }
+    let .Some(ctx) = ctx_opt else { return }
+    if ctx.is_expired(now_sec) { fail .Forbidden { what: "permission denied: credential has expired" } }
+
+    // ExecutionGrant scope checks apply whenever an authenticated caller is bound.
+    let is_write: bool = statement_mutates(s)
+    if is_write && !ctx.can_write() { fail .Forbidden { what: "permission denied: missing write scope (${auth.SCOPE_MUTATE})" } }
+    if !is_write && !ctx.can_read() { fail .Forbidden { what: "permission denied: missing read scope (${auth.SCOPE_EXECUTE})" } }
+
+    if !lake.acl.enabled || lake.acl.is_admin(ctx) { return }
+    // Under ACL enforcement, non-admins may only run SELECT/EXPLAIN/DESCRIBE/SHOW/DML on granted tables.
+    match s {
+        .Query { .. } | .Explain { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases => {}
+        .Insert { name, .. } => check_write_table_acl(lake, ctx, name, .Insert, false)?
+        .Update { name, .. } => check_write_table_acl(lake, ctx, name, .Update, true)?
+        .Delete { name, .. } => check_write_table_acl(lake, ctx, name, .Delete, true)?
+        .Merge { merge } => {
+            check_write_table_acl(lake, ctx, merge.name, .Insert, true)?
+            check_write_table_acl(lake, ctx, merge.name, .Update, true)?
+            check_write_table_acl(lake, ctx, merge.name, .Delete, true)?
+        }
+        .Change { of, .. } => check_statement_acl(lake, of, now_sec)?
+        _ => fail .Forbidden { what: "permission denied: statement requires administrator privileges under ACL enforcement" },
+    }
+}
+
+priv fn statement_mutates(s: sql.Statement) -> bool {
+    match s {
+        .Query { .. } | .Explain { .. } | .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } | .Begin { .. } | .Commit | .Rollback => false,
+        _ => true,
+    }
+}
+
+priv fn check_write_table_acl(lake: Lake, ctx: auth.SecurityContext, name: Vec<str>, op: auth.TableOp, block_masked: bool) fails { Error } {
+    let resolved: Vec<str> = resolve_acl_path(lake, name)
+    let acc: auth.TableAccess = lake.acl.table_access(ctx, resolved, op)
+    if !acc.allowed { fail .Forbidden { what: "permission denied for table" } }
+    if block_masked {
+        let sel: auth.TableAccess = lake.acl.table_access(ctx, resolved, .Select)
+        if sel.masks.len() > 0 { fail .Forbidden { what: "permission denied: cannot modify a table with masked columns" } }
+    }
+}
+
+/// Enforces table-level SELECT ACLs before binding so unauthorized table reads fail with `Error.Forbidden` (403 / 42501).
+priv fn check_tables_acl(lake: Lake, tables: Vec<TableInfo>) fails { Error } {
+    if !lake.acl.enabled { return }
+    let .Some(ctx) = lake.caller else { fail .Forbidden { what: "permission denied: authentication required" } }
+    if !ctx.is_authenticated() { fail .Forbidden { what: "permission denied: authentication required" } }
+    for t in tables {
+        if t.held.len() > 0 || t.lent is .Some(_) { continue }
+        let acc: auth.TableAccess = lake.acl.table_access(ctx, t.path, .Select)
+        if !acc.allowed { fail .Forbidden { what: "permission denied for table ${path_text(t.path)}" } }
+    }
+}
+
+priv fn resolve_acl_path(lake: Lake, name: Vec<str>) -> Vec<str> {
+    if name.len() >= 3 || lake.space.len() == 0 { return name.clone() }
+    let out: Vec<str> = lake.space.clone()
+    out.append_cloned(name)
+    out
+}
+
+/// Resolves SQL `current_user`, `session_user`, `user`, `current_role`, and `iceblood_principal_*()`.
+priv fn principal_sql_value(b: Binder, name: str) -> Option<exec.Ex> {
+    let lc: str = std.text.lower(name)
+    match lc {
+        "current_user" | "session_user" | "user" => {
+            if b.caller is .Some(ctx) { .Some(exec.Ex.text(ctx.principal.sql_user())) } else { .Some(exec.Ex.text(USER)) }
+        }
+        "current_role" => {
+            if b.caller is .Some(ctx) {
+                let role: str = if ctx.active_role.len() > 0 { ctx.active_role.clone() } else { ctx.principal.sql_user() }
+                .Some(exec.Ex.text(role))
+            } else { .Some(exec.Ex.text(USER)) }
+        }
+        "iceblood_principal_id" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { ctx.principal.id.clone() } else { "anonymous" })),
+        "iceblood_principal_subject" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { ctx.principal.subject.clone() } else { "" })),
+        "iceblood_principal_provider" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { ctx.principal.provider_id.clone() } else { "anonymous" })),
+        "iceblood_principal_tenant" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { ctx.principal.tenant_id.clone() } else { "" })),
+        "iceblood_principal_email" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { ctx.principal.email.clone() } else { "" })),
+        "iceblood_principal_kind" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { auth.kind_name(ctx.principal.kind) } else { "anonymous" })),
+        "iceblood_principal_groups" => .Some(exec.Ex.text(if b.caller is .Some(ctx) { std.text.join(ctx.principal.groups, ",") } else { "" })),
+        _ => .None,
+    }
+}
+
+/// Enforces native table, column, tenant-row, and column-masking ACLs on a freshly bound table scan,
+/// wrapping restricted/masked scans inside a `Plan.Secure` optimizer barrier so predicates and
+/// join keys cannot probe raw unmasked values or cross-tenant rows.
+priv fn apply_table_acl(
+    mut b: Binder,
+    k: u64,
+    move plan: Plan,
+    mut made: Vec<Output>,
+    mut others: Vec<ScopeColumn>,
+) -> Plan fails { exec.Error } {
+    if !b.acl.enabled { return plan }
+    // Virtual/held/system tables produced internally (e.g. VALUES, SHOW) have no external table path.
+    if b.tables[k].held.len() > 0 || b.tables[k].lent is .Some(_) { return plan }
+    let .Some(ctx) = b.caller else { fail wrong("permission denied") }
+    if !ctx.is_authenticated() { fail wrong("permission denied") }
+    let path: Vec<str> = b.tables[k].path.clone()
+    let acc: auth.TableAccess = b.acl.table_access(ctx, path, .Select)
+    if !acc.allowed { fail wrong("permission denied for table") }
+
+    let is_admin: bool = b.acl.is_admin(ctx)
+    let needs_barrier: bool = false
+
+    // 1. Tenant row-level isolation filter (applied before any user predicate or projection).
+    if acc.tenant_column is .Some(tcol) && !is_admin {
+        needs_barrier = true
+        let found: Option<u64> = .None
+        for o in made {
+            if same_name(o.name, tcol) { found = .Some(o.id); break }
+        }
+        let pred: exec.Ex = if ctx.principal.tenant_id.len() == 0 {
+            // Caller lacks a tenant claim -> fail closed (0 rows visible).
+            exec.Ex.truth(false)
+        } else if found is .Some(cid) {
+            let col_ex: exec.Ex = col(b, cid)
+            let as_text: exec.Ex = if col_ex.typ == .Text { col_ex } else { exec.Ex.call1(.Cast, .Text, col_ex) }
+            exec.Ex.call2(.Eq, .Bool, as_text, exec.Ex.text(ctx.principal.tenant_id))
+        } else {
+            // Policy names a column absent from this table -> fail closed.
+            exec.Ex.truth(false)
+        }
+        plan = Plan.Filter { input: move plan, all: [pred] }
+    }
+
+    // 2. Column-level grant filtering & column masking (before any WHERE/JOIN/ORDER BY/SELECT sees the column).
+    if !acc.all_columns || acc.masks.len() > 0 {
+        needs_barrier = true
+        let kept_made: Vec<Output> = []
+        let proj_items: Vec<(u64, exec.Ex)> = []
+        let masked_any: bool = false
+        for o in made {
+            if !acc.allows_column(o.name) { continue }
+            if acc.mask_for(o.name) is .Some(mk) {
+                masked_any = true
+                let raw: exec.Ex = col(b, o.id)
+                let masked: exec.Ex = build_mask_expr(raw, mk)
+                let new_id: u64 = new_column(mut b, o.name, masked.typ)
+                proj_items.push((new_id, masked))
+                kept_made.push(Output { id: new_id, name: o.name.clone() })
+            } else {
+                proj_items.push((o.id, col(b, o.id)))
+                kept_made.push(o.clone())
+            }
+        }
+        // Drop ungranted struct subfields/hidden columns so they cannot be referenced either.
+        others.retain { sc => acc.allows_column(sc.name) }
+        if masked_any || kept_made.len() != made.len() {
+            plan = Plan.Project { input: move plan, items: move proj_items }
+        }
+        made = move kept_made
+    }
+
+    if needs_barrier {
+        return Plan.Secure { name: path_text(path), input: move plan }
+    }
+    plan
+}
+
+/// Builds a vectorized masking expression over `raw` for each built-in [[auth.MaskKind]].
+priv fn build_mask_expr(raw: exec.Ex, mk: auth.MaskKind) -> exec.Ex {
+    let as_text: exec.Ex = if raw.typ == .Text { raw.clone() } else { exec.Ex.call1(.Cast, .Text, raw.clone()) }
+    let is_null: exec.Ex = exec.Ex.call1(.IsNull, .Bool, raw.clone())
+    match mk {
+        .Null => exec.Ex.null(.Text),
+        .Redact => exec.Ex { op: .Case, typ: .Text, args: [is_null, exec.Ex.null(.Text), exec.Ex.text("***")] },
+        .LastFour => {
+            let len_ex: exec.Ex = exec.Ex.call1(.Call(.Length), .Int, as_text.clone())
+            let short: exec.Ex = exec.Ex.call2(.LessEq, .Bool, len_ex, exec.Ex.int(4))
+            let tail: exec.Ex = exec.Ex.call2(.Call(.Word(.Right)), .Text, as_text.clone(), exec.Ex.int(4))
+            let masked: exec.Ex = exec.Ex.call2(.Concat, .Text, exec.Ex.text("***"), tail)
+            exec.Ex { op: .Case, typ: .Text, args: [is_null, exec.Ex.null(.Text), short, as_text, masked] }
+        }
+        .EmailDomain => {
+            let at_pos: exec.Ex = exec.Ex.call2(.Call(.Word(.PlaceOf)), .Int, as_text.clone(), exec.Ex.text("@"))
+            let has_at: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), at_pos)
+            let domain: exec.Ex = exec.Ex { op: .Call(.Word(.SplitPart)), typ: .Text, args: [as_text, exec.Ex.text("@"), exec.Ex.int(2)] }
+            let masked: exec.Ex = exec.Ex.call2(.Concat, .Text, exec.Ex.text("***@"), domain)
+            exec.Ex { op: .Case, typ: .Text, args: [is_null, exec.Ex.null(.Text), has_at, masked, exec.Ex.text("***")] }
+        }
+        .YearOnly => {
+            let prefix: exec.Ex = exec.Ex.call2(.Call(.Word(.Left)), .Text, as_text, exec.Ex.int(4))
+            exec.Ex { op: .Case, typ: .Text, args: [is_null, exec.Ex.null(.Text), prefix] }
+        }
+    }
+}
+
+/// Filters discovered table names by the active ACL policy.
+priv fn filter_acl_tables(l: Lake, found: Vec<Vec<str>>) -> Vec<Vec<str>> {
+    if !l.acl.enabled { return found.clone() }
+    let .Some(ctx) = l.caller else { return [] }
+    [t.clone() for t in found if l.acl.can_discover_table(ctx, t)]
+}

@@ -1,0 +1,204 @@
+/// Unit tests for protocol-agnostic auth, OIDC, policy, capabilities, Browser SSO, SCRAM, OAUTHBEARER, limiter, and ACLs.
+namespace auth
+
+priv fn test_key(byte: u8) -> ([u8; 32], oauth.Key) fails { Error } {
+    let d: [u8; 32] = [0; 32]
+    d[31] = byte
+    let .Some(k) = oauth.key_from_p256_scalar("k$byte", d) else { fail .Unauthenticated { why: "bad test key" } }
+    (d, k)
+}
+
+priv fn make_test_config() -> (Config, [u8; 32], [u8; 32]) fails { Error } {
+    let (idp_d, idp_k) = test_key(7)?
+    let (cap_d, cap_k) = test_key(11)?
+    let cfg = Config {
+        static_token: "static-secret",
+        oidc: [OidcProfile {
+            name: "corp",
+            issuer: "https://idp.example.com",
+            audiences: ["iceblood"],
+            inline_jwks: [idp_k],
+            algorithms: ["ES256"],
+            subject_claims: ["oid", "sub"],
+            groups_claim: "groups",
+            roles_claim: "roles",
+            tenant_claim: "hd",
+            email_claim: "email",
+            required_claims: [("email_verified", "true")],
+        }],
+        api_keys: [ApiKeyEntry {
+            sha256_hex: std.enc.hex_str(std.crypto.sha256("ak_live_12345")),
+            subject: "ci-bot",
+            tenant_id: "acme",
+            groups: ["deploy"],
+            scopes: [SCOPE_EXECUTE.clone()],
+        }],
+        users: [ScramUser {
+            username: "alice",
+            verifier: ScramVerifier.from_password("hunter2", [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], MIN_SCRAM_ITERATIONS),
+            tenant_id: "acme",
+            email: "alice@acme.test",
+            groups: ["analysts"],
+            scopes: [SCOPE_EXECUTE.clone(), SCOPE_TRANSACTION.clone()],
+        }],
+        mtls: [MtlsIdentity {
+            fingerprint: "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            subject: "svc-etl",
+            tenant_id: "acme",
+            groups: ["etl"],
+            scopes: [SCOPE_EXECUTE.clone(), SCOPE_MUTATE.clone()],
+        }],
+        rules: [
+            PolicyRule { provider: "oidc:corp", group: "analytics", scopes: [SCOPE_EXECUTE.clone()] },
+            PolicyRule { provider: "oidc:corp", group: "role:writer", scopes: [SCOPE_MUTATE.clone(), SCOPE_TRANSACTION.clone()] },
+        ],
+        capability: .Some(CapabilityConfig {
+            issuer: "https://sql.example.com/cap",
+            audience: "iceblood-cap",
+            kid: "k11",
+            signing_d: .Some(cap_d),
+            verify_keys: [cap_k],
+            ttl_seconds: 60,
+        }),
+        browser_sso: .Some(BrowserSsoConfig {
+            profile: "oidc:corp",
+            client_id: "iceblood-cli",
+            authorization_endpoint: "https://idp.example.com/authorize",
+            token_endpoint: "https://idp.example.com/token",
+            redirect_uri: "https://sql.example.com/auth/browser/callback",
+        }),
+        temp_scram: TempScramConfig { enabled: true, ttl_seconds: 300, max_credentials: 10, max_per_binding: 2 },
+    }
+    (cfg, idp_d, cap_d)
+}
+
+test "OIDC policy separation ignores external scope claims and maps groups and roles" {
+    let (cfg, idp_d, _) = make_test_config()?
+    // Token claims an external admin scope, which MUST be ignored.
+    let claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"oid\":\"oid-1\",\"hd\":\"acme\",\"email\":\"a@acme.test\",\"email_verified\":true,\"groups\":[\"analytics\"],\"roles\":[\"writer\"],\"scope\":\"query:admin iceblood.write\",\"iat\":1000,\"nbf\":1000,\"exp\":2000}"
+    let tok: str = oauth.sign_es256("k7", "at+jwt", claims, idp_d)
+    let ctx: SecurityContext = authenticate_bearer(cfg, tok, [], 1500)?
+    assert ctx.principal.id == "oidc~corp~oid-1"
+    assert ctx.principal.subject == "oid-1"
+    assert ctx.principal.tenant_id == "acme"
+    assert ctx.principal.groups.contains("analytics") && ctx.principal.groups.contains("role:writer")
+    assert ctx.can_read() && ctx.can_write() && ctx.can_transact()
+    assert !ctx.is_admin()
+    // Hard expiry: now == exp is expired (no grace skew).
+    assert (try authenticate_bearer(cfg, tok, [], 2000)).is_err()
+    // Header round-trip for front -> engine principal seam.
+    let encoded: str = ctx.encode_header()
+    let decoded: SecurityContext = decode_header(encoded) ?? { assert false; return }
+    assert decoded.principal.id == ctx.principal.id && decoded.binding_id == ctx.binding_id && decoded.principal.tenant_id == "acme"
+}
+
+test "disjoint routing, API keys, mTLS conflicts, and capability non-chaining" {
+    let (cfg, idp_d, _) = make_test_config()?
+    let api_ctx: SecurityContext = authenticate_bearer(cfg, "ak_live_12345", [], 1500)?
+    assert api_ctx.principal.id == "api-key~ci-bot" && api_ctx.can_read() && !api_ctx.can_write()
+    // Conflicting bearer + mTLS cert fails closed.
+    assert (try authenticate_request(cfg, "ak_live_12345", "sha256:0000000000000000000000000000000000000000000000000000000000000001", .Some(3000), [], 1500)).is_err()
+    // Valid mTLS cert succeeds and caps at notAfter.
+    let mtls_ctx: SecurityContext = authenticate_request(cfg, "", "sha256:0000000000000000000000000000000000000000000000000000000000000001", .Some(1530), [], 1500)?
+    assert mtls_ctx.principal.id == "mtls~svc-etl" && mtls_ctx.grant.expires_at == .Some(1530)
+    // Mint short-lived capability capped by source expiry (1530 < 1500+60).
+    let .Some(cap_cfg) = cfg.capability else { assert false; return }
+    let minted: MintedCapability = mint_capability(cap_cfg, mtls_ctx, "jti-1", 1500)?
+    assert minted.expires_at == 1530 && minted.expires_in == 30
+    let cap_ctx: SecurityContext = authenticate_bearer(cfg, minted.access_token, [], 1510)?
+    assert cap_ctx.principal.auth_method == .Capability && cap_ctx.principal.id == "mtls~svc-etl"
+    // Cannot chain capability from capability.
+    assert (try mint_capability(cap_cfg, cap_ctx, "jti-2", 1510)).is_err()
+    // Unknown issuer never falls back to static token or API keys.
+    let bad_tok: str = oauth.sign_es256("k7", "at+jwt", "{\"iss\":\"https://evil.example\",\"aud\":\"iceblood\",\"sub\":\"x\",\"exp\":2000}", idp_d)
+    assert (try authenticate_bearer(cfg, bad_tok, [], 1500)).is_err()
+}
+
+test "SCRAM-SHA-256 handshake, PgWire OAUTHBEARER, temp SCRAM, and Flight sessions" {
+    let (cfg, idp_d, _) = make_test_config()?
+    let secret: [u8] = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let limiter: LoginLimiter = LoginLimiter.new()
+    let temp: TempScramStore = TempScramStore.new(cfg.temp_scram)
+
+    // Basic auth succeeds for alice, throttles after 5 failures.
+    let uctx: SecurityContext = authenticate_basic(cfg, mut limiter, mut temp, secret, "alice", "hunter2", "203.0.113.5:5432", 1000)?
+    assert uctx.principal.id == "local~alice"
+    for _ in 0..6 { let _ = try authenticate_basic(cfg, mut limiter, mut temp, secret, "alice", "wrong", "203.0.113.5:5432", 1000) }
+    assert (try authenticate_basic(cfg, mut limiter, mut temp, secret, "alice", "hunter2", "203.0.113.5:5432", 1000)) is .Err(.Throttled { .. })
+
+    // Full SCRAM-SHA-256 SASL exchange for alice.
+    let (v, _, synth) = lookup_scram_user(cfg, mut temp, secret, "alice", 1000)
+    assert !synth
+    let (ch, sfirst) = scram_start("n,,n=alice,r=clientnonce1234", [9u8, 8, 7, 6, 5, 4, 3, 2], v, synth)?
+    let salted: [u8; 32] = pbkdf2_sha256("hunter2", v.salt, v.iterations)
+    let ckey: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    let skey: [u8; 32] = std.crypto.sha256(ckey)
+    let without_p: str = "c=biws,r=${ch.full_nonce}"
+    let auth_msg: str = "${ch.client_first_bare},$sfirst,$without_p"
+    let csig: [u8; 32] = std.crypto.hmac_sha256(skey, auth_msg)
+    let proof: [u8; 32] = [0; 32]
+    for i in 0..32 { proof[i] = ckey[i] ^ csig[i] }
+    let sfinal: str = scram_finish(ch, "$without_p,p=${std.enc.base64_str(proof, .Standard)}")?
+    assert sfinal.starts_with("v=")
+
+    // PgWire SASL OAUTHBEARER validates startup user against subject or email.
+    let claims: str = "{\"iss\":\"https://idp.example.com\",\"aud\":\"iceblood\",\"sub\":\"u1\",\"oid\":\"oid-1\",\"hd\":\"acme\",\"email\":\"a@acme.test\",\"email_verified\":true,\"groups\":[\"analytics\"],\"iat\":1000,\"nbf\":1000,\"exp\":2000}"
+    let tok: str = oauth.sign_es256("k7", "at+jwt", claims, idp_d)
+    let msg: str = "n,,\u{01}auth=Bearer $tok\u{01}\u{01}"
+    let pg_ctx: SecurityContext = authenticate_oauthbearer(cfg, "a@acme.test", msg, SCOPE_EXECUTE, [], 1500)?
+    assert pg_ctx.principal.subject == "oid-1"
+    assert (try authenticate_oauthbearer(cfg, "other@acme.test", msg, SCOPE_EXECUTE, [], 1500)).is_err()
+
+    // Temp SCRAM issuance + lookup + per-binding cap (2).
+    let t1: IssuedTempScram = temp.issue(pg_ctx, [1u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 10], [1u8; 16], 1500)?
+    assert t1.username.starts_with("df_")
+    let _ = temp.issue(pg_ctx, [2u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 11], [2u8; 16], 1500)?
+    assert (try temp.issue(pg_ctx, [3u8, 2, 3, 4], [5u8, 6, 7, 8, 9, 12], [3u8; 16], 1500)) is .Err(.Throttled { .. })
+    let tctx: SecurityContext = authenticate_basic(cfg, mut limiter, mut temp, secret, t1.username, t1.password, "127.0.0.1:5432", 1500)?
+    assert tctx.binding_id == pg_ctx.binding_id
+
+    // Flight SQL session cookie binding prevents cross-principal reuse.
+    let fstore: FlightSessionStore = FlightSessionStore.new()
+    fstore.create("cookie-1", pg_ctx, 1500)
+    assert fstore.bind_cookie("cookie-1", pg_ctx, 1510)
+    assert !fstore.bind_cookie("cookie-1", uctx, 1510)
+}
+
+test "Browser SSO PKCE double-binding and confirmation code" {
+    let (cfg, _, _) = make_test_config()?
+    let .Some(bcfg) = cfg.browser_sso else { assert false; return }
+    let broker: BrowserBroker = BrowserBroker.new()
+    let verifier: str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    let challenge: str = pkce_s256(verifier)
+    let started: BrowserStarted = broker.start(bcfg, challenge, "198.51.100.10:12345", 0, BrowserStartEntropy { login_id: "lid-1", state: "st-1", nonce: "nc-1", provider_verifier: "prov-ver-123456789012345678901234567890123456" }, 1000)?
+    assert started.authorization_url.contains("code_challenge_method=S256")
+    assert broker.poll_or_renew("lid-1", verifier, "", 1005) is .Pending
+    let consumed: ConsumedCallback = broker.consume_callback("st-1", 1010) ?? { assert false; return }
+    // State consumed once (replay refused).
+    assert broker.consume_callback("st-1", 1010) is .None
+    let code: str = broker.finish_callback(consumed, "id-token-jwt", 2500, [0x12u8, 0x34, 0x56, 0x78, 0x9a], 1010)
+    assert code.len() == 9 && code[4..5] == "-"
+    // Wrong confirmation code rejected; valid code (case/hyphen insensitive) succeeds; renewal works without code.
+    assert broker.poll_or_renew("lid-1", verifier, "0000-0000", 1015) is .Denied { status: 401, .. }
+    assert broker.poll_or_renew("lid-1", verifier, std.text.lower(code).replace("-", " "), 1016) is .Ready { id_token: "id-token-jwt", .. }
+    assert broker.poll_or_renew("lid-1", verifier, "", 1050) is .Ready { id_token: "id-token-jwt", .. }
+}
+
+test "ACL policy roles, inheritance, column grants, masking, and tenant filters" {
+    let json: str = "{\"acl\":{\"enabled\":true,\"admins\":[\"local~admin\"],\"roles\":[{\"name\":\"base\",\"catalogs\":[\"prod\"],\"schemas\":[\"sales\"],\"tables\":[{\"table\":\"prod.sales.orders\",\"ops\":[\"select\"],\"columns\":[\"id\",\"email\"],\"masks\":{\"email\":\"email_domain\"}}]},{\"name\":\"senior\",\"inherits\":[\"base\"],\"tables\":[{\"table\":\"prod.sales.orders\",\"ops\":[\"select\"],\"columns\":[\"total\"]}]}],\"bindings\":[{\"role\":\"senior\",\"provider\":\"oidc:corp\",\"group\":\"analytics\"}],\"tenant_policies\":[{\"table\":\"prod.sales.orders\",\"column\":\"tenant_id\"}]}}"
+    let cfg: Config = parse_config(std.bytes.of_str(json))?
+    let ctx = SecurityContext {
+        principal: Principal { id: "oidc~corp~u1", subject: "u1", provider_id: "oidc:corp", kind: .Human, tenant_id: "acme", groups: ["analytics"], auth_method: .OidcToken },
+        grant: ExecutionGrant { scopes: [SCOPE_EXECUTE.clone()] },
+        binding_id: "b1",
+    }
+    let acc: TableAccess = cfg.acl.table_access(ctx, ["prod", "sales", "orders"], .Select)
+    assert acc.allowed && !acc.all_columns
+    assert acc.allows_column("id") && acc.allows_column("email") && acc.allows_column("total")
+    assert !acc.allows_column("secret_notes")
+    assert acc.mask_for("email") == .Some(.EmailDomain)
+    assert acc.mask_for("id") is .None
+    assert acc.tenant_column == .Some("tenant_id")
+    // Write denied because neither scope nor role grants INSERT.
+    assert !cfg.acl.table_access(ctx, ["prod", "sales", "orders"], .Insert).allowed
+}

@@ -1,0 +1,10 @@
+/// `auth`: protocol-agnostic authentication, OIDC, SCRAM-SHA-256, OAUTHBEARER, capabilities,
+/// Browser SSO, authorization policies, and ACL definitions shared across HTTP, MCP, Arrow Flight,
+/// PostgreSQL wire protocol, and the engine principal seam.
+Package {
+    name: "auth"
+    deps: [
+        Dep { name: "oauth", source: .Path { path: "../oauth" } }
+        Dep { name: "tls", source: .Path { path: "../tls" } }
+    ]
+}

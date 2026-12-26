@@ -1,0 +1,112 @@
+/// End-to-end tests for the native Engine Principal Seam and table/column/row/masking ACLs.
+namespace engine
+
+priv fn acl_ctx(sub: str, tenant: str, groups: Vec<str>, scopes: Vec<str>) -> auth.SecurityContext {
+    auth.SecurityContext {
+        principal: auth.Principal {
+            id: "oidc~corp~$sub", subject: sub.clone(), provider_id: "oidc:corp",
+            kind: .Human, tenant_id: tenant.clone(), email: "$sub@acme.test",
+            groups: groups.clone(), auth_method: .OidcToken,
+        },
+        grant: auth.ExecutionGrant { scopes: scopes.clone() },
+        binding_id: auth.derive_binding_id("oidc:corp", sub),
+    }
+}
+
+priv fn run_text(mut lake: Lake, pool: objstore.Pool, sql_text: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let limits = Limits { scan: scan.ScanOptions { workers: 2 }, dir: std.sys.temp_dir() }
+    let a: Answer = execute(sql_text, [], mut lake, pool, limits)?
+    defer a.close()
+    let out: Vec<str> = []
+    for r in 0..a.rows() {
+        let cells: Vec<str> = [a.show(r, c) for c in 0..a.names.len()]
+        out.push(std.text.join(cells, "|"))
+    }
+    out
+}
+
+test "principal seam exposes current_user and iceblood_principal functions and fails closed when enforced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).requiring_principals()
+        defer lake.close()
+
+        // Without a bound principal, enforcement fails closed.
+        assert (try run_text(mut lake, pool, "select 1")) is .Err(.Forbidden { .. })
+
+        // With an authenticated principal, SQL identity functions return verified claims.
+        let alice: auth.SecurityContext = acl_ctx("alice", "acme", ["analytics", "role:reader"], [auth.SCOPE_EXECUTE.clone()])
+        lake.bind_caller(.Some(alice))
+        let rows: Vec<str> = run_text(mut lake, pool, "select current_user, session_user, iceblood_principal_id(), iceblood_principal_provider(), iceblood_principal_tenant(), iceblood_principal_email(), iceblood_principal_groups()")?
+        assert rows == ["alice|alice|oidc~corp~alice|oidc:corp|acme|alice@acme.test|analytics,role:reader"]
+
+        // Read-only grant cannot write even when the lake itself allows writes.
+        assert (try run_text(mut lake, pool, "create table t (a int)")) is .Err(.Forbidden { .. })
+    }
+}
+
+test "native ACL enforces table grants, column grants, masking, tenant rows, and Plan.Secure barrier" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        let _ = asked_within(dir, "create table customers (id int, tenant_id varchar, email varchar, ssn varchar, birth varchar, secret varchar)")?
+        let _ = asked_within(dir, "insert into customers values (1, 'acme', 'alice@acme.test', '123-45-6789', '1990-05-12', 'top1'), (2, 'beta', 'bob@beta.test', '999-88-7777', '1985-11-01', 'top2'), (3, 'acme', 'carol@acme.test', '555-12-3456', '2001-03-04', 'top3')")?
+        let _ = asked_within(dir, "create table payroll (id int, salary int)")?
+        let _ = asked_within(dir, "insert into payroll values (1, 100000)")?
+
+        let policy = auth.AclPolicy {
+            enabled: true,
+            admins: ["oidc~corp~root"],
+            roles: [auth.AclRole {
+                name: "analyst",
+                tables: [auth.TableGrant {
+                    table: "customers",
+                    ops: [.Select],
+                    columns: ["id", "email", "ssn", "birth"],
+                    masks: [
+                        auth.ColumnMask { column: "email", mask: .EmailDomain },
+                        auth.ColumnMask { column: "ssn", mask: .LastFour },
+                        auth.ColumnMask { column: "birth", mask: .YearOnly },
+                    ],
+                }],
+            }],
+            bindings: [auth.RoleBinding { role: "analyst", provider: "oidc:corp", group: "analytics" }],
+            tenant_policies: [auth.TenantPolicy { table: "customers", column: "tenant_id" }],
+        }
+
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir).with_acl(policy)
+        defer lake.close()
+
+        // Analyst in tenant 'acme' sees only acme rows, only granted columns, and masked values.
+        let alice: auth.SecurityContext = acl_ctx("alice", "acme", ["analytics"], [auth.SCOPE_EXECUTE.clone()])
+        lake.bind_caller(.Some(alice))
+        let rows: Vec<str> = run_text(mut lake, pool, "select id, email, ssn, birth from customers order by id")?
+        assert rows == ["1|***@acme.test|***6789|1990", "3|***@acme.test|***3456|2001"]
+
+        // Ungranted column is hidden (not visible in scope).
+        assert (try run_text(mut lake, pool, "select secret from customers")).is_err()
+        // Ungranted table is denied.
+        assert (try run_text(mut lake, pool, "select * from payroll")).is_err()
+        // Plan.Secure barrier prevents probing raw unmasked values via WHERE or division-by-zero oracle.
+        let probe: Vec<str> = run_text(mut lake, pool, "select id from customers where ssn = '123-45-6789'")?
+        assert probe.len() == 0
+        // Metadata discovery only lists granted tables.
+        let listed: Vec<Vec<str>> = lake.tables([], pool)?
+        assert listed.len() == 1 && listed[0] == ["customers"]
+
+        // Caller without a tenant sees zero rows (fail closed).
+        let no_tenant: auth.SecurityContext = acl_ctx("eve", "", ["analytics"], [auth.SCOPE_EXECUTE.clone()])
+        lake.bind_caller(.Some(no_tenant))
+        let empty: Vec<str> = run_text(mut lake, pool, "select id from customers")?
+        assert empty.len() == 0
+
+        // Admin with query:admin scope sees all rows, unmasked columns, and all tables.
+        let root: auth.SecurityContext = acl_ctx("root", "", [], [auth.SCOPE_EXECUTE.clone(), auth.SCOPE_ADMIN.clone()])
+        lake.bind_caller(.Some(root))
+        let all_rows: Vec<str> = run_text(mut lake, pool, "select id, ssn, secret from customers order by id")?
+        assert all_rows.len() == 3 && all_rows[1] == "2|999-88-7777|top2"
+    }
+}

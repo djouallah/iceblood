@@ -65,6 +65,12 @@ pub struct Config {
     pub stdio: bool = false,
     /// Whether clients come over HTTPS.
     pub secure: bool = false,
+    /// Protocol-agnostic authentication, OIDC, capability, Browser SSO, temp-SCRAM, and ACL configuration.
+    pub auth: auth.Config = auth.Config {},
+    /// Path to `--auth-config` JSON file (forwarded to engine subprocesses for ACL enforcement).
+    pub auth_config_path: str = "",
+    /// Require an authenticated principal on every engine statement (`--require-principals`).
+    pub require_principals: bool = false,
 }
 
 @derive(Show)
@@ -125,14 +131,16 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
     // Commits run without a query slot.
     let threads: Threads = if cfg.engine { engine_threads(cfg.workers, most) } else { front_threads(cfg.queries + cfg.trials + cfg.max_transactions, all_hands(cfg), most) }
     let temp: str = if fronts && cfg.memory != std.u64.MAX { cfg.temp.clone() } else { "" }
+    let rand_secret: Vec<u8> = std.sys.Random.bytes(32) catch { _ => [1u8; 32].to_vec() }
     let s = Site {
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), line: std.sync.Mutex.new<Line>(Line.new(n, if fronts { cfg.trials } else { 0 })), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
         waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(threads.slow)), threads: threads, queries: std.sync.Mutex.new<Registry>(Registry.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.trials, cfg.max_transactions) } else { 0 }, temp)),
-        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), out: move out,
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), agent: Agent.new(cfg), auth_state: AuthState.new(cfg, rand_secret), out: move out,
     }
     let end: Result<(), ServeError> = try { if cfg.stdio { chat(s)? } else { listen(s, secret, ready, parting)? } }
-    let Site { slots: old, out: traces, queries, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent } = move s
+    let Site { slots: old, out: traces, queries, flowing, free, fleet, crowd, cfg: _, line, bell: old_bell, waiting: _, bodies: _, threads: _, transactions, transaction_slots: _, agent, auth_state } = move s
+    auth_state.close()
     agent.close()
     fleet.into_inner().close()
     crowd.release_mutex()
@@ -176,6 +184,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> (), parti
         if parting is .Some(p) { crew.push_linear(fork { part(s, p) }) }
         if s.cfg.program.len() > 0 { crew.push_linear(fork { hire_hands(s) }) }
         crew.push_linear(fork { keep_keys(s, |why: str| { complain(why) }) })
+        crew.push_linear(fork { keep_all_keys(s, |why: str| { complain(why) }) })
         crew.push_linear(fork { hire(s, hall) })
         recruit(hall)
         let e: Option<std.sys.IoError> = try {
@@ -189,6 +198,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> (), parti
         s.agent.quick.close()
         s.agent.hires.close()
         s.agent.ring.pokes.close()
+        s.auth_state.pokes.close()
         if parting is .Some(p) { p.asked.notify_all() }
         Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move crew) { move t => t.join_ok() }
         e
@@ -405,7 +415,7 @@ priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
                     c.seen = 0
                     c.asked_ns = std.perf.now_ns()
                     c.pace = new_pace(if s.cfg.engine { ENGINE_PATIENCE_NS } else { PATIENCE_NS })
-                    if !admit(mut c, mut d, s, q)? { break false }
+                    if !admit(mut c, mut d, s, mut q)? { break false }
                     let n: u64 = q.body_len
                     c.asked = .Some(q)
                     n

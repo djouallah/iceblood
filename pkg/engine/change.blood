@@ -178,6 +178,7 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         let (of, own) = lake.executing(call, text, limits, pool)?
         return run_parsed(of, own, known, mut lake, pool, limits, flow)?
     }
+    check_statement_acl(lake, s, lake.now() / 1_000_000)?
     let j = Job { text: text.clone(), known: known.clone(), limits: limits.clone(), zone: lake.kept.zone.clone(), arrows: lake.kept.arrows, collation: lake.kept.collation.clone() }
     if s is .Begin { .. } | .Commit | .Rollback {
         take_turn(s, mut lake, pool)?
@@ -392,6 +393,7 @@ pub fn columns_of(given: str, values: Vec<Value>, mut lake: Lake, pool: objstore
         text = move own
     }
     if s is .Stepped { steps, of } { s = without_steps(steps, of, text, known, mut lake, pool)? }
+    check_statement_acl(lake, s, lake.now() / 1_000_000)?
     match s {
         .Query { query } => prepare_query(query, text, known, mut lake, pool)?.columns(),
         .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas { .. } | .ShowDatabases | .ShowIndexes { .. } => shape_shown(s),

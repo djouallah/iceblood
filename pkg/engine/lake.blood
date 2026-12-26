@@ -26,7 +26,9 @@ pub fn Lake.namespaces(mut l: Lake, parent: Vec<str>, pool: objstore.Pool) -> Ve
 }
 
 /// The tables of a namespace, or of the one that names without a namespace are in, but for those that keep sequences.
-pub fn Lake.tables(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } { [t.clone() for t in l.tables_too(space, pool)? if !is_numbers(t)] }
+pub fn Lake.tables(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    filter_acl_tables(l, [t.clone() for t in l.tables_too(space, pool)? if !is_numbers(t)])
+}
 
 /// The same with those.
 fn Lake.tables_too(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {

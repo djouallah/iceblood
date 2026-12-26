@@ -27,6 +27,8 @@ priv const USAGE: str = "usage: iceblood serve [options]
   --oauth-issuer URL let clients of /mcp in with access tokens of this identity provider
   --public-url URL   the address at which those clients reach this server, without /mcp
   --oauth-audience X another name of this server in those tokens, beside the public address of /mcp
+  --auth-config PATH JSON config for multi-provider OIDC, policy rules, API keys, SCRAM users, capabilities, Browser SSO, and ACLs (or ICEBLOOD_AUTH_CONFIG)
+  --require-principals  fail closed on any query without an authenticated principal
   --allow-paths      let queries name any path or URL that the server can read, not only its tables
   --allow-writes     let statements make and change tables, not only read them
   --transactions N   transactions that may be open at once with --allow-writes, each in a process of its own (default 4)
@@ -138,6 +140,10 @@ priv fn parse(xs: Vec<str>, token: str) -> Args needs { std.sys.Fs, std.sys.Env,
             a.start.bare = true
             continue
         }
+        if x == "--require-principals" {
+            a.cfg.require_principals = true
+            continue
+        }
         if i >= xs.len() { fail BadArg { msg: "$x isn't an option, or needs a value\n\n$USAGE" } }
         let v: str = xs[i].clone()
         i += 1
@@ -176,18 +182,27 @@ priv fn parse(xs: Vec<str>, token: str) -> Args needs { std.sys.Fs, std.sys.Env,
                 a.cfg.public = if v.ends_with("/") { v[0..v.len() - 1].clone() } else { move v }
             }
             "--oauth-audience" => { a.cfg.audiences.push(move v) }
+            "--auth-config" => { a.cfg.auth_config_path = move v }
             "--temp" => { a.cfg.temp = move v }
             "--cert" => { a.cert = move v }
             "--key" => { a.key = move v }
             _ => fail BadArg { msg: "unknown option $x\n\n$USAGE" },
         }
     }
+    if a.cfg.auth_config_path.len() == 0 {
+        if std.sys.Env.var("ICEBLOOD_AUTH_CONFIG") is .Some(p) && p.len() > 0 { a.cfg.auth_config_path = p }
+    }
+    if a.cfg.auth_config_path.len() > 0 {
+        let raw: Vec<u8> = std.sys.Fs.read(a.cfg.auth_config_path) catch { _ => fail BadArg { msg: "can't read auth config ${a.cfg.auth_config_path}" } }
+        a.cfg.auth = auth.parse_config(raw) catch { auth.ConfigError { what } => fail BadArg { msg: "invalid auth config ${a.cfg.auth_config_path}: $what" } }
+        if a.cfg.auth.acl.enabled { a.cfg.require_principals = true }
+    }
     let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(a.cfg.address) catch { _ => fail BadArg { msg: "--listen takes an address and a port, like 0.0.0.0:8123" } }
     let ip: str = at.with_port(0).text()
     if (a.cfg.issuer.len() == 0) != (a.cfg.public.len() == 0) { fail BadArg { msg: "--oauth-issuer and --public-url go together" } }
     if a.cfg.audiences.len() > 0 && a.cfg.issuer.len() == 0 { fail BadArg { msg: "--oauth-audience goes with --oauth-issuer" } }
     if a.cfg.issuer.len() > 0 { a.cfg.audiences.push("${a.cfg.public}/mcp") }
-    if token.len() == 0 && a.cfg.issuer.len() == 0 && !ip.starts_with("127.") && !ip.starts_with("[::1]") { fail BadArg { msg: "set ICEBLOOD_TOKEN to listen on ${a.cfg.address}, which other machines can reach" } }
+    if token.len() == 0 && a.cfg.issuer.len() == 0 && !a.cfg.auth.has_auth() && !ip.starts_with("127.") && !ip.starts_with("[::1]") { fail BadArg { msg: "set ICEBLOOD_TOKEN or --auth-config to listen on ${a.cfg.address}, which other machines can reach" } }
     if (a.cert.len() == 0) != (a.key.len() == 0) { fail BadArg { msg: "--cert and --key go together" } }
     if a.writes { a.cfg.max_transactions = transactions }
     if total is .Some(_) && a.cfg.memory != std.u64.MAX { fail BadArg { msg: "--total-memory is what queries divide, and --memory what each has: give one of them" } }
@@ -209,7 +224,9 @@ priv fn open_lake(a: Args, move start: engine.Lake, pool: objstore.Pool) -> engi
     let l: engine.Lake = start.alone()
     l.reach(pool) catch { e => fail .Catalog { error: e.clone() } }
     let mine: engine.Lake = if a.writes { move l } else { l.read_only() }
-    if a.paths { move mine } else { mine.closed() }
+    let bounded: engine.Lake = if a.paths { move mine } else { mine.closed() }
+    let guarded: engine.Lake = if a.cfg.auth.acl.enabled { bounded.with_acl(a.cfg.auth.acl) } else { move bounded }
+    if a.cfg.require_principals { guarded.requiring_principals() } else { move guarded }
 }
 
 priv fn open_tls(a: Args) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { BadArg } {
@@ -304,8 +321,9 @@ priv fn run_engine(xs: Vec<str>) -> u8
     objstore.leave_no_core()
     a.cfg.queries = 1
     a.cfg.engine = true
-    // Only the server that started this one talks to it, with the secret.
+    // Only the server that started this one talks to it, with the secret. Engine subprocesses keep only the ACL policy.
     a.cfg.issuer = ""
+    a.cfg.auth = auth.Config { acl: a.cfg.auth.acl.clone() }
     let out: Option<std.sync.Shared<otlp.Exporter>> = open_traces(true)
     let proxy: str = std.sys.Env.var("HTTPS_PROXY") ?? ""
     defer close_traces(move out)

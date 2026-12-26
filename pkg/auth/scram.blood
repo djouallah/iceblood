@@ -1,0 +1,178 @@
+/// RFC 5802 / RFC 7677 SCRAM-SHA-256 verifiers & server state machine (for PostgreSQL wire protocol
+/// and Flight SQL / HTTP Basic) plus RFC 7628 SASL `OAUTHBEARER` parser.
+namespace auth
+
+/// Default PBKDF2-HMAC-SHA256 iteration count (matches DuckFlight).
+pub const DEFAULT_SCRAM_ITERATIONS: u32 = 10_000
+pub const MIN_SCRAM_ITERATIONS: u32 = 4_096
+pub const MAX_SCRAM_ITERATIONS: u32 = 600_000
+
+/// At-rest SCRAM-SHA-256 password verifier. Never stores plaintext passwords or SaltedPassword.
+@derive(Eq, Show)
+pub struct ScramVerifier {
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+    pub stored_key: Vec<u8>,
+    pub server_key: Vec<u8>,
+}
+
+/// Parsed RFC 7628 SASL `OAUTHBEARER` client initial response (`n,a=<user>,\x01auth=Bearer <tok>\x01\x01`).
+@derive(Eq, Show)
+pub struct OauthBearerMsg {
+    pub authzid: str,
+    pub bearer: str,
+    pub host: str,
+    pub port: str,
+}
+
+/// Server-side SCRAM-SHA-256 handshake state for one PostgreSQL wire connection.
+@derive(Eq, Show)
+pub struct ScramChallenge {
+    pub username: str,
+    pub client_first_bare: str,
+    pub server_first: str,
+    pub full_nonce: str,
+    pub verifier: ScramVerifier,
+    /// True when generated synthetically for an unknown user (always fails proof verification).
+    pub synthetic: bool,
+}
+
+/// Error during SCRAM or OAUTHBEARER wire parsing/verification.
+@derive(Eq, Show)
+pub struct SaslError { pub what: str }
+
+/// Computes PBKDF2-HMAC-SHA256(password, salt, iterations) -> 32 bytes.
+pub fn pbkdf2_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] {
+    let salt_block: std.bytes.Bytes = std.bytes.Bytes.with_capacity(salt.len() + 4)
+    salt_block.push_bytes(salt)
+    salt_block.push_byte(0)
+    salt_block.push_byte(0)
+    salt_block.push_byte(0)
+    salt_block.push_byte(1)
+    let u: [u8; 32] = std.crypto.hmac_sha256(password, salt_block.view_of())
+    let out: [u8; 32] = u
+    let i: u32 = 1
+    while i < iterations {
+        u = std.crypto.hmac_sha256(password, u)
+        for k in 0..32 { out[k] = out[k] ^ u[k] }
+        i += 1
+    }
+    out
+}
+
+/// Builds a [[ScramVerifier]] from a plaintext password, random salt, and iteration count.
+pub fn ScramVerifier.from_password(password: str, salt: Vec<u8>, iterations: u32) -> ScramVerifier {
+    let salted: [u8; 32] = pbkdf2_sha256(std.bytes.of_str(password), salt, iterations)
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Server Key")
+    ScramVerifier { salt: salt.clone(), iterations: iterations, stored_key: stored_key.to_vec(), server_key: server_key.to_vec() }
+}
+
+/// Constant-time password verification for Basic auth (HTTP / Arrow Flight `DoHandshake`).
+pub fn ScramVerifier.verify_password(v: ScramVerifier, password: str) -> bool {
+    if v.stored_key.len() != 32 || v.iterations < MIN_SCRAM_ITERATIONS { return false }
+    let salted: [u8; 32] = pbkdf2_sha256(std.bytes.of_str(password), v.salt, v.iterations)
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted, "Client Key")
+    let computed: [u8; 32] = std.crypto.sha256(client_key)
+    std.crypto.ct_eq(computed, v.stored_key)
+}
+
+/// Deterministic synthetic verifier for unknown/passwordless users so SCRAM fails identically to wrong passwords.
+pub fn synthetic_verifier(process_secret: [u8], username: str, iterations: u32) -> ScramVerifier {
+    let h: [u8; 32] = std.crypto.hmac_sha256(process_secret, "scram-salt\x00$username")
+    let k1: [u8; 32] = std.crypto.hmac_sha256(process_secret, "scram-stored\x00$username")
+    let k2: [u8; 32] = std.crypto.hmac_sha256(process_secret, "scram-server\x00$username")
+    ScramVerifier { salt: h[0..16].to_vec(), iterations: iterations, stored_key: k1.to_vec(), server_key: k2.to_vec() }
+}
+
+/// Equalizes CPU work on unknown Basic-auth usernames to mitigate timing enumeration.
+pub fn equalize_password_work(process_secret: [u8], username: str, password: str, iterations: u32) {
+    let fake: ScramVerifier = synthetic_verifier(process_secret, username, iterations)
+    let _ = fake.verify_password(password)
+}
+
+/// Step 1 of SASL SCRAM-SHA-256: parses `client-first-message` and builds `server-first-message`.
+pub fn scram_start(client_first: str, server_nonce_bytes: [u8], verifier: ScramVerifier, synthetic: bool) -> (ScramChallenge, str) fails { SaslError } {
+    // Expect GS2 header `n,,` or `n,a=...,` or `y,,` (no channel binding `p=`).
+    if !(client_first.starts_with("n,") || client_first.starts_with("y,")) { fail SaslError { what: "unsupported SCRAM GS2 header" } }
+    let first_comma: u64 = (try client_first.find(",")).ok() ?? fail SaslError { what: "malformed SCRAM client-first" }
+    let rest1: str = client_first[first_comma + 1..client_first.len()].clone()
+    let second_comma: u64 = (try rest1.find(",")).ok() ?? fail SaslError { what: "malformed SCRAM client-first" }
+    let bare: str = rest1[second_comma + 1..rest1.len()].clone()
+    let username: str = ""
+    let cnonce: str = ""
+    for part in bare.split(",") {
+        if part.starts_with("n=") { username = scram_unescape(part[2..part.len()].clone()) }
+        else if part.starts_with("r=") { cnonce = part[2..part.len()].clone() }
+    }
+    if cnonce.len() < 8 || cnonce.len() > 256 { fail SaslError { what: "invalid SCRAM client nonce" } }
+    let snonce: str = std.enc.base64_str(server_nonce_bytes, .Standard)
+    let full_nonce: str = "$cnonce$snonce"
+    let salt_b64: str = std.enc.base64_str(verifier.salt, .Standard)
+    let server_first: str = "r=$full_nonce,s=$salt_b64,i=${verifier.iterations}"
+    let ch = ScramChallenge {
+        username: username, client_first_bare: bare, server_first: server_first.clone(),
+        full_nonce: full_nonce, verifier: verifier.clone(), synthetic: synthetic,
+    }
+    (ch, server_first)
+}
+
+/// Step 2 of SASL SCRAM-SHA-256: verifies `client-final-message` and returns `server-final-message` (`v=...`).
+pub fn scram_finish(ch: ScramChallenge, client_final: str) -> str fails { SaslError } {
+    let proof_idx: u64 = (try client_final.find(",p=")).ok() ?? fail SaslError { what: "missing SCRAM proof" }
+    let without_proof: str = client_final[0..proof_idx].clone()
+    let proof_b64: str = client_final[proof_idx + 3..client_final.len()].clone()
+    let r_val: str = ""
+    for part in without_proof.split(",") {
+        if part.starts_with("r=") { r_val = part[2..part.len()].clone() }
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(r_val), std.bytes.of_str(ch.full_nonce)) { fail SaslError { what: "SCRAM nonce mismatch" } }
+    let proof: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(proof_b64), .Standard)).ok() ?? fail SaslError { what: "invalid SCRAM proof base64" }
+    if proof.len() != 32 || ch.verifier.stored_key.len() != 32 || ch.verifier.server_key.len() != 32 { fail SaslError { what: "invalid SCRAM proof length" } }
+    let auth_msg: str = "${ch.client_first_bare},${ch.server_first},$without_proof"
+    let client_sig: [u8; 32] = std.crypto.hmac_sha256(ch.verifier.stored_key, auth_msg)
+    let recovered_key: [u8; 32] = [0; 32]
+    for i in 0..32 { recovered_key[i] = proof[i] ^ client_sig[i] }
+    let computed_stored: [u8; 32] = std.crypto.sha256(recovered_key)
+    let ok: bool = std.crypto.ct_eq(computed_stored, ch.verifier.stored_key) && !ch.synthetic
+    if !ok { fail SaslError { what: "SCRAM authentication failed" } }
+    let server_sig: [u8; 32] = std.crypto.hmac_sha256(ch.verifier.server_key, auth_msg)
+    "v=${std.enc.base64_str(server_sig, .Standard)}"
+}
+
+priv fn scram_unescape(s: str) -> str { s.replace("=2C", ",").replace("=3D", "=") }
+
+/// Parses an RFC 7628 SASL `OAUTHBEARER` client initial response.
+/// Wire format: `n,[a=<authzid>],\x01auth=Bearer <token>\x01[host=...]\x01[port=...]\x01\x01`
+pub fn parse_oauthbearer(raw: str) -> OauthBearerMsg fails { SaslError } {
+    if raw.len() == 0 || raw.len() > 20_000 { fail SaslError { what: "OAUTHBEARER message out of bounds" } }
+    let parts: Vec<str> = raw.split("\u{01}")
+    if parts.len() < 3 { fail SaslError { what: "malformed OAUTHBEARER message" } }
+    let gs2: str = parts[0].clone()
+    if !gs2.starts_with("n,") || !gs2.ends_with(",") { fail SaslError { what: "invalid OAUTHBEARER GS2 header" } }
+    let authzid: str = ""
+    let mid: str = gs2[2..gs2.len() - 1].clone()
+    if mid.len() > 0 {
+        if !mid.starts_with("a=") { fail SaslError { what: "invalid OAUTHBEARER authzid" } }
+        authzid = scram_unescape(mid[2..mid.len()].clone())
+    }
+    let bearer: str = ""
+    let host: str = ""
+    let port: str = ""
+    for i in 1..parts.len() {
+        let kv: str = parts[i].clone()
+        if kv.len() == 0 { continue }
+        if kv.starts_with("auth=") {
+            let val: str = kv[5..kv.len()].clone()
+            if !(std.text.lower(val).starts_with("bearer ")) { fail SaslError { what: "OAUTHBEARER requires Bearer scheme" } }
+            bearer = val[7..val.len()].trim()
+        } else if kv.starts_with("host=") {
+            host = kv[5..kv.len()].clone()
+        } else if kv.starts_with("port=") {
+            port = kv[5..kv.len()].clone()
+        }
+    }
+    if bearer.len() == 0 { fail SaslError { what: "missing OAUTHBEARER token" } }
+    OauthBearerMsg { authzid: authzid, bearer: bearer, host: host, port: port }
+}

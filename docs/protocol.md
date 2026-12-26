@@ -27,6 +27,10 @@ where they say something.
 | `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
 | `POST /v1/transaction/commit`, `POST /v1/transaction/rollback` | Ends the transaction named by `Iceblood-Transaction`: `{}` |
 | `POST /mcp` | The [Model Context Protocol](mcp.md), a protocol of its own: errors are JSON-RPC's, except those for the token and the origin |
+| `GET /v1/auth/whoami`, `GET /auth/whoami` | Authenticated principal, provider, tenant, email, groups, scopes, auth method, and `binding_id` as JSON (`Cache-Control: no-store`) |
+| `POST /auth/token` | Exchanges a primary credential (OIDC JWT, API key, Basic/SCRAM, or mTLS) for a short-lived ES256 capability token (non-chaining) |
+| `POST /auth/pgwire-credentials` | Mints a short-lived `df_*` temporary SCRAM-SHA-256 username/password bound to the caller's principal |
+| `POST /auth/browser/start`, `GET /auth/browser/callback`, `POST /auth/browser/token` | Server-owned Browser SSO flow with dual PKCE, 40-bit Crockford confirmation code, and capability minting/renewal |
 | `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
@@ -37,7 +41,8 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 
 | Header | Meaning |
 |---|---|
-| `Authorization: Bearer TOKEN` | Required on every request when the server has a token |
+| `Authorization: Bearer TOKEN` | Static token (`ICEBLOOD_TOKEN`), OIDC JWT, ES256 capability token, or `ib_*` API key; routed disjointly with zero fallback |
+| `Authorization: Basic CREDENTIALS` | Base64 `username:password` for configured SCRAM-SHA-256 users or temporary `df_*` credentials |
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
@@ -85,8 +90,7 @@ curl -s -H "Iceblood-Transaction: $TX" --data 'DELETE FROM sales.orders WHERE id
 curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 ```
 
-- **Ownership**: The id has 128 random bits and is the only credential of the transaction besides the server's token. The server
-  never repeats it in errors, logs or traces.
+- **Ownership**: The id has 128 random bits and never appears in errors, logs or traces. When multi-principal authentication (`--auth-config`) is active, transactions and query ids are additionally bound to the caller's `binding_id = SHA256(provider \0 subject)`; requests from other principals receive 404.
 - **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
   `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
 - **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
@@ -170,9 +174,11 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
-| 401 | `28000` | The token is missing or wrong. Tokens of an [identity provider](mcp.md#oauth) count only at `/mcp` |
+| 401 | `28000` | The credential is missing, expired, or invalid. Legacy `--oauth-issuer` tokens count only at `/mcp` |
 | 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site`. At `/mcp`, a foreign `Origin` with a token too |
+| 403 | `42501` | Authenticated principal lacks required scope, table/column ACL privilege, or attempted capability chaining |
 | 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
+| 429 | `53300` | Login or Browser SSO rate limit exceeded; retry after backoff |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |

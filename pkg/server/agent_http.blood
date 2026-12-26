@@ -18,10 +18,23 @@ priv fn converse(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> b
     if !(r.method is .Post) { fail wrong_method() }
     // The protocol asks for this with a token too.
     if r.foreign { fail fault(403, "28000", "web pages of other sites can't use this server") }
-    let who: Caller = s.settled_caller(r) catch { no => {
-        send_text(mut c, mut d, r, no.status, denial(no), challenge(s.cfg, no))?
-        return true
-    } }
+    let who: Caller = if r.caller is .Some(ctx) {
+        if ctx.is_authenticated() && !(ctx.principal.auth_method is .StaticToken) {
+            let writes: bool = ctx.has_scope(auth.SCOPE_MCP_WRITE)
+            if !writes && !ctx.has_scope(auth.SCOPE_MCP_READ) {
+                let no = Denied { status: 403, error: "insufficient_scope", why: "the token lacks the scope $READ_SCOPE", scope: READ_SCOPE.clone() }
+                send_text(mut c, mut d, r, no.status, denial(no), challenge(s.cfg, no))?
+                return true
+            }
+            let owner: str = if ctx.binding_id.len() > 0 { "ctx ${ctx.binding_id} ${ctx.client_id}" } else { "" }
+            Caller { owner: owner, writes: writes }
+        } else { Caller {} }
+    } else {
+        s.settled_caller(r) catch { no => {
+            send_text(mut c, mut d, r, no.status, denial(no), challenge(s.cfg, no))?
+            return true
+        } }
+    }
     let m: mcp.Message = mcp.read(body) catch { mcp.Unread { id, why } => {
         send_text(mut c, mut d, r, why.status, mcp.refusal(id, why))?
         return true
