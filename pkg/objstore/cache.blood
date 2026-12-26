@@ -199,7 +199,7 @@ pub linear enum Pin {
 
 pub fn Pin.of(move b: std.sync.Shared<Vec<u8>>) -> Pin { .Buffer(move b) }
 
-pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R {
+pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R from {} {
     match p {
         .Buffer(b) => b.with(|x: Vec<u8>| -> R { body(x.view_of()) }),
         .Mapped(m) => body(m.view_of()),
@@ -254,7 +254,7 @@ pub fn Look.copy_to(l: Look, mut out: Vec<u8>, at: ReadPlan) {
 }
 
 /// Runs `body` on the bytes found and their layout, without a copy where they lie in one buffer.
-pub fn Look.with<R>(l: Look, body: |[u8], ReadPlan| -> R from {}) -> R {
+pub fn Look.with<R>(l: Look, body: |[u8], ReadPlan| -> R from {}) -> R from {} {
     if l.pins.len() == 1 {
         let at = ReadPlan { offs: [], lens: [], ats: [], total: 0, waste: 0 }
         for p in l.parts {

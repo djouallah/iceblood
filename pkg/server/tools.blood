@@ -116,7 +116,7 @@ priv fn rows_json(a: engine.Answer, most: u64) -> std.bytes.Bytes {
     move out
 }
 
-priv fn push_cell(mut out: std.bytes.Bytes, a: engine.Answer, row: u64, c: u64, most: u64) requires c < a.ids.len() {
+priv fn push_cell(mut out: std.bytes.Bytes, a: engine.Answer, row: u64, c: u64, most: u64) requires c < a.said.len() {
     if a.is_null(row, c) { out.push_str("null"); return }
     let text: str = a.show(row, c)
     match a.said[c] {

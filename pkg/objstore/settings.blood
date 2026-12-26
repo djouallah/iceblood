@@ -119,7 +119,7 @@ priv fn azure_storage(p: Props, base: StoreConfig, name: str) -> Option<StoreCon
     let out: StoreConfig = if mine || away { bare(base) } else { base.clone() }
     if mine {
         let named: str = first(p, ["adls.auth.shared-key.account.name", "adls.account-name"])
-        out.key = if host.len() > 0 { account_of(host) } else { named }
+        out.key = if host.len() > 0 { account_of(host) } else { named.clone() }
         out.sas = azure_sas(p, host)
         if out.sas.len() > 0 {
             let said: u64 = whole(first(p, ["adls.sas-token-expires-at-ms.$host", "adls.sas-token-expires-at-ms.${blob_host(host)}", "adls.sas-token-expires-at-ms.${out.key}", "adls.sas-token-expires-at-ms"]))
