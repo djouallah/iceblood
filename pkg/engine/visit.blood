@@ -12,12 +12,7 @@ priv fn visit_inputs<V: PlanVisitor>(p: Plan, mut v: V) -> bool {
         .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } => false,
         .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Secure { input, .. } => v.node(input),
         .Join { left, right, .. } | .Set { left, right, .. } => v.node(left) || v.node(right),
-        .Recurse { base, step, cycle, .. } => {
-            if v.node(base) || v.node(step) { return true }
-            if cycle.keyed is .Some(k) { if v.node(k.view().fold) || v.node(k.view().merge) { return true } }
-            for q in cycle.unseen { if v.node(q) { return true } }
-            false
-        }
+        .Recurse { base, step, cycle, .. } => v.node(base) || v.node(step) || visit_cycle(cycle, mut v),
         .Region { inner } => return visit_parts(inner, mut v),
     }
 }
@@ -35,13 +30,13 @@ priv fn visit_list<V: ExpressionVisitor>(es: Vec<exec.Ex>, mut v: V) -> bool {
 priv fn visit_own<V: ExpressionVisitor>(p: Plan, mut v: V) -> bool {
     match p {
         .One | .Held { .. } | .Shared { .. } | .Stored { .. } | .Sort { .. } | .Window { .. } | .Set { .. } | .Recurse { .. } | .Secure { .. } => {}
-        .Rows { rows, .. } => { for r in rows { if visit_list(r, mut v) { return true } } }
+        .Rows { rows, .. } => return visit_literals(rows, mut v),
         .Scan { filter, .. } => return visit_list(filter, mut v),
         .Filter { all, .. } => return visit_list(all, mut v),
         .Unnest { lists, .. } => return visit_list(lists, mut v),
         .Cut { limit, offset, .. } => return v.expression(limit) || v.expression(offset),
         .Match { spec, .. } => return visit_match_tests(spec, mut v),
-        .Project { items, .. } => { for (_, e) in items { if v.expression(e) { return true } } }
+        .Project { items, .. } => return visit_items(items, mut v),
         .Join { join, .. } => return visit_list(join.on, mut v),
         .Region { inner } => return visit_predicates(inner, mut v),
         .Aggregate { agg, .. } => return visit_aggregates(agg, mut v),
@@ -166,5 +161,21 @@ priv fn visit_predicates<V: ExpressionVisitor>(inner: Region, mut v: V) -> bool 
 priv fn visit_match_tests<V: ExpressionVisitor>(spec: exec.Matching, mut v: V) -> bool {
     for all in spec.tests { if visit_list(all, mut v) { return true } }
     for all in spec.later { if visit_list(all, mut v) { return true } }
+    false
+}
+
+priv fn visit_cycle<V: PlanVisitor>(cycle: Cycle, mut v: V) -> bool {
+    if cycle.keyed is .Some(k) { if v.node(k.view().fold) || v.node(k.view().merge) { return true } }
+    for q in cycle.unseen { if v.node(q) { return true } }
+    false
+}
+
+priv fn visit_literals<V: ExpressionVisitor>(rows: Vec<Vec<exec.Ex>>, mut v: V) -> bool {
+    for r in rows { if visit_list(r, mut v) { return true } }
+    false
+}
+
+priv fn visit_items<V: ExpressionVisitor>(items: Vec<(u64, exec.Ex)>, mut v: V) -> bool {
+    for (_, e) in items { if v.expression(e) { return true } }
     false
 }
