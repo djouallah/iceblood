@@ -149,6 +149,19 @@ priv fn run_in(sql: str, mut lake: Lake, pool: objstore.Pool, lim: Limits) -> Ve
     [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()]
 }
 
+test "expressions that turn null into a value have ends over columns of only nulls" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        told_in(d, "create table t (a INT, c INT)")?
+        told_in(d, "insert into t values (1, null), (2, null)")?
+        told_in(d, "copy (select a, c from t) to '$d/p.parquet'")?
+        for from in ["t", "'$d/p.parquet'"] {
+            assert told_in(d, "select min(c is null), max(coalesce(c, 5)), min(case when c is null then 7 else c end), max(c is distinct from 3), min(c + 1), max(-c), min(c) from $from")? == ["true|5|7|true|NULL|NULL|NULL"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
 test "iceberg min and max respect time travel, branches, tags, transactions, and temp tables" {
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let d: str = files_dir()
