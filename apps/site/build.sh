@@ -27,6 +27,7 @@ rm -f "$into"/apps/site/*.blood
 cp apps/site/*.blood "$into/apps/site/"
 cp apps/site/workspace/workspace.blood apps/site/workspace/package.lock "$into/"
 cd "$into"
+unset BLOOD_DB  # The engine and the site generator have separate stores.
 blood pkg fetch
 if [ -n "$test" ]; then exec blood test; fi
 blood build site.main -o site

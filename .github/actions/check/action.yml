@@ -16,12 +16,17 @@ inputs:
 runs:
   using: composite
   steps:
+    # Default stores check the original checkout's file identity and reset on another runner.
+    # Give the root workspace an explicit store outside the checkout, shared with Compare.
+    - shell: bash
+      run: echo "BLOOD_DB=$RUNNER_TEMP/iceblood-store" >> "$GITHUB_ENV"
+
     # A pull request starts from what main last compiled and tested, and does again only what its changes
     # reach. Main itself starts from nothing, so every merge is checked in full.
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: github.event_name == 'pull_request'
       with:
-        path: .blood
+        path: ${{ runner.temp }}/iceblood-store
         key: store-${{ inputs.platform }}-${{ env.BLOOD }}-${{ github.sha }}
         restore-keys: store-${{ inputs.platform }}-${{ env.BLOOD }}-
 
@@ -105,7 +110,7 @@ runs:
           exit $failed
         fi
 
-    # Not on Linux and Windows, where Blood 0.0.19 can't build the UI package.
+    # Release builds also test the notebook on Windows.
     - name: Build the notebook window
       if: ${{ !cancelled() && runner.os == 'macOS' }}
       shell: bash
@@ -143,7 +148,7 @@ runs:
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       if: github.ref == 'refs/heads/main'
       with:
-        path: .blood
+        path: ${{ runner.temp }}/iceblood-store
         key: store-${{ inputs.platform }}-${{ env.BLOOD }}-${{ github.sha }}
 
     - if: inputs.green != ''
