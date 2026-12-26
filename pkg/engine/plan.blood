@@ -389,8 +389,25 @@ pub fn Plan.with_params(p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
     substitute(p.clone(), values)?
 }
 
-/// Rebuild each operator once, taking its children with it. Even an empty set of parameters can settle a limit.
+/// A subtree without expressions that can change can be returned intact. Check once per root:
+/// looking through a long chain of unary operators again at every child would take quadratic time.
+priv fn settled_plan(p: Plan) -> bool {
+    match p {
+        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } => true,
+        .Scan { filter, .. } => filter.len() == 0,
+        .Sort { input, .. } | .Window { input, .. } | .Secure { input, .. } => settled_plan(input),
+        .Set { left, right, .. } => settled_plan(left) && settled_plan(right),
+        .Filter { .. } | .Project { .. } | .Cut { .. } | .Join { .. } | .Region { .. } | .Aggregate { .. } | .Match { .. } | .Unnest { .. } | .Recurse { .. } => false,
+    }
+}
+
 priv fn substitute(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Error } {
+    if settled_plan(p) { return move p }
+    substitute_below(move p, values)?
+}
+
+/// Rebuild each operator once, taking its children with it. Even an empty set of parameters can settle a limit.
+priv fn substitute_below(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Error } {
     match move p {
         .One => .One,
         .Shared { query, ids, from } => .Shared { query: query, ids: move ids, from: move from },
@@ -398,38 +415,38 @@ priv fn substitute(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
         .Rows { ids, rows } => .Rows { ids: move ids, rows: move rows },
         .Held { table, ids, fields } => .Held { table: table, ids: move ids, fields: move fields },
         .Scan { table, ids, fields, filter, extra } => .Scan { table: table, ids: move ids, fields: move fields, filter: filled(filter, values, true)?, extra: move extra },
-        .Filter { input, all } => .Filter { input: substitute(move input, values)?, all: filled(all, values, true)? },
-        .Sort { input, keys, limit, offset } => .Sort { input: substitute(move input, values)?, keys: move keys, limit: limit, offset: offset },
+        .Filter { input, all } => .Filter { input: substitute_below(move input, values)?, all: filled(all, values, true)? },
+        .Sort { input, keys, limit, offset } => .Sort { input: substitute_below(move input, values)?, keys: move keys, limit: limit, offset: offset },
         .Cut { input, keys, limit, offset, percent } => {
-            let below: Plan = substitute(move input, values)?
+            let below: Plan = substitute_below(move input, values)?
             settled_cut(move below, move keys, refold(limit.with_params(values))?, refold(offset.with_params(values))?, percent)?
         }
-        .Window { input, calls } => .Window { input: substitute(move input, values)?, calls: move calls },
-        .Secure { name, input } => .Secure { name: move name, input: substitute(move input, values)? },
+        .Window { input, calls } => .Window { input: substitute_below(move input, values)?, calls: move calls },
+        .Secure { name, input } => .Secure { name: move name, input: substitute_below(move input, values)? },
         .Match { input, spec } => {
-            let below: Plan = substitute(move input, values)?
+            let below: Plan = substitute_below(move input, values)?
             for all in mut spec.tests { all = filled(all, values)? }
             for all in mut spec.later { all = filled(all, values)? }
             .Match { input: move below, spec: move spec }
         }
         .Unnest { input, lists, ids, place, keep } => {
-            let below: Plan = substitute(move input, values)?
+            let below: Plan = substitute_below(move input, values)?
             for e in mut lists { e = refold(e.with_params(values))? }
             .Unnest { input: move below, lists: move lists, ids: move ids, place: place, keep: keep }
         }
         .Project { input, items } => {
-            let below: Plan = substitute(move input, values)?
+            let below: Plan = substitute_below(move input, values)?
             for item in mut items { item.1 = refold(item.1.with_params(values))? }
             .Project { input: move below, items: move items }
         }
         .Join { left, right, join } => {
-            let a: Plan = substitute(move left, values)?
-            let b: Plan = substitute(move right, values)?
+            let a: Plan = substitute_below(move left, values)?
+            let b: Plan = substitute_below(move right, values)?
             join.on = filled(join.on, values)?
             .Join { left: move a, right: move b, join: move join }
         }
         .Set { kind, left, right, ids, left_ids, right_ids } => .Set {
-            kind: kind, left: substitute(move left, values)?, right: substitute(move right, values)?,
+            kind: kind, left: substitute_below(move left, values)?, right: substitute_below(move right, values)?,
             ids: move ids, left_ids: move left_ids, right_ids: move right_ids,
         },
         .Region { inner } => {
@@ -443,7 +460,7 @@ priv fn substitute(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
             .Region { inner: move inner }
         }
         .Aggregate { input, agg } => {
-            let below: Plan = substitute(move input, values)?
+            let below: Plan = substitute_below(move input, values)?
             for key in mut agg.keys { key.1 = refold(key.1.with_params(values))? }
             for a in mut agg.aggs {
                 a.filter = filled(a.filter, values)?
@@ -452,8 +469,8 @@ priv fn substitute(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
             .Aggregate { input: move below, agg: move agg }
         }
         .Recurse { base, step, ids, step_ids, cycle } => {
-            let first: Plan = substitute(move base, values)?
-            let next: Plan = substitute(move step, values)?
+            let first: Plan = substitute_below(move base, values)?
+            let next: Plan = substitute_below(move step, values)?
             if std.mem.take(mut cycle.keyed) is .Some(boxed) {
                 let k: Keyed = boxed.take()
                 substitute_in(mut k.fold, values)?
