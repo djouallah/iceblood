@@ -112,10 +112,13 @@ pub fn Exporter.run(e: Exporter, proxy: str, complain: |str| -> ()) needs { objs
         let from: u64 = 0
         while from < which.len() && !e.late() {
             let to: u64 = std.num.min(from + e.settings.batch, which.len())
-            let why: str = e.post(mut l, encode(held, which[from..to], e.settings.resource, e.version))
+            let (why, lost): (str, u64) = match try encode(held, which[from..to], e.settings.resource, e.version) {
+                .Ok(body) => e.post(mut l, body, to - from),
+                .Err(_) => ("malformed trace or parent identifier", to - from),
+            }
             let _ = e.waiting.fetch_sub(to - from, .AcqRel)
             if why.len() > 0 {
-                let _ = e.dropped.fetch_add(to - from, .AcqRel)
+                let _ = e.dropped.fetch_add(lost, .AcqRel)
                 if !told { complain("can't send traces to ${trace.clean_url(e.settings.url)}: $why") }
             }
             told = why.len() > 0
@@ -147,8 +150,15 @@ priv fn Exporter.gather(e: Exporter, mut held: Vec<Trace>) -> bool needs { std.s
     true
 }
 
-/// Sends one batch and says why it failed, or nothing.
-priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str needs { objstore.Host, std.sys.Fs } {
+/// A partial success is final. Only the spans the collector rejected count as dropped.
+priv fn accepted(answer: [u8], sent: u64) -> (str, u64) {
+    let n: i64 = refused_spans(answer) catch { proto.Error { .. } => return ("malformed collector response", sent) }
+    if n < 0 || n.to_u64() > sent { return ("invalid rejected span count", sent) }
+    if n > 0 { ("it refused $n spans", n.to_u64()) } else { ("", 0) }
+}
+
+/// Sends one batch and reports why it failed and how many spans were lost.
+priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>, sent: u64) -> (str, u64) needs { objstore.Host, std.sys.Fs } {
     let until: u64 = deadline(e.settings.timeout_ms)
     let r = objstore.Request { method: "POST", url: e.settings.url.clone(), headers: [("Content-Type", "application/x-protobuf"), ("Accept", "application/x-protobuf"), ("User-Agent", "OTel-OTLP-Exporter-Blood/${e.version}")], wait_ms: e.settings.timeout_ms, near: true }
     if e.settings.gzip {
@@ -160,6 +170,7 @@ priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str n
         r.headers.push((k.clone(), v.clone()))
     }
     let why: str = "no answer came in time"
+    let lost: u64 = sent
     try {
         l.submit_call(0, r)?
         loop {
@@ -167,10 +178,11 @@ priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str n
             let stop: u64 = std.num.min(until, e.until_ns.load(.Acquire))
             if now >= stop { break }
             let .Some(f) = l.next_within(std.num.min(LOOK_MS * 1_000_000, stop - now))? else { continue }
-            why = if f.status >= 200 && f.status < 300 {
-                let bad: u64 = refused_spans(f.bytes)
-                if bad > 0 { "it refused $bad spans" } else { "" }
-            } else { objstore.fault_text(f.status) }
+            if f.status >= 200 && f.status < 300 {
+                let result = accepted(f.bytes, sent)
+                why = result.0.clone()
+                lost = result.1
+            } else { why = objstore.fault_text(f.status) }
             break
         }
     } catch {
@@ -179,7 +191,7 @@ priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str n
         _ => { why = "the address or a header can't be used" }
     }
     l.reset()
-    why
+    (move why, lost)
 }
 
 test "the first trace leaves the queue when the batch delay expires" {
@@ -207,7 +219,7 @@ test "a stalled collector cannot extend the shutdown deadline to the polling int
         let e: Exporter = Exporter.new(Settings { url: "http://collector:4318/v1/traces" }, "1")
         let began: u64 = std.sim.ClockCtrl.peek_ns()
         e.finish(5)
-        assert e.post(mut l, []) == "no answer came in time"
+        assert e.post(mut l, [], 1) == ("no answer came in time", 1u64)
         assert std.sim.ClockCtrl.peek_ns() - began == 5_000_000
         e.close()
     }

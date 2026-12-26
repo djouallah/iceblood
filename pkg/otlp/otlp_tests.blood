@@ -49,7 +49,7 @@ test "a request has the bytes that the protocol asks for" {
     let r = trace.Span { id: 1, name: "SELECT", kind: .Server, from_ns: 5, to_ns: 9, attrs: [("n", trace.count(300)), ("e", trace.text(""))], failed: "42P01", detail: "secret" }
     let t = Trace { place: move p, spans: [r, trace.Span { id: 2, parent: 1, name: "in" }], epoch_ns: 1000 }
     let copy = Trace { place: t.place.clone(), spans: t.spans.clone(), epoch_ns: 1000 }
-    let out: str = std.enc.hex_str(encode([copy], [(0, 0)], [("service.name", "x")], "1"))
+    let out: str = std.enc.hex_str(encode([copy], [(0, 0)], [("service.name", "x")], "1") ?? [])
     let own: str = t.place.as_parent(1).span_id
     assert own.len() == 16 && own != t.place.as_parent(2).span_id
     for part in [
@@ -59,8 +59,25 @@ test "a request has the bytes that the protocol asks for" {
     assert !out.contains(std.enc.hex_str(std.bytes.of_str("secret")))
 }
 
-test "refused spans are counted from the answer" {
-    assert refused_spans("") == 0 && refused_spans([10, 0]) == 0 && refused_spans([10, 3, 8, 172, 2]) == 300 && refused_spans([10, 9, 8]) == 0 && refused_spans(std.bytes.of_str("<html>")) == 0
+test "partial success counts only rejected spans, independent of field order" {
+    assert accepted("", 3) == ("", 0)
+    assert accepted([10, 0], 3) == ("", 0)
+    assert accepted([10, 3, 8, 172, 2], 400) == ("it refused 300 spans", 300)
+    // Unknown field, partial_success with error_message before rejected_spans, unknown field.
+    assert accepted([16, 7, 10, 5, 18, 1, 120, 8, 3, 24, 1], 10) == ("it refused 3 spans", 3)
+    assert accepted([10, 2, 8, 1, 10, 2, 8, 2], 10) == ("it refused 2 spans", 2)
+}
+
+test "malformed collector responses and excessive counts are reported" {
+    assert accepted([10, 9, 8], 3) == ("malformed collector response", 3)
+    assert accepted("<html>", 3) == ("malformed collector response", 3)
+    assert accepted([10, 3, 10, 1, 1], 3) == ("malformed collector response", 3)
+    assert accepted([10, 2, 8, 4], 3) == ("invalid rejected span count", 3)
+}
+
+test "a malformed identifier cannot be sent as zero bytes" {
+    let t = Trace { place: Place { trace_id: "z".repeat(32), base: 7 }, spans: [trace.Span { id: 1, name: "query" }], epoch_ns: 1000 }
+    assert (try encode([t], [(0, 0)], [], "1")).is_err()
 }
 
 test "sampling follows the client, or the trace's number" {
