@@ -209,7 +209,7 @@ priv fn release_failure(mut r: Reader) needs { C, Callbacks, std.Unsafe } {
 priv fn stream_schema(stream: u64, out: u64) -> u32 needs { client.Host, C, Callbacks, std.Unsafe } {
     let held: Result<(std.hot.BoxLease<Reader>, Reader), client.Error> = try hold<Reader>(at<ArrowArrayStream>(stream).read().private_data, "result")
     match move held {
-        .Err(_) => EINVAL
+        .Err(_) => std.os.EINVAL.to_u32()
         .Ok(pair) => {
             let (lease, r) = move pair
             let done: Result<(), client.Error> = try { export_shape(r.shape, out)? }
@@ -223,7 +223,7 @@ priv fn stream_schema(stream: u64, out: u64) -> u32 needs { client.Host, C, Call
 priv fn stream_next(stream: u64, out: u64) -> u32 needs { client.Host, C, Callbacks, std.Unsafe } {
     let held: Result<(std.hot.BoxLease<Reader>, Reader), client.Error> = try hold<Reader>(at<ArrowArrayStream>(stream).read().private_data, "result")
     match move held {
-        .Err(_) => EINVAL
+        .Err(_) => std.os.EINVAL.to_u32()
         .Ok(pair) => {
             let (lease, r) = move pair
             let done: Result<(), client.Error> = try { read_next(mut r, out)? }
@@ -239,7 +239,7 @@ priv fn settle(mut r: Reader, done: Result<(), client.Error>) -> u32 needs { cli
         .Ok(_) => OK
         .Err(e) => {
             fail_reader(mut r, e)
-            if e.kind == .Cancelled { ECANCELED } else { EIO }
+            if e.kind == .Cancelled { std.os.ECANCELED.to_u32() } else { std.os.EIO.to_u32() }
         }
     }
 }

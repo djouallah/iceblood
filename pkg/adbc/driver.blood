@@ -152,7 +152,7 @@ pub fn on_get_next(stream: u64, out: u64) -> i32 { provide { Entry } { guarded_s
 
 priv fn guarded_stream(which: u64, stream: u64, out: u64) -> i32 needs { Entry } {
     let r: u32 = Entry.call(which, [stream, out])
-    if r == 0 { EIO.to_i32() } else { (r - 1).to_i32() }
+    if r == 0 { std.os.EIO } else { (r - 1).to_i32() }
 }
 
 @c_fn("iceblood_adbc_database_init")
