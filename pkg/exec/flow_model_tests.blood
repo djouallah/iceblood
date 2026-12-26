@@ -187,20 +187,24 @@ test "after a spill fails the next batch fits and reaches the remaining reader" 
             // A second batch is waiting and the delay before a spill has passed.
             x.now.with(|mut c: FlowState| { c.waiting = 1; c.waited = 2_000_000_000 })
         })
-        provide { SpillFailure(f) } {
-            f.with(|x: Flow| {
+        let (freed, fits, read): (bool, bool, bool) = provide { SpillFailure(f) } {
+            f.with(|x: Flow| -> (bool, bool, bool) {
                 scope {
                     let mover: std.tasks.Task<(), std.tasks.NoError> = fork { x.set_aside(0) }
                     // The mover notes the failure once it has put the batches back, and tries again later.
                     while x.now.with(|mut c: FlowState| -> bool { c.stuck is .None }) { let _ = x.freed.acquire_timeout(1, std.time.millis(5)) }
-                    assert x.now.with(|mut c: FlowState| -> bool { c.waiting = 0; c.lanes[0].lost && c.held == 0 })
-                    assert x.put(flow_message(1), 1)
-                    assert x.take(1) is .Some(.Batch(b)) && b.head.view_of()[0] == 1
+                    let freed: bool = x.now.with(|mut c: FlowState| -> bool { c.waiting = 0; c.lanes[0].lost && c.held == 0 })
+                    let fits: bool = x.put(flow_message(1), 1)
+                    let read: bool = x.take(1) is .Some(.Batch(b)) && b.head.view_of()[0] == 1
                     x.shut()
                     mover.join_ok()
+                    (freed, fits, read)
                 }
             })
         }
+        assert freed
+        assert fits
+        assert read
         drop_flow(move f)
     }
 }
