@@ -17,6 +17,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if status == 499:
+            time.sleep(0.05)  # The driver has to wait for the body to learn why.
         if body:
             self.wfile.write(body)
 
