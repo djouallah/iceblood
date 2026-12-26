@@ -236,8 +236,7 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut p
             let now: u64 = std.sys.Clock.now()
             if now < swept + SWEEP_NS { continue }
             swept = now
-            let tick: u64 = std.perf.now_ns()
-            s.move_line { mut l => l.try_out(tick) }
+            s.move_line { mut l => l.try_out(now) }
             let held: Vec<Seat> = s.queries.with(|mut q: Registry| -> Vec<Seat> {
                 q.sweep(now)
                 q.held()
