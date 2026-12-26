@@ -13,6 +13,7 @@ priv struct DispatchState {
 @derive(Copy, Eq, Show)
 priv enum DispatchStep { Send { index: u64 }, Stop { index: u64 }, StopAll }
 
+@derive(Copy)
 priv struct DispatchModel {}
 
 impl verify.Model<DispatchState, DispatchStep> for DispatchModel {
