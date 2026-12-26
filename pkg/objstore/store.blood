@@ -181,7 +181,7 @@ pub enum Act {
 }
 
 /// The method for `a` on an object at `url`.
-fn Act.verb(a: Act, url: str) -> str {
+pub fn Act.verb(a: Act, url: str) -> str {
     match a {
         .Remove | .Abandon => "DELETE",
         .Begin => "POST",
@@ -304,7 +304,7 @@ pub fn StoreConfig.trust_env(mut cfg: StoreConfig) needs { std.sys.Env, std.sys.
     if path.len() > 0 { cfg.trust_file(path)? }
 }
 
-fn StoreConfig.trust_file(mut c: StoreConfig, path: str) needs { std.sys.Fs } fails { StoreError } {
+pub fn StoreConfig.trust_file(mut c: StoreConfig, path: str) needs { std.sys.Fs } fails { StoreError } {
     c.ca_pem = std.sys.Fs.read_text(path) catch { _ => fail .Local { path: path.clone() } }
     // Without any the system's would be trusted after all, and nobody would notice.
     if !c.ca_pem.contains("-----BEGIN CERTIFICATE-----") { fail .Credentials { what: "$path, which AWS_CA_BUNDLE names, has no certificate in PEM form" } }
