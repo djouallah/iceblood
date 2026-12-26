@@ -31,6 +31,8 @@ priv struct Input {
     priv fan: f64 = 1.0,
     /// Whether the left side is streamed through the join to this grouping, however few rows it has: see [[has_own_keys]].
     priv streams: bool = false,
+    /// The rows to reckon with where `rows` is less only by filters on files without statistics: see [[unproven_rows]].
+    priv unproven: f64 = 0.0,
     /// Whether the keys its scan is given do what joining an input that is gone would: see [[drop_if_done]].
     priv stands_in: bool = false,
 }
@@ -1317,10 +1319,26 @@ priv fn first_in(w: Work, c: Vec<u64>, s: u64) -> Option<u64> {
 /// How many times as many rows as the left side has a grouping must be of, see [[passing_filters]], for the left side to go into a table first.
 priv const WORTH_KEYS: f64 = 8.0
 
+/// The share of the rows of files without statistics that filters are taken to leave at least, however many there are, where storing them all
+/// by mistake would cost much. DuckDB takes 0.2 for all filters that it knows nothing about together (`DEFAULT_SELECTIVITY`).
+priv const UNPROVEN: f64 = 0.2
+
+/// The rows that a scan of CSV or JSON files should be reckoned to give, of `raw` in the files: each filter counts as a tenth or so in [[guess]], so
+/// three that keep every row of one kind make a thousandth. Nothing for other inputs, whose files have bounds.
+priv fn unproven_rows(r: Runner, p: Plan, raw: f64) -> f64 {
+    match p {
+        .Scan { table, .. } => if r.stats[table].files.len() > 0 && scan.rows_guessed(r.stats[table].files[0]) is .Some(_) { raw * UNPROVEN } else { 0.0 },
+        .Filter { input, .. } | .Project { input, .. } => unproven_rows(r, input, raw),
+        _ => 0.0,
+    }
+}
+
 /// Whether the inputs in `ls` run before input `i`, which is hung on them by `j`: when they are the smaller side, their keys
 /// filter it. The keys of a grouping filter what it reads, however few groups there may be.
 priv fn left_first(w: Work, i: u64, j: JoinInfo, ls: u64) -> bool {
     let most: f64 = left_rows(w, ls)
+    // Its rows would all be stored, where those of input `i` could be instead.
+    if j.kind == .Left { for k in 0..w.inputs.len() { if (ls >> k) & 1 == 1 && w.inputs[k].table is .None { most = std.num.max(most, w.inputs[k].unproven) } } }
     w.inputs[i].table is .None && (w.inputs[i].filtered || !j.null_aware && !w.inputs[i].streams && (most * 2.0 < w.inputs[i].rows || most * WORTH_KEYS < w.inputs[i].grouped || narrow_left(w, i, j, most, left_width(w, ls))))
 }
 
