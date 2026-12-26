@@ -162,9 +162,14 @@ priv fn total_told(a: exec.Agg, o: OverFiles, info: TableInfo, st: TableStats, t
     } else {
         return .None
     }
-    let .Some((lo, hi)) = ends else { return .Some(exec.Ex.null(typ)) }
     let e: view exec.Ex = a.arg[0]
     let from: exec.Type = type_in(e, id) ?? { return .None }
+    let .Some((lo, hi)) = ends else {
+        // `c IS NULL` and `coalesce(c, 0)` have a value where all of `c` is null.
+        if e.op == .Col { return .Some(exec.Ex.null(typ)) }
+        let .Ok(x) = try refold(e.replace([id], [exec.Ex.null(from)])) else { return .None }
+        return if x.op == .Null { .Some(exec.Ex.null(typ)) } else { .None }
+    }
     let .Some(way) = direction(unchecked(e), id, from, lo, hi) else { return .None }
     // What can be computed of both ends can be of all values between, so no row's failure is lost.
     let .Ok(x) = try refold(e.replace([id], [constant(from, lo)])) else { return .None }
