@@ -708,8 +708,9 @@ pub trait Sink<C> {
     /// Asked after `units` row groups of such a run: how many it should have. If it is more, the next one may come before [[Sink.end_run]].
     fn run_units(_s: Self, _shared: C, units: u64) -> u64 { units }
     /// Then also told that all rows of row groups ranked below `rank` have been delivered, to this worker or another. Any worker may be told,
-    /// also twice. `ends` says that no worker will get another row group.
-    fn settled(mut _s: Self, _shared: C, _rank: u64, _ends: bool) {}
+    /// also twice. `ends` says that no worker will get another row group. `behind` has the stretches of ranks past `rank` of which all rows have been
+    /// delivered too, each up to the rank after its last.
+    fn settled(mut _s: Self, _shared: C, _rank: u64, _ends: bool, _behind: Vec<(u64, u64)>) {}
     /// Asked of a worker for which the scan has nothing to do. Does some work that [[Sink.batch]] put off, or gives false.
     fn assist(mut _s: Self, _shared: C) -> bool { false }
     /// Whether there may be such work.

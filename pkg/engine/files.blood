@@ -106,6 +106,29 @@ pub fn foresee(texts: Vec<(u64, str)>, from: u64, mut lake: Lake, pool: objstore
 /// Forgets what [[foresee]] found, which statements after those views must look for again.
 pub fn Lake.look_again(mut l: Lake) { l.foreseen = .None }
 
+/// The tables that a call of a reader of CSV or JSON files stands for. That takes a look into each file, so a statement that is prepared once for the
+/// columns of the table it makes and again for the rows keeps them.
+priv struct ReaderFound {
+    priv view: Vec<str>,
+    priv name: str,
+    priv args: Vec<sql.Expr>,
+    priv named: Vec<(str, sql.Expr)>,
+    priv at: u64,
+    priv tables: Vec<TableInfo>,
+}
+
+priv fn looks_into_files(name: str) -> bool { is_csv_reader(name) || is_json_reader(name) }
+
+/// Adds what was found for the same call before to `out`, if it was.
+priv fn Lake.found_before(l: Lake, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, view: Vec<str>, mut out: Vec<TableInfo>) -> bool {
+    for f in l.found_once {
+        if f.at != at || f.name != name || f.view != view || f.args != args || f.named != named { continue }
+        out.append_cloned(f.tables)
+        return true
+    }
+    false
+}
+
 /// Opens the files that `names` have, and answers its functions. `view` is the view whose query has them, or empty.
 /// Files that `seen` lacks are looked for one table at a time.
 priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>, seen: scan.Sighted, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
@@ -137,7 +160,10 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
             continue
         }
         let given: Vec<sql.Expr> = with_built_paths(name, args, text, known, mut lake, pool)?
+        if looks_into_files(name) && lake.found_before(name, given, named, at, view, mut out) { continue }
+        let before: u64 = out.len()
         open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
+        if lake.twice && looks_into_files(name) { lake.found_once.push(ReaderFound { view: view.clone(), name: name.clone(), args: given.clone(), named: named.clone(), at: at, tables: [t.clone() for t in out[before..]] }) }
     }
     lake.note_rejects(mut out)?
     if sources.len() > 0 { open_sources(sources, mut lake, pool, mut out) catch { e => fail located(text, e) } }

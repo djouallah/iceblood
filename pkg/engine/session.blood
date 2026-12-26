@@ -107,6 +107,9 @@ pub struct Lake {
     priv trusting: bool = false,
     /// What the files of the views that a script creates next were found to be: see [[foresee]].
     priv foreseen: Option<scan.Sighted> = .None,
+    /// Whether the statement is one whose query is prepared twice, and what its readers of CSV and JSON files found the first time.
+    priv twice: bool = false,
+    priv found_once: Vec<ReaderFound> = [],
     /// Queries left before the next speculation, and consecutive failed validations.
     priv backoff: u64 = 0,
     priv misses: u64 = 0,

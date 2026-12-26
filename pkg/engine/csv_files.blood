@@ -313,13 +313,18 @@ priv fn packing_named(f: scan.PlainFile, said: Option<scan.Packing>) -> scan.Pac
     said ?? (if low.ends_with(".gz") { .Gzip } else if low.ends_with(".zst") { .Zstd } else { .None })
 }
 
-/// Looks into file `f`, on worker `k`, with as many of its first bytes as that takes.
-priv fn look_into_csv(f: scan.PlainFile, k: u64, o: CsvOptions, told: CsvTold, first: u64, pool: objstore.Pool) -> CsvLook needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+/// The most bytes of files' heads that a worker reads at once.
+priv const HEADS_AT_ONCE: u64 = 8_388_608
+
+/// Whether all of a file is needed to find out how to read it.
+priv fn CsvOptions.needs_all(o: CsvOptions, told: CsvTold, pack: scan.Packing) -> bool { pack != .None || o.encoding != .Utf8 || (told.look && told.given.chunks == std.u64.MAX) }
+
+/// Looks into file `f`, on worker `k`, with as many of its first bytes as that takes. The first `first` are `head` if that isn't empty.
+priv fn look_into_csv(f: scan.PlainFile, k: u64, o: CsvOptions, told: CsvTold, first: u64, head: Vec<u8>, pool: objstore.Pool) -> CsvLook needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let pack: scan.Packing = packing_named(f, o.packing)?
-    let all: bool = pack != .None || o.encoding != .Utf8 || told.given.chunks == std.u64.MAX
-    let want: u64 = if all { std.u64.MAX } else { first }
+    let want: u64 = if o.needs_all(told, pack) { std.u64.MAX } else { first }
     loop {
-        let b: Vec<u8> = scan.read_head(k, f, want, pool)?
+        let b: Vec<u8> = if want == first && head.len() > 0 { head.clone() } else { scan.read_head(k, f, want, pool)? }
         // A file may have become shorter since it was listed.
         let whole: bool = b.len() < want || b.len() >= f.size
         if scan.csv_text(f.url, pack, o.encoding, b)? is .Some(text) { b = text.clone() }
@@ -335,7 +340,18 @@ priv fn look_into_csvs(files: Vec<scan.PlainFile>, from: u64, to: u64, o: CsvOpt
     if workers == 0 { return [] }
     let parts: Vec<Vec<Result<CsvLook, scan.ScanError>>> = std.tasks.run_workers<Vec<Result<CsvLook, scan.ScanError>>>(workers, |k: u64| -> Vec<Result<CsvLook, scan.ScanError>> {
         let mine: Vec<Result<CsvLook, scan.ScanError>> = []
-        for i in n * k / workers..n * (k + 1) / workers { mine.push(try look_into_csv(files[from + i], k, o, told, first, pool)) }
+        let (i, end): (u64, u64) = (n * k / workers, n * (k + 1) / workers)
+        // Each file is a round trip away, so those of many files are made at once.
+        while i < end {
+            let next: u64 = std.num.min(i + std.num.max(HEADS_AT_ONCE / first, 1), end)
+            let some: [scan.PlainFile] = files[from + i..from + next]
+            let plain: bool = some.all(|f: scan.PlainFile| -> bool { if (try packing_named(f, o.packing)) is .Ok(p) { !o.needs_all(told, p) } else { false } })
+            // What is wrong with one file is found when it is read by itself.
+            let heads: Vec<Vec<u8>> = []
+            if plain && some.len() > 1 { if (try scan.read_heads(k, some, first, pool)) is .Ok(h) { heads = h.clone() } }
+            for j in 0..some.len() { mine.push(try look_into_csv(some[j], k, o, told, first, if j < heads.len() { heads[j].clone() } else { [] }, pool)) }
+            i = next
+        }
         mine
     })
     let out: Vec<Result<CsvLook, scan.ScanError>> = []
@@ -509,11 +525,12 @@ priv fn look_at_csvs(patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, ld:
     // First some files with all of the sample, until there are enough rows, and the others only to see that they are
     // like those.
     let most: u64 = if o.files.by_name { files.len() } else { std.num.min(o.most_files, files.len()) }
-    let enough: u64 = std.u64.saturating_mul(told.given.chunks, csv.CHUNK)
+    // With nothing to find out, the first file is as good as several.
+    let enough: u64 = if told.look { std.u64.saturating_mul(told.given.chunks, csv.CHUNK) } else { 0 }
     let rows: u64 = 0
-    while looks.len() < most && (rows < enough || o.files.by_name) {
+    while looks.len() < most && (looks.len() == 0 || rows < enough || o.files.by_name) {
         let to: u64 = if looks.len() == 0 && !o.files.by_name { 1 } else { most }
-        for r in look_into_csvs(files, looks.len(), to, o, told, FIRST_CSV, pool) {
+        for r in look_into_csvs(files, looks.len(), to, o, told, if told.look { FIRST_CSV } else { SHORT_CSV }, pool) {
             match r {
                 .Ok(l) => {
                     rows += l.rows
