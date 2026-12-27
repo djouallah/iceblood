@@ -20,3 +20,16 @@ test "every page that is lent is where its number says" {
         pins.drain_with(|move p: objstore.Pin| { p.free() })
     }
 }
+
+test "of lent pages only the headers are read, of others all" {
+    // Two chunks 30,000 bytes apart, a dead page of 3,000 bytes between the pages of the first, and a short page at its end.
+    let wanted: Vec<objstore.Range> = [
+        objstore.Range { off: 60_000, len: 10_000 }, objstore.Range { off: 1_000, len: 10_000 }, objstore.Range { off: 14_000, len: 15_000 }, objstore.Range { off: 29_000, len: 1_000 },
+    ]
+    let at: objstore.ReadPlan = objstore.plan_reads(wanted, 65_536, 1 << 26)
+    assert at.offs == [1_000] && at.total == 69_000
+    let homes: Vec<parquet.Home> = [parquet.Home { home: h, pin: 0, at: 0, size: 1 } for h in [1_000u64, 29_000, 60_000]]
+    let read: Vec<objstore.Range> = beside_homes(at, wanted, homes)
+    assert read == [objstore.Range { off: 1_000, len: 256 }, objstore.Range { off: 11_000, len: 49_256 }]
+    assert beside_homes(at, wanted, []) == [objstore.Range { off: 1_000, len: 69_000 }]
+}

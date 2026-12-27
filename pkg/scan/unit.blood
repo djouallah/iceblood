@@ -1611,11 +1611,40 @@ priv fn has_pages(u: Unit) -> bool { u.columns.all(|c: UnitColumn| -> bool { c.m
 /// Gives `u`, of the local file at `url`, the pages that [[note_pages]] kept.
 priv fn recall_pages(mut u: Unit, url: str, pool: objstore.Pool) {
     for c in mut u.columns {
-        if c.missing || !c.used || c.pages.len() > 0 { continue }
+        // Another statement may have read a list's chunk by rows. This one counts its entries, for which such pages are too short.
+        if c.missing || !c.used || c.pages.len() > 0 || c.spec.leveled { continue }
         let .Some(w) = pool.walked(url, c.start) else { return }
         c.dict = objstore.Range { off: c.start, len: w.before }
         c.pages = w.pages.clone()
     }
+}
+
+/// The most bytes read of a page for its header. One with long bounds is longer.
+priv const PAGE_HEAD: u64 = 256
+
+/// Shorter parts of a page are read along, as a read of its own for what follows costs more.
+priv const LEAST_HOLE: u64 = 4096
+
+/// What of `at` has to be read of the file: all but what follows the header of the `wanted` pages that are decompressed at `homes`. Pages
+/// that no row is wanted of are read as well where `at` spans them, since a reader may look at them too.
+priv fn beside_homes(at: objstore.ReadPlan, wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>) -> Vec<objstore.Range> {
+    let holes: Vec<objstore.Range> = [objstore.Range { off: r.off + PAGE_HEAD, len: r.len - PAGE_HEAD } for r in wanted if r.len >= PAGE_HEAD + LEAST_HOLE && homes.any(|h: parquet.Home| -> bool { h.home == r.off })]
+    holes.sort_by { a, b => a.off.cmp(b.off) }
+    let out: Vec<objstore.Range> = []
+    let k: u64 = 0
+    for i in 0..at.offs.len() {
+        let (from, end): (u64, u64) = (at.offs[i], at.offs[i] + at.lens[i])
+        while k < holes.len() && holes[k].off < end {
+            let h: objstore.Range = holes[k]
+            k += 1
+            // One that two columns read is there twice.
+            if h.off < from || h.off + h.len > end { continue }
+            out.push(objstore.Range { off: from, len: h.off - from })
+            from = h.off + h.len
+        }
+        if from < end { out.push(objstore.Range { off: from, len: end - from }) }
+    }
+    out
 }
 
 /// Keeps what [[find_pages]] found, so that the next statement needn't look for it in the file.
