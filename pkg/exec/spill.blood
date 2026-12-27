@@ -1492,7 +1492,12 @@ pub fn Worker.drop_made(mut w: Worker, cx: Context, from: u64) {
     // Whose elements stay where they are, see [[Worker.spread_known]].
     let spread: Vec<bool> = Vec.filled<bool>(p.spreads.len(), false)
     for x in p.ins[0..from] {
-        if p.meta[x.dst.to_u64()].names is .Own(d) { kept[d] = true }
+        match p.meta[x.dst.to_u64()].names {
+            .Own(d) => { kept[d] = true }
+            // The texts of lists and structs that are there by their parts.
+            .Slot { tree, .. } => { for of in p.trees[tree].names { if of is .Own(d) { kept[d] = true } } }
+            _ => {}
+        }
         if x.op is .Spread(k) {
             spread[k] = true
             for i in 0..p.spreads[k].types.len() { if p.spreads[k].types[i].is_bytes() && i < p.spreads[k].into.len() { kept[p.spreads[k].into[i]] = true } }
