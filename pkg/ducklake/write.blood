@@ -291,6 +291,8 @@ priv struct WriteTx {
     priv schema: str,
     priv sqlite_path: str = "",
     priv sqlite_img: Option<SqliteImage> = .None,
+    /// The SQLite file, unless the transaction only reads it or is about to create it.
+    priv lock: Option<Locked> = .None,
     priv pg: Option<pgclient.Conn> = .None,
     priv mysql: Option<mysqlclient.Conn> = .None,
     priv version: str = "1.1",
@@ -332,7 +334,8 @@ priv fn default_data_path(place: Place, opt_path: str) -> str {
     }
 }
 
-priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool) -> WriteTx needs { std.sys.Fs, objstore.Host } fails { Bad } {
+/// Opens the catalog of `at`. With `reads` nothing may be written, and an SQLite file isn't locked.
+priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool, reads: bool = false) -> WriteTx needs { std.sys.Fs, objstore.Host } fails { Bad } {
     let place: Place = place_of_url(at.url) catch { e => fail .Scan { error: move e } }
     let (opt_data_path, schema, opt_enc) = parse_write_options(at.options)
     let tx: WriteTx = match place.clone() {
@@ -340,18 +343,25 @@ priv fn open_write_tx(at: scan.SourceCall, auto_init: bool, pool: objstore.Pool)
             if !objstore.is_local(path) { fail unsupported("writing to a DuckLake SQLite catalog on remote storage") }
             let local: str = objstore.local_path(path).clone()
             let exists: bool = std.sys.Fs.exists(local) ?? false
-            let img: SqliteImage = if !exists {
+            if !exists {
                 if !auto_init { fail corrupt("DuckLake SQLite catalog does not exist: $local") }
                 let dp: str = default_data_path(place, opt_data_path)
                 let enc: bool = opt_enc ?? false
-                init_ducklake_sqlite(dp, enc, now_ts_pg_sqlite(), new_uuid_bad()?)?
+                let img: SqliteImage = init_ducklake_sqlite(dp, enc, now_ts_pg_sqlite(), new_uuid_bad()?)?
+                WriteTx { place: move place, schema: move schema, sqlite_path: move local, sqlite_img: .Some(move img) }
             } else {
-                if has_journal(local) { fail .Refused { what: "SQLite catalog has an active rollback journal" } }
-                let Image { file, log, .. } = read_image(local)?
-                let db: SqliteDb = open_db(move file, move log)?
-                load_sqlite_image(db)?
+                let lock: Option<Locked> = if reads { .None } else { .Some(lock_sqlite(local, pool)?) }
+                let t = WriteTx { place: move place, schema: move schema, sqlite_path: local.clone(), lock: move lock }
+                let read: Result<SqliteImage, Bad> = try {
+                    let Image { file, log, .. } = read_image(local)?
+                    load_sqlite_image(open_db(move file, move log)?)?
+                }
+                match move read {
+                    .Ok(img) => { t.sqlite_img = .Some(move img) }
+                    .Err(e) => { tx_rollback(move t); fail e }
+                }
+                move t
             }
-            WriteTx { place: move place, schema: move schema, sqlite_path: move local, sqlite_img: .Some(move img) }
         }
         .Postgres { config } => {
             let conn: pgclient.Conn = pgclient.Conn.open(config, || pool.stopped()) catch { e => fail refused(e) }
@@ -427,42 +437,32 @@ priv fn tx_load_metadata(mut tx: WriteTx, opt_data_path: str, pool: objstore.Poo
 }
 
 priv fn tx_commit(move tx: WriteTx, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Bad } {
-    let WriteTx { sqlite_path, sqlite_img, pg, mysql, .. } = move tx
+    let WriteTx { sqlite_path, sqlite_img, lock, pg, mysql, .. } = move tx
     let err: Option<Bad> = .None
     if move sqlite_img is .Some(img) {
         let res: Result<(), Bad> = try {
             let bytes: Vec<u8> = write_sqlite_image(img)?
-            let parent: str = parent_dir(sqlite_path)
-            if parent.len() > 0 {
-                std.sys.Fs.make_dir_all(parent) catch { _ => fail .Scan { error: .Store { error: .Local { path: sqlite_path.clone() } } } }
-            }
-            let tmp: str = "${sqlite_path}.iceblood-tmp-${new_uuid_bad()?}"
-            std.sys.Fs.write(tmp, bytes) catch { _ => fail .Scan { error: .Store { error: .Local { path: tmp.clone() } } } }
-            std.sys.Fs.rename(tmp, sqlite_path) catch { _ => {
-                std.sys.Fs.remove(tmp) ?? ()
-                fail .Scan { error: .Store { error: .Local { path: sqlite_path.clone() } } }
-            } }
-            // Remove stale WAL/SHM files left by prior WAL-mode writers now that all committed pages are in the main file.
-            std.sys.Fs.remove("${sqlite_path}-wal") ?? ()
-            std.sys.Fs.remove("${sqlite_path}-shm") ?? ()
+            if lock is .Some(l) { replace(l, move bytes, pool)? } else { create_sqlite(sqlite_path, bytes)? }
         }
         if move res is .Err(e) { err = .Some(move e) }
     }
+    if move lock is .Some(l) { unlock(move l) }
     if move pg is .Some(conn) {
         let res: Result<Vec<pgclient.Answer>, pgclient.Error> = try conn.query_until("COMMIT", || pool.stopped())
         conn.close()
-        if move res is .Err(e) && err is .None { err = .Some(refused(e)) }
+        if move res is .Err(e) && err is .None { err = .Some(if e is .Server { .. } { refused(e) } else { .Lost { what: e.message() } }) }
     }
     if move mysql is .Some(conn) {
         let res: Result<Vec<mysqlclient.Answer>, mysqlclient.Error> = try conn.query_until("COMMIT", || pool.stopped())
         conn.close()
-        if move res is .Err(e) && err is .None { err = .Some(mysql_refused(e)) }
+        if move res is .Err(e) && err is .None { err = .Some(if e is .Server { .. } { mysql_refused(e) } else { .Lost { what: e.message() } }) }
     }
     if move err is .Some(e) { fail e }
 }
 
-priv fn tx_rollback(move tx: WriteTx) needs { objstore.Host } {
-    let WriteTx { pg, mysql, .. } = move tx
+priv fn tx_rollback(move tx: WriteTx) needs { std.sys.Fs, objstore.Host } {
+    let WriteTx { lock, pg, mysql, .. } = move tx
+    if move lock is .Some(l) { unlock(move l) }
     // Closing an uncommitted PostgreSQL or MySQL connection automatically aborts the transaction.
     if move pg is .Some(conn) { conn.close() }
     if move mysql is .Some(conn) { conn.close() }
@@ -1002,7 +1002,7 @@ pub fn ensure_catalog(at: scan.SourceCall, pool: objstore.Pool) needs { std.sys.
 pub fn table_write_config(at: scan.SourceCall, path: Vec<str>, pool: objstore.Pool) -> (str, bool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let place: Place = place_of_url(at.url)?
     let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, true, pool) catch { e => fail told_at(shown, .None, move e) }
+    let tx: WriteTx = open_write_tx(at, true, pool, true) catch { e => fail told_at(shown, .None, move e) }
     let res: Result<(str, bool), Bad> = try tx_table_write_config(mut tx, path, pool)
     tx_rollback(move tx)
     match move res {
@@ -1024,7 +1024,7 @@ priv fn tx_table_write_config(mut tx: WriteTx, path: Vec<str>, pool: objstore.Po
 pub fn load_write_target(at: scan.SourceCall, path: Vec<str>, pool: objstore.Pool) -> WriteTarget needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let place: Place = place_of_url(at.url)?
     let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
+    let tx: WriteTx = open_write_tx(at, false, pool, true) catch { e => fail told_at(shown, .None, move e) }
     let res: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, pool)
     tx_rollback(move tx)
     match move res {
@@ -1199,7 +1199,8 @@ priv fn tx_drop_schema(mut tx: WriteTx, path: Vec<str>, if_exists: bool, cascade
     true
 }
 
-/// Creates (or replaces) a table in the DuckLake catalog, optionally registering initial data files in the same snapshot.
+/// Creates (or replaces) a table in the DuckLake catalog, optionally registering initial data files in the same snapshot. The files
+/// `written` for it are removed if it isn't created.
 pub fn create_table(
     at: scan.SourceCall,
     path: Vec<str>,
@@ -1207,18 +1208,29 @@ pub fn create_table(
     defaults: Vec<Option<str>>,
     mode: CreateMode,
     initial_files: Vec<NewDataFile>,
+    written: Vec<str>,
     pool: objstore.Pool,
 ) -> i64 needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
     let place: Place = place_of_url(at.url)?
     let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, true, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<(bool, i64), Bad> = try tx_create_table(mut tx, path, fields, defaults, mode.replace, mode.if_not_exists, initial_files, pool)
-    match move res {
-        .Ok((changed, tid)) => {
-            if changed { tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) } } else { tx_rollback(move tx) }
-            tid
+    let done: Result<i64, Bad> = try {
+        let tx: WriteTx = open_write_tx(at, true, pool)?
+        let res: Result<(bool, i64), Bad> = try tx_create_table(mut tx, path, fields, defaults, mode.replace, mode.if_not_exists, initial_files, pool)
+        if res is .Ok((true, _)) {
+            tx_commit(move tx, pool)?
+        } else {
+            tx_rollback(move tx)
+            // The table was there already.
+            if res is .Ok(_) && written.len() > 0 { pool.remove_all(written) ?? () }
         }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
+        res?.1
+    }
+    match move done {
+        .Ok(id) => id
+        .Err(e) => {
+            forget_files(e, written, pool)
+            fail told_at(shown, .None, move e)
+        }
     }
 }
 
@@ -1626,16 +1638,61 @@ priv fn tx_comment_view(mut tx: WriteTx, path: Vec<str>, comment: Option<str>, p
 
 // ---- Atomic DML commit ----
 
-/// Commits new data files, expired data files, position-delete files, and expired inlined rows in one atomic snapshot.
-pub fn commit_dml(at: scan.SourceCall, commit: DmlCommit, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
-    let place: Place = place_of_url(at.url)?
-    let shown: str = shown_place(place)
-    let tx: WriteTx = open_write_tx(at, false, pool) catch { e => fail told_at(shown, .None, move e) }
-    let res: Result<(), Bad> = try tx_commit_dml(mut tx, commit, pool)
-    match move res {
-        .Ok(_) => tx_commit(move tx, pool) catch { e => fail told_at(shown, .None, move e) }
-        .Err(e) => { tx_rollback(move tx); fail told_at(shown, .None, move e) }
+/// Removes the files `written` for a transaction that failed with `e`, unless the catalog may name them.
+priv fn forget_files(e: Bad, written: Vec<str>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    if !(e is .Lost { .. }) && written.len() > 0 { pool.remove_all(written) ?? () }
+}
+
+/// Commits new data files, expired data files, position-delete files, and expired inlined rows in one atomic snapshot. If it can't,
+/// the files `written` for it are removed. The table at `path` was as `seen` when the statement began. False if its columns have
+/// changed since, or if the commit takes rows away, any of its files or rows: the statement has to run again.
+pub fn commit_dml(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit: DmlCommit, written: Vec<str>, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let shown: str = shown_place(place_of_url(at.url)?)
+    let until: u64 = std.sys.Clock.now() + LOCK_NS
+    loop {
+        let done: Result<bool, Bad> = try commit_once(at, path, seen, commit, pool)
+        match move done {
+            .Ok(is_done) => {
+                if !is_done && written.len() > 0 { pool.remove_all(written) ?? () }
+                return is_done
+            }
+            .Err(e) => {
+                // The files are as good for the next snapshot.
+                if e is .Raced { .. } && std.sys.Clock.now() < until && !pool.stopped() { continue }
+                forget_files(e, written, pool)
+                fail told_at(shown, .None, move e)
+            }
+        }
     }
+}
+
+priv fn commit_once(at: scan.SourceCall, path: Vec<str>, seen: WriteTarget, commit: DmlCommit, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let tx: WriteTx = open_write_tx(at, false, pool)?
+    let res: Result<bool, Bad> = try {
+        let same: bool = is_unchanged(mut tx, path, seen, commit, pool)?
+        if same { tx_commit_dml(mut tx, commit, pool)? }
+        same
+    }
+    if res is .Ok(true) { tx_commit(move tx, pool)? } else { tx_rollback(move tx) }
+    res?
+}
+
+priv fn is_unchanged(mut tx: WriteTx, path: Vec<str>, seen: WriteTarget, c: DmlCommit, pool: objstore.Pool) -> bool needs { objstore.Host } fails { Bad } {
+    let now: Result<WriteTarget, Bad> = try tx_load_write_target(mut tx, path, pool)
+    match now {
+        .Ok(t) => {
+            let takes: bool = c.expire_data_files.len() > 0 || c.new_deletes.len() > 0 || c.expire_inlined.len() > 0 || c.expire_all_inlined
+            t.table_id == seen.table_id && t.dir == seen.dir && t.fields == seen.fields && t.part_id == seen.part_id && (!takes || rows_named(t) == rows_named(seen))
+        }
+        .Err(e) => if e is .NoTable { false } else { fail e.clone() }
+    }
+}
+
+/// The files of a table with those that delete from them, and the rows that are in the catalog.
+priv fn rows_named(t: WriteTarget) -> (Vec<(i64, Option<i64>)>, Vec<(str, Vec<i64>)>) {
+    let files: Vec<(i64, Option<i64>)> = [(f.data_file_id, f.delete_file_id) for f in t.data_files]
+    files.sort_by(|a: (i64, Option<i64>), b: (i64, Option<i64>)| -> std.Ordering { a.0.cmp(b.0) })
+    (files, [(i.table_name.clone(), i.row_ids.clone()) for i in t.inlined])
 }
 
 priv fn tx_commit_dml(mut tx: WriteTx, c: DmlCommit, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {

@@ -18,4 +18,7 @@ every codec, both page versions, delete files, partitions and a column added lat
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 
+`crashes.py ICEBLOOD` lets several processes write to a catalog at once, SQLite's own among them, and kills a write at each of its system calls
+(with `strace`). Every change that was reported as done must be there, and SQLite, DuckDB and iceblood must find the state before or after it.
+
 `hostile.py ICEBLOOD` attaches PostgreSQL servers that break the protocol. Each has to end in an error, without the password in it.
