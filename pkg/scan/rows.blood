@@ -51,8 +51,8 @@ pub fn read_rows(files: Vec<(str, u64)>, fields: Vec<tabular.Field>, pool: objst
         which.insert(move url, move had)
     }
     let n: u64 = entries.len()
-    let r: ScanResult<RowSink> = run<Vec<tabular.Field>, RowSink>(.Listed { table: t, files: move entries, seen: n }, spec, pool, ScanOptions { workers: pool.workers() }, tops, RowSink { rows: [] })?
-    let rows: Vec<(i64, Vec<Cell>)> = move r.sink.rows
+    let r: ScanResult<SideSink> = run<SideWants, SideSink>(.Listed { table: t, files: move entries, seen: n }, spec, pool, ScanOptions { workers: pool.workers() }, SideWants { fields: move tops }, SideSink { rows: [RowSink { rows: [] }] })?
+    let rows: Vec<(i64, Vec<Cell>)> = std.mem.take(mut r.sink.rows[0].rows)
     rows.sort_by(|a: (i64, Vec<Cell>), b: (i64, Vec<Cell>)| -> std.Ordering { a.0.cmp(b.0) })
     for (place, row) in move rows {
         let (file, _): (u64, u64) = split_place(place)
