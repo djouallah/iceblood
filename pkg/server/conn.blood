@@ -142,6 +142,15 @@ pub fn Conn.new(move sock: Sock) -> Conn {
 pub fn Conn.rest(mut c: Conn, now: u64) needs { std.sys.Net } {
     let pg_shaking: bool = if c.pg is .Some(p) { p.phase != .Ready } else { false }
     let next: Stage = if c.sock is .Shaking(_) || pg_shaking { .Handshake } else if c.turn is .Waits { .. } { .Turn } else if c.asked is .Some(_) { .Body } else if c.rx.len() > 0 && (c.pg is .None) { .Head } else { .Idle }
+    if next == .Idle {
+        let itx_ns: u64 = if c.pg is .Some(p) { p.idle_tx_timeout_ns() } else { 0u64 }
+        if itx_ns > 0u64 {
+            c.stage = .Idle
+            c.release_empty()
+            c.due_ns = now + std.num.min(IDLE_NS, itx_ns)
+            return
+        }
+    }
     if next == c.stage && c.due_ns > 0 { return }
     c.stage = next
     if next is .Idle | .Turn { c.release_empty() }

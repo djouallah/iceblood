@@ -292,6 +292,17 @@ def run(binary: str):
             assert errors_of(c.read_until_rfq())[0]["C"] == "26000"
             print("[OK] Extended: DEALLOCATE <name> and DEALLOCATE ALL")
 
+            # 13. Flush during in_error_skip delivers ErrorResponse immediately before Sync (asyncpg pipelining)
+            c.sendall(make_parse("bad_fl", "SELECT * FROM nonexistent_flush_tbl") + make_describe(b"S", "bad_fl") + make_flush())
+            c.settimeout(3.0)
+            tag, body = c.read_msg()
+            assert tag == b"E", f"expected ErrorResponse on Flush during error skip, got {tag!r}"
+            assert parse_error_fields(body)["C"] == "42P01"
+            c.sendall(make_sync())
+            msgs = c.read_until_rfq()
+            assert tags_of(msgs) == [b"Z"] and msgs[0][1] == b"I", f"expected clean ReadyForQuery('I') after Sync, got {msgs}"
+            print("[OK] Extended: Flush delivers ErrorResponse before Sync during error skip")
+
     print("extended.py: ALL PASSED")
 
 

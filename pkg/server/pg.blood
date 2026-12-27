@@ -34,6 +34,16 @@ pub fn PgShared.new(config: Config, has_tls: bool, cert_hash: Option<Vec<u8>>) -
     }
 }
 
+pub fn PgShared.empty() -> PgShared {
+    PgShared {
+        cancels: std.sync.Mutex.new<PgCancels>(PgCancels.new()),
+        verifier: .None,
+        cert_hash: .None,
+        instance_secret: [0u8; 32],
+        has_tls: false,
+    }
+}
+
 pub fn PgShared.close(move p: PgShared) {
     let PgShared { cancels, .. } = move p
     let _ = cancels.into_inner()
@@ -58,17 +68,29 @@ priv struct PgPendingPortal {
     priv next_row: u64
 }
 
-/// Active `COPY ... FROM STDIN` staging buffer.
+/// Active `COPY ... FROM STDIN` streaming state (batched inside explicit or implicit transaction).
 priv struct PgCopyIn {
     priv table: str
     priv columns: Vec<str>
+    priv col_oids: Vec<u32>
     priv format: PgCopyFormat
     priv delimiter: u8
-    priv header: bool
+    priv header_skipped: bool
+    priv text_eof_seen: bool
+    priv binary_header_parsed: bool
+    priv binary_eof_seen: bool
     priv null_str: str
     priv quote: u8
-    priv data: std.bytes.Bytes
+    priv implicit_tx: bool
+    priv carry: std.bytes.Bytes
+    priv pending_values: std.bytes.Bytes
+    priv pending_rows: u64
+    priv total_rows: u64
 }
+
+/// Batch flush thresholds for streaming `COPY FROM STDIN`.
+priv const PG_COPY_IN_BATCH_ROWS: u64 = 500u64
+priv const PG_COPY_IN_BATCH_BYTES: u64 = 1_048_576u64
 
 /// Per-connection PostgreSQL wire state stored on `Conn.pg`.
 pub struct PgConn {
@@ -79,6 +101,7 @@ pub struct PgConn {
     /// Set by worker when STARTTLS (`[]`) or Direct TLS (`pre_read` ClientHello) needs `greet()` to attach `pg_secret`.
     priv need_tls: Option<Vec<u8>>
     priv handshake_held: bool
+    priv idle_tx_expired: bool
     priv conn_id: u64
     priv pid: i32
     priv cancel_secret: Vec<u8>
@@ -100,6 +123,7 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         direct_tls_checked: false,
         need_tls: .None,
         handshake_held: handshake_held,
+        idle_tx_expired: false,
         conn_id: 0,
         pid: 0,
         cancel_secret: [],
@@ -112,6 +136,21 @@ pub fn PgConn.new(handshake_held: bool) -> PgConn {
         copy_in: .None,
         tx_buf: std.bytes.Bytes.new(),
     }
+}
+
+/// Returns the active `idle_in_transaction_session_timeout` in nanoseconds if this PG session
+/// is currently parked inside a transaction block, or `0` when disabled or idle outside a transaction.
+pub fn PgConn.idle_tx_timeout_ns(pg: PgConn) -> u64 {
+    let .Some(sess) = pg.sess else { return 0u64 }
+    if sess.tx_status == .Idle { return 0u64 }
+    let raw: str = sess.get_guc("idle_in_transaction_session_timeout") ?? "0"
+    let ms: u64 = pg_parse_duration_ms(raw) ?? 0u64
+    std.u64.saturating_mul(ms, 1_000_000u64)
+}
+
+priv fn pg_statement_timeout_ms(sess: pgwire.SessionState) -> u64 {
+    let raw: str = sess.get_guc("statement_timeout") ?? "0"
+    pg_parse_duration_ms(raw) ?? 0u64
 }
 
 /// Upgrades a PG connection's socket to TLS on the `greet()` thread when `pg.need_tls` was requested
@@ -194,6 +233,11 @@ priv fn attend_pg(mut c: Conn, mut d: Desk, s: Site) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
 {
     let .Some(pg) = std.mem.replace(mut c.pg, .None) else { return false }
+    if pg.idle_tx_expired {
+        pg_send_fatal(mut c, mut d, pgwire.ErrorInfo.fatal("25P03", "terminating connection due to idle-in-transaction timeout"))
+        c.pg = .Some(move pg)
+        return false
+    }
     let keep: bool = try {
         attend_pg_loop(mut c, mut pg, mut d, s)?
     } catch { Lost {} => false }
@@ -418,7 +462,10 @@ priv fn pg_handle_ready_msg(
 ) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
-    if sess.should_skip_message(msg) { return true }
+    if sess.should_skip_message(msg) {
+        if msg is .Flush { pg_flush_out(mut c, mut pg, mut d)? }
+        return true
+    }
     if sess.copy_in_active {
         return pg_handle_copy_in_msg(mut c, mut pg, mut sess, mut d, s, msg)?
     }
@@ -511,7 +558,7 @@ priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Ses
     }
 
     for st in non_empty {
-        let entered_copy: bool = pg_exec_one_stmt(mut pg, mut sess, mut d, s, st, [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }, false, 0, "")
+        let entered_copy: bool = pg_exec_one_stmt(mut c, mut pg, mut sess, mut d, s, st, [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }, false, 0, "")?
         if entered_copy {
             pg_flush_out(mut c, mut pg, mut d)?
             return
@@ -527,6 +574,7 @@ priv fn pg_handle_simple_query(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Ses
 /// Executes one statement for either Simple Query (`is_extended == false`) or Extended Query `Execute`.
 /// Returns `true` if the statement transitioned the session into `COPY FROM STDIN`.
 priv fn pg_exec_one_stmt(
+    mut c: Conn,
     mut pg: PgConn,
     mut sess: pgwire.SessionState,
     mut d: Desk,
@@ -540,7 +588,7 @@ priv fn pg_exec_one_stmt(
     max_rows: i32,
     portal_name: str,
 ) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
     let action: PgCompatAction = pg_classify_compat(st_sql, sess, pg.pid)
 
@@ -556,6 +604,9 @@ priv fn pg_exec_one_stmt(
         }
     }
 
+    let fmt_opts: PgFormatOpts = pg_format_options_from_session(sess)
+    let timeout_ms: u64 = pg_statement_timeout_ms(sess)
+
     match action {
         .Forbidden { sqlstate, message } => {
             sess.handle_error(pgwire.ErrorInfo.error(sqlstate, message), true, mut pg.tx_buf)
@@ -569,6 +620,9 @@ priv fn pg_exec_one_stmt(
                 if k == "TimeZone" { sess.set_reportable_guc("TimeZone", "UTC") }
                 else if k == "DateStyle" { sess.set_reportable_guc("DateStyle", "ISO, MDY") }
                 else if k == "IntervalStyle" { sess.set_reportable_guc("IntervalStyle", "postgres") }
+                else if k == "bytea_output" { sess.set_reportable_guc("bytea_output", "hex") }
+                else if k == "statement_timeout" { sess.set_reportable_guc("statement_timeout", "0") }
+                else if k == "idle_in_transaction_session_timeout" { sess.set_reportable_guc("idle_in_transaction_session_timeout", "0") }
                 else if k == "search_path" { sess.set_reportable_guc("search_path", "public") }
                 else if k == "application_name" { sess.set_reportable_guc("application_name", "") }
             }
@@ -576,6 +630,9 @@ priv fn pg_exec_one_stmt(
                 sess.set_reportable_guc("TimeZone", "UTC")
                 sess.set_reportable_guc("DateStyle", "ISO, MDY")
                 sess.set_reportable_guc("IntervalStyle", "postgres")
+                sess.set_reportable_guc("bytea_output", "hex")
+                sess.set_reportable_guc("statement_timeout", "0")
+                sess.set_reportable_guc("idle_in_transaction_session_timeout", "0")
                 sess.set_reportable_guc("search_path", "public")
                 sess.set_reportable_guc("application_name", "")
             }
@@ -595,7 +652,7 @@ priv fn pg_exec_one_stmt(
         .LocalRows { tag, fields, rows } => {
             let adj_fields: Vec<pgwire.FieldDesc> = []
             for i in 0..fields.len() {
-                let f: pgwire.FieldDesc = fields[i]
+                let f: pgwire.FieldDesc = fields[i].clone()
                 let code: i16 = res_fmts.code_at(i)
                 if (try pgwire.check_format_code(code)) is .Err(we) {
                     sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
@@ -623,40 +680,105 @@ priv fn pg_exec_one_stmt(
             pg_emit_rows_or_suspend(mut pg, mut sess, tag, tag == "SELECT", frames, max_rows, portal_name, is_extended)
             false
         }
+        .AsyncpgTypeIntro => {
+            let fields: Vec<pgwire.FieldDesc> = pg_asyncpg_typeinfo_fields()
+            let adj_fields: Vec<pgwire.FieldDesc> = []
+            for i in 0..fields.len() {
+                let f: pgwire.FieldDesc = fields[i].clone()
+                let code: i16 = res_fmts.code_at(i)
+                if (try pgwire.check_format_code(code)) is .Err(we) {
+                    sess.handle_error(we.to_error_info(), true, mut pg.tx_buf)
+                    return false
+                }
+                adj_fields.push(pgwire.FieldDesc { format_code: code, ..f })
+            }
+            if !is_extended {
+                pgwire.encode_row_description(adj_fields, mut pg.tx_buf)
+            }
+            let frames: Vec<Vec<u8>> = pg_asyncpg_typeinfo_encode_rows(param_fmts, params, res_fmts)
+            pg_emit_rows_or_suspend(mut pg, mut sess, "SELECT", true, frames, max_rows, portal_name, is_extended)
+            false
+        }
         .CopyOut { query_sql, format, delimiter, header, null_str, quote } => {
-            let got: Result<PgCopyOutResult, pgwire.ErrorInfo> = pg_run_copy_out(mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, query_sql, format, delimiter, header, null_str, quote)
+            let got: Result<str, pgwire.ErrorInfo> = pg_run_copy_out_stream(mut c, mut pg, mut d, s, query_sql, format, delimiter, header, null_str, quote, fmt_opts, timeout_ms)?
             match got {
                 .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
-                .Ok(res) => {
-                    let overall: u8 = if format == .Binary { 1u8 } else { 0u8 }
-                    let col_fmts: Vec<i16> = [if format == .Binary { 1i16 } else { 0i16 } for _ in 0..res.num_cols]
-                    pgwire.encode_copy_out_response(overall, col_fmts, mut pg.tx_buf)
-                    let at: u64 = 0
-                    while at < res.payload.len() {
-                        let end: u64 = std.num.min(res.payload.len(), at + 65_536)
-                        pgwire.encode_copy_data(res.payload[at..end], mut pg.tx_buf)
-                        at = end
-                    }
-                    pgwire.encode_copy_done(mut pg.tx_buf)
-                    pgwire.encode_command_complete("COPY ${res.row_count}", mut pg.tx_buf)
-                }
+                .Ok(done_tag) => pgwire.encode_command_complete(done_tag, mut pg.tx_buf),
             }
             false
         }
         .CopyIn { table, columns, format, delimiter, header, null_str, quote } => {
+            // Describe target table/columns first so we fail early on invalid relation/columns
+            // and capture exact column OIDs for COPY BINARY decoding and CopyInResponse column count.
+            let proj: str = if columns.len() > 0 { std.text.join(columns, ", ") } else { "*" }
+            let probe_sql: str = "SELECT $proj FROM $table LIMIT 0"
+            let desc: PgDescribeResult = match pg_run_describe(mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, probe_sql, []) {
+                .Ok(dr) => dr,
+                .Err(ei) => {
+                    sess.handle_error(ei, true, mut pg.tx_buf)
+                    return false
+                }
+            }
+            let col_oids: Vec<u32> = [f.type_oid for f in desc.fields]
+            // Open an implicit backend transaction when not already inside explicit BEGIN so
+            // multi-batch streaming COPY FROM STDIN commits or rolls back atomically.
+            let implicit_tx: bool = false
+            if sess.tx_status == .Idle {
+                if !s.fronts() {
+                    let k: u64 = enter(s) catch { f => {
+                        sess.handle_error(pgwire.ErrorInfo.error(f.sqlstate, f.message), true, mut pg.tx_buf)
+                        return false
+                    } }
+                    s.slots[k].pool.resume()
+                    let begin_res: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
+                        try l.begin(false)
+                    })
+                    match begin_res {
+                        .Ok(_) => {
+                            pg.tx_slot = .Some(k)
+                            implicit_tx = true
+                        }
+                        .Err(e) => {
+                            leave(s, k)
+                            let (code, msg) = engine.pg_sqlstate_of(e)
+                            sess.handle_error(pgwire.ErrorInfo.error(code, msg), true, mut pg.tx_buf)
+                            return false
+                        }
+                    }
+                } else if s.cfg.max_transactions > 0 {
+                    match pg_front_tx_begin(mut d, s) {
+                        .Ok(id) => {
+                            pg.tx_id = id
+                            implicit_tx = true
+                        }
+                        .Err(ei) => {
+                            sess.handle_error(ei, true, mut pg.tx_buf)
+                            return false
+                        }
+                    }
+                }
+            }
             let overall: u8 = if format == .Binary { 1u8 } else { 0u8 }
-            let col_fmts: Vec<i16> = [if format == .Binary { 1i16 } else { 0i16 } for _ in 0..columns.len()]
+            let col_fmts: Vec<i16> = [if format == .Binary { 1i16 } else { 0i16 } for _ in 0..col_oids.len()]
             pgwire.encode_copy_in_response(overall, col_fmts, mut pg.tx_buf)
             sess.enter_copy_in(is_extended)
             pg.copy_in = .Some(PgCopyIn {
                 table: table,
                 columns: columns,
+                col_oids: col_oids,
                 format: format,
                 delimiter: delimiter,
-                header: header,
+                header_skipped: !header,
+                text_eof_seen: false,
+                binary_header_parsed: false,
+                binary_eof_seen: false,
                 null_str: null_str,
                 quote: quote,
-                data: std.bytes.Bytes.new(),
+                implicit_tx: implicit_tx,
+                carry: std.bytes.Bytes.new(),
+                pending_values: std.bytes.Bytes.new(),
+                pending_rows: 0u64,
+                total_rows: 0u64,
             })
             true
         }
@@ -669,7 +791,20 @@ priv fn pg_exec_one_stmt(
                 pg_handle_tx_end(mut pg, mut sess, mut d, s, exec_sql == "COMMIT")
                 return false
             }
-            let got: Result<PgExecResult, pgwire.ErrorInfo> = pg_run_execute(mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, exec_sql, param_oids, param_fmts, params, res_fmts)
+            if !is_extended || max_rows <= 0 {
+                let got: Result<str, pgwire.ErrorInfo> = pg_run_execute_stream(mut c, mut pg, mut d, s, exec_sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, is_extended)?
+                match got {
+                    .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
+                    .Ok(final_tag) => {
+                        pgwire.encode_command_complete(final_tag, mut pg.tx_buf)
+                        if is_extended {
+                            sess.set_portal_phase(portal_name, .Finished)
+                        }
+                    }
+                }
+                return false
+            }
+            let got: Result<PgExecResult, pgwire.ErrorInfo> = pg_run_execute(mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, exec_sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms)
             match got {
                 .Err(ei) => sess.handle_error(ei, true, mut pg.tx_buf),
                 .Ok(res) => {
@@ -873,6 +1008,13 @@ priv fn pg_handle_parse(mut pg: PgConn, mut sess: pgwire.SessionState, mut d: De
                 fields: fields,
             })
         }
+        .AsyncpgTypeIntro => .Ok(PgDescribeResult {
+            kind: .Rows,
+            command_tag: "SELECT",
+            include_count: true,
+            param_oids: [pgwire.OID_OID_ARRAY],
+            fields: pg_asyncpg_typeinfo_fields(),
+        }),
         .CopyOut { .. } | .CopyIn { .. } => .Ok(PgDescribeResult {
             kind: .Utility,
             command_tag: "COPY",
@@ -1011,7 +1153,7 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
     }
 
     let entered_copy: bool = pg_exec_one_stmt(
-        mut pg, mut sess, mut d, s,
+        mut c, mut pg, mut sess, mut d, s,
         portal.sql,
         portal.param_oids,
         portal.param_formats,
@@ -1020,7 +1162,7 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
         true,
         max_rows,
         portal_name,
-    )
+    )?
     if entered_copy {
         pg_flush_out(mut c, mut pg, mut d)?
     } else if pg.pending_portal is .None {
@@ -1041,26 +1183,117 @@ priv fn pg_handle_close(mut pg: PgConn, mut sess: pgwire.SessionState, target: p
     pgwire.encode_close_complete(mut pg.tx_buf)
 }
 
+/// Rolls back (or commits) an implicit backend transaction opened for a standalone streaming `COPY FROM STDIN`.
+priv fn pg_copy_in_end_implicit_tx(mut pg: PgConn, mut d: Desk, s: Site, commit: bool) -> Result<(), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, objstore.Host }
+{
+    if !s.fronts() {
+        let slot_opt: Option<u64> = std.mem.replace(mut pg.tx_slot, .None)
+        if slot_opt is .Some(k) {
+            let end_res: Result<str, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<str, engine.Error> {
+                try l.end_pg(commit, s.slots[k].pool)
+            })
+            leave(s, k)
+            if end_res is .Err(e) {
+                let (code, msg) = engine.pg_sqlstate_of(e)
+                return .Err(pgwire.ErrorInfo.error(code, msg))
+            }
+        }
+        return .Ok(())
+    }
+    let tx_id: str = std.mem.replace(mut pg.tx_id, "")
+    if tx_id.len() > 0 {
+        return pg_front_tx_end(mut d, s, tx_id, commit)
+    }
+    .Ok(())
+}
+
+/// Flushes accumulated `COPY FROM STDIN` rows into the active (explicit or implicit) transaction.
+priv fn pg_copy_in_flush_batch(mut pg: PgConn, mut d: Desk, s: Site, mut ci: PgCopyIn, timeout_ms: u64) -> Result<(), pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+{
+    if ci.pending_rows == 0 { return .Ok(()) }
+    let sql_batch: str = pg_copy_in_batch_sql(ci.table, ci.columns, ci.pending_values.view_of())
+    let res: Result<PgExecResult, pgwire.ErrorInfo> = pg_run_execute(
+        mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, sql_batch,
+        [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT },
+        PgFormatOpts {}, timeout_ms,
+    )
+    match res {
+        .Ok(_) => {
+            ci.total_rows += ci.pending_rows
+            ci.pending_rows = 0
+            ci.pending_values.clear()
+            .Ok(())
+        }
+        .Err(ei) => .Err(ei),
+    }
+}
+
+priv fn pg_copy_in_drain(mut ci: PgCopyIn, final_eof: bool) -> Result<(), pgwire.ErrorInfo> {
+    if ci.format == .Binary {
+        pg_copy_in_drain_binary(
+            ci.col_oids,
+            mut ci.binary_header_parsed,
+            mut ci.binary_eof_seen,
+            mut ci.carry,
+            mut ci.pending_values,
+            mut ci.pending_rows,
+            final_eof,
+        )
+    } else {
+        pg_copy_in_drain_text(
+            ci.format,
+            ci.delimiter,
+            ci.null_str,
+            ci.quote,
+            ci.col_oids.len(),
+            mut ci.header_skipped,
+            mut ci.text_eof_seen,
+            mut ci.carry,
+            mut ci.pending_values,
+            mut ci.pending_rows,
+            final_eof,
+        )
+    }
+}
+
 priv fn pg_handle_copy_in_msg(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionState, mut d: Desk, s: Site, msg: pgwire.FrontendMsg) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
+    let timeout_ms: u64 = pg_statement_timeout_ms(sess)
     match msg {
         .CopyData { data } => {
             let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
             let .Some(ci) = move ci_opt else { return true }
-            if ci.data.len() + data.len() > PG_MAX_COPY_IN_BYTES {
+            ci.carry.push_bytes(data)
+            let drain_res: Result<(), pgwire.ErrorInfo> = pg_copy_in_drain(mut ci, false)
+            if drain_res is .Err(ei) {
+                if ci.implicit_tx { let _ = pg_copy_in_end_implicit_tx(mut pg, mut d, s, false) }
                 let was_ext: bool = sess.copy_in_extended
                 sess.copy_in_active = false
-                sess.handle_error(pgwire.ErrorInfo.error("54000", "COPY FROM STDIN payload exceeds 64 MiB limit"), was_ext, mut pg.tx_buf)
+                sess.handle_error(ei, was_ext, mut pg.tx_buf)
                 pg_flush_out(mut c, mut pg, mut d)?
                 return true
             }
-            ci.data.push_bytes(data)
+            if ci.pending_rows >= PG_COPY_IN_BATCH_ROWS || ci.pending_values.len() >= PG_COPY_IN_BATCH_BYTES {
+                if pg_copy_in_flush_batch(mut pg, mut d, s, mut ci, timeout_ms) is .Err(ei) {
+                    if ci.implicit_tx { let _ = pg_copy_in_end_implicit_tx(mut pg, mut d, s, false) }
+                    let was_ext: bool = sess.copy_in_extended
+                    sess.copy_in_active = false
+                    sess.handle_error(ei, was_ext, mut pg.tx_buf)
+                    pg_flush_out(mut c, mut pg, mut d)?
+                    return true
+                }
+            }
             pg.copy_in = .Some(move ci)
             true
         }
         .CopyFail { message } => {
-            pg.copy_in = .None
+            let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
+            if move ci_opt is .Some(ci) && ci.implicit_tx {
+                let _ = pg_copy_in_end_implicit_tx(mut pg, mut d, s, false)
+            }
             let was_ext: bool = sess.copy_in_extended
             sess.copy_in_active = false
             let msg_text: str = if message.len() > 0 { "COPY from stdin failed: $message" } else { "COPY from stdin failed" }
@@ -1071,31 +1304,34 @@ priv fn pg_handle_copy_in_msg(mut c: Conn, mut pg: PgConn, mut sess: pgwire.Sess
         .CopyDone => {
             let was_ext: bool = sess.copy_in_extended
             let .Some(ci) = std.mem.replace(mut pg.copy_in, .None) else { return true }
-            let built: Result<(str, u64), pgwire.ErrorInfo> = pg_build_copy_in_insert(ci.table, ci.columns, ci.format, ci.delimiter, ci.header, ci.null_str, ci.quote, ci.data.view_of())
-            match built {
-                .Err(ei) => {
+            let err_opt: Option<pgwire.ErrorInfo> = match pg_copy_in_drain(mut ci, true) {
+                .Err(ei) => .Some(ei),
+                .Ok(_) => match pg_copy_in_flush_batch(mut pg, mut d, s, mut ci, timeout_ms) {
+                    .Err(ei) => .Some(ei),
+                    .Ok(_) => if ci.implicit_tx {
+                        match pg_copy_in_end_implicit_tx(mut pg, mut d, s, true) {
+                            .Ok(_) => .None,
+                            .Err(ei) => .Some(ei),
+                        }
+                    } else { .None },
+                },
+            }
+            match err_opt {
+                .Some(ei) => {
+                    if ci.implicit_tx { let _ = pg_copy_in_end_implicit_tx(mut pg, mut d, s, false) }
                     sess.copy_in_active = false
                     sess.handle_error(ei, was_ext, mut pg.tx_buf)
                 }
-                .Ok((insert_sql, nrows)) => {
-                    if nrows == 0 {
-                        sess.finish_copy_in(0, mut pg.tx_buf)
-                    } else {
-                        match pg_run_execute(mut d, s, pg.conn_id, pg.tx_id, pg.tx_slot, insert_sql, [], .Unified { code: pgwire.FORMAT_TEXT }, [], .Unified { code: pgwire.FORMAT_TEXT }) {
-                            .Ok(_) => sess.finish_copy_in(nrows, mut pg.tx_buf),
-                            .Err(ei) => {
-                                sess.copy_in_active = false
-                                sess.handle_error(ei, was_ext, mut pg.tx_buf)
-                            }
-                        }
-                    }
-                }
+                .None => sess.finish_copy_in(ci.total_rows, mut pg.tx_buf),
             }
             pg_flush_out(mut c, mut pg, mut d)?
             true
         }
         _ => {
-            pg.copy_in = .None
+            let ci_opt: Option<PgCopyIn> = std.mem.replace(mut pg.copy_in, .None)
+            if move ci_opt is .Some(ci) && ci.implicit_tx {
+                let _ = pg_copy_in_end_implicit_tx(mut pg, mut d, s, false)
+            }
             let was_ext: bool = sess.copy_in_extended
             sess.copy_in_active = false
             sess.handle_error(pgwire.ErrorInfo.fatal("08P01", "unexpected message during COPY FROM STDIN"), was_ext, mut pg.tx_buf)

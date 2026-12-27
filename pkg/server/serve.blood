@@ -265,7 +265,15 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
         let events: Vec<std.sys.PollEvent> = []
         let swept: u64 = std.sys.Clock.now()
         while true {
-            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if paused is .Some(_) { REOPEN_NS } else { SWEEP_NS }))?
+            let poll_wait: u64 = if paused is .Some(_) { REOPEN_NS } else { SWEEP_NS }
+            let now_pre: u64 = std.sys.Clock.now()
+            for i in 0..conns.len_linear() {
+                if conns[i] is .Some(c) && c.pg is .Some(p) && p.idle_tx_timeout_ns() > 0 {
+                    let rem: u64 = if c.due_ns > now_pre { c.due_ns - now_pre } else { 1_000_000u64 }
+                    if rem < poll_wait { poll_wait = rem }
+                }
+            }
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(poll_wait))?
             for e in events {
                 let t: u64 = e.token.raw
                 if t == LISTENER {
@@ -301,6 +309,20 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, pg_secret: Option<tls.TlsS
             if paused is .Some(until) && (now >= until || hall.open.load(.Acquire) < s.cfg.max_conns) {
                 paused = .None
                 std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+            }
+            // Check PG idle_in_transaction_session_timeout promptly even before the next general sweep.
+            for i in 0..conns.len_linear() {
+                let is_idle_tx_due: bool = if conns[i] is .Some(c) && c.pg is .Some(p) {
+                    p.idle_tx_timeout_ns() > 0 && now >= c.due_ns
+                } else { false }
+                if !is_idle_tx_due { continue }
+                if take_out(mut poller, mut conns, mut free, mut lined, i) is .Some(c) {
+                    if std.mem.replace(mut c.pg, .None) is .Some(p) {
+                        p.idle_tx_expired = true
+                        c.pg = .Some(move p)
+                    }
+                    if hall.busy.give(move c) is .Some(left) { hang_up(s, hall, move left) }
+                }
             }
             if now < swept + SWEEP_NS { continue }
             swept = now

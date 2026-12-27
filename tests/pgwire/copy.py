@@ -170,6 +170,94 @@ def run(binary: str):
                 assert errs and errs[0]["C"] == "42501", f"expected 42501 for {forbidden_sql!r}, got {errs}"
             print("[OK] Server-file & PROGRAM COPY rejected with SQLSTATE 42501")
 
+            # 9. Multi-batch streaming COPY FROM STDIN (>1200 rows spanning multiple 500-row batches)
+            #    + atomicity rollback on CopyFail and mid-stream TCP disconnect after flushing >1 batch!
+            c.query("CREATE OR REPLACE TABLE t_bulk (id INT, label VARCHAR)")
+            c.sendall(make_query("COPY t_bulk FROM STDIN (FORMAT CSV)"))
+            assert c.read_msg()[0] == b"G"
+            bulk_rows = "".join(f"{i},row_{i}\n" for i in range(1, 1251)).encode("utf-8")
+            for off in range(0, len(bulk_rows), 4096):
+                c.sendall(make_copy_data(bulk_rows[off : off + 4096]))
+            c.sendall(make_copy_done())
+            msgs = c.read_until_rfq()
+            assert [t for t, _ in msgs] == [b"C", b"Z"] and parse_command_tag(msgs[0][1]) == "COPY 1250", f"bulk COPY: {msgs}"
+            agg = [parse_data_row(b) for t, b in c.query("SELECT COUNT(*), SUM(id) FROM t_bulk") if t == b"D"]
+            assert agg == [[b"1250", str(1250 * 1251 // 2).encode()]], f"bulk agg mismatch: {agg}"
+
+            # 9b. CopyFail after >600 rows (already flushed first 500-row batch into implicit tx!) must roll back all 600 rows
+            c.query("CREATE OR REPLACE TABLE t_atomic (id INT, label VARCHAR)")
+            c.sendall(make_query("COPY t_atomic FROM STDIN (FORMAT CSV)"))
+            assert c.read_msg()[0] == b"G"
+            batch650 = "".join(f"{i},abort_{i}\n" for i in range(1, 651)).encode("utf-8")
+            c.sendall(make_copy_data(batch650) + make_copy_fail("mid-stream abort"))
+            msgs = c.read_until_rfq()
+            assert [t for t, _ in msgs] == [b"E", b"Z"] and parse_error_fields(msgs[0][1])["C"] == "57014"
+            cnt_a = [parse_data_row(b) for t, b in c.query("SELECT COUNT(*) FROM t_atomic") if t == b"D"]
+            assert cnt_a == [[b"0"]], f"multi-batch CopyFail leaked committed rows: {cnt_a}"
+
+        # 9c. Abrupt TCP disconnect after >600 rows (flushed batch) must roll back all rows atomically
+        with srv.connect() as c_drop:
+            c_drop.sendall(make_query("COPY t_atomic FROM STDIN (FORMAT CSV)"))
+            assert c_drop.read_msg()[0] == b"G"
+            batch650 = "".join(f"{i},drop_{i}\n" for i in range(1, 651)).encode("utf-8")
+            c_drop.sendall(make_copy_data(batch650))
+            # Drop socket without CopyDone
+        with srv.connect() as c:
+            cnt_d = [parse_data_row(b) for t, b in c.query("SELECT COUNT(*) FROM t_atomic") if t == b"D"]
+            assert cnt_d == [[b"0"]], f"multi-batch TCP drop leaked committed rows: {cnt_d}"
+            print("[OK] Multi-batch streaming COPY FROM STDIN (1250 rows) + CopyFail & disconnect rollback atomicity")
+
+            # 10. COPY FROM STDIN (FORMAT BINARY) full multi-type round-trip + truncated-EOF rejection
+            c.query(
+                """
+                CREATE OR REPLACE TABLE t_bin_src (
+                    k INT, b BOOLEAN, i2 SMALLINT, i8 BIGINT, f4 REAL, f8 DOUBLE PRECISION,
+                    num DECIMAL(18, 4), d DATE, tm TIME, ts TIMESTAMP, u UUID, raw BLOB, txt VARCHAR
+                )
+                """
+            )
+            c.query(
+                """
+                INSERT INTO t_bin_src VALUES
+                    (1, true,  -32768, -9223372036854775808, 1.5,  3.1415926535,  123456.7890, DATE '1999-12-31', TIME '13:14:15.123456', TIMESTAMP '1999-12-31 23:59:59.654321', UUID '12345678-9abc-def0-1234-56789abcdef0', from_hex('00ff7f'), 'alpha'),
+                    (2, false,  32767,  9223372036854775807, CAST('NaN' AS REAL), CAST('-Infinity' AS DOUBLE PRECISION), -0.0005, DATE '2026-04-19', TIME '00:00:00', TIMESTAMP '2000-01-01 00:00:00', UUID '00000000-0000-0000-0000-000000000000', from_hex('deadbeef'), 'café'),
+                    (3, NULL,   NULL,   NULL,                NULL, NULL,         NULL,         NULL,             NULL,               NULL,                                 NULL,                                      NULL,                 NULL)
+                """
+            )
+            c.query("CREATE OR REPLACE TABLE t_bin_dst AS SELECT * FROM t_bin_src LIMIT 0")
+            # Export binary PGCOPY stream from t_bin_src
+            msgs = c.query("COPY (SELECT * FROM t_bin_src ORDER BY k) TO STDOUT (FORMAT BINARY)")
+            raw_pgcopy = b"".join(b for t, b in msgs if t == b"d")
+            assert raw_pgcopy[:11] == PGCOPY_SIG and raw_pgcopy[-2:] == b"\xff\xff"
+
+            # Import raw PGCOPY stream split in odd 13-byte chunks into t_bin_dst
+            c.sendall(make_query("COPY t_bin_dst FROM STDIN (FORMAT BINARY)"))
+            tag, body = c.read_msg()
+            assert tag == b"G"
+            overall, col_fmts = parse_copy_response(body)
+            assert overall == 1 and len(col_fmts) == 13 and all(f == 1 for f in col_fmts)
+            for off in range(0, len(raw_pgcopy), 13):
+                c.sendall(make_copy_data(raw_pgcopy[off : off + 13]))
+            c.sendall(make_copy_done())
+            msgs = c.read_until_rfq()
+            assert [t for t, _ in msgs] == [b"C", b"Z"] and parse_command_tag(msgs[0][1]) == "COPY 3", f"COPY BINARY IN: {msgs}"
+
+            src_rows = [parse_data_row(b) for t, b in c.query("SELECT * FROM t_bin_src ORDER BY k") if t == b"D"]
+            dst_rows = [parse_data_row(b) for t, b in c.query("SELECT * FROM t_bin_dst ORDER BY k") if t == b"D"]
+            assert src_rows == dst_rows, f"COPY BINARY round-trip mismatch:\nSRC: {src_rows}\nDST: {dst_rows}"
+
+            # 10b. Truncated binary COPY stream (mid-tuple EOF) must fail with 22P04 and commit 0 rows
+            c.query("CREATE OR REPLACE TABLE t_bin_trunc AS SELECT * FROM t_bin_src LIMIT 0")
+            c.sendall(make_query("COPY t_bin_trunc FROM STDIN (FORMAT BINARY)"))
+            assert c.read_msg()[0] == b"G"
+            c.sendall(make_copy_data(raw_pgcopy[:-5]) + make_copy_done())
+            msgs = c.read_until_rfq()
+            errs = [parse_error_fields(b) for t, b in msgs if t == b"E"]
+            assert errs and errs[0]["C"] == "22P04", f"expected 22P04 on truncated binary tuple, got {errs}"
+            cnt_tr = [parse_data_row(b) for t, b in c.query("SELECT COUNT(*) FROM t_bin_trunc") if t == b"D"]
+            assert cnt_tr == [[b"0"]], f"truncated binary COPY leaked rows: {cnt_tr}"
+            print("[OK] COPY FROM STDIN (FORMAT BINARY) 13-type round-trip + mid-tuple 22P04 rollback")
+
     print("copy.py: ALL PASSED")
 
 

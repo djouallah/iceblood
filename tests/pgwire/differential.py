@@ -189,6 +189,8 @@ def diff_send(label: str, pg_conn: PgConn, ib_conn: PgConn, wire_bytes: bytes, c
 def run(binary: str):
     pg_bin = find_pg_bin()
     if not pg_bin:
+        if os.environ.get("PGWIRE_REQUIRE_ALL_DRIVERS") == "1":
+            raise RuntimeError("PGWIRE_REQUIRE_ALL_DRIVERS=1 but local postgres binary not installed")
         print("[SKIP] differential.py: local postgres binary not installed")
         return
 
@@ -356,6 +358,67 @@ def run(binary: str):
                 ib_tags = [parse_command_tag(b) for t, b in ib_raw if t == b"C"]
                 assert pg_tags == ib_tags
             print("[OK] Differential: COPY TO STDOUT TEXT, CSV, and BINARY byte-for-byte parity with PG 16")
+
+            # 13. Session format GUCs: TimeZone DST, bytea_output=escape, DateStyle, IntervalStyle parity with PG 16!
+            diff_send("SET TimeZone NY", pg_c, ib_c, make_query("SET TimeZone = 'America/New_York'"))
+            diff_send(
+                "TIMESTAMPTZ NY winter+summer DST",
+                pg_c,
+                ib_c,
+                make_query("SELECT TIMESTAMPTZ '2026-01-15 12:00:00+00', TIMESTAMPTZ '2026-07-15 12:00:00+00'"),
+            )
+            diff_send("SET bytea_output escape", pg_c, ib_c, make_query("SET bytea_output = 'escape'"))
+            diff_send(
+                "bytea escape parity",
+                pg_c,
+                ib_c,
+                make_parse("ba_esc", "SELECT $1::BYTEA", [OID_BYTEA])
+                + make_bind("p_ba_esc", "ba_esc", [1], [b"\x00A\\\xff"], [0])
+                + make_execute("p_ba_esc", 0)
+                + make_sync(),
+            )
+            for ds in ("SQL, MDY", "SQL, DMY", "German", "Postgres, MDY", "ISO, MDY"):
+                diff_send(f"SET DateStyle {ds}", pg_c, ib_c, make_query(f"SET DateStyle = '{ds}'"))
+                diff_send(f"DATE in {ds}", pg_c, ib_c, make_query("SELECT DATE '2026-04-19'"))
+            for ist in ("iso_8601", "sql_standard", "postgres_verbose", "postgres"):
+                diff_send(f"SET IntervalStyle {ist}", pg_c, ib_c, make_query(f"SET IntervalStyle = '{ist}'"))
+                diff_send(
+                    f"INTERVAL in {ist}",
+                    pg_c,
+                    ib_c,
+                    make_query("SELECT INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'"),
+                )
+            diff_send("RESET ALL", pg_c, ib_c, make_query("RESET ALL"))
+            print("[OK] Differential: TimeZone DST, bytea_output=escape, DateStyle, IntervalStyle byte-for-byte parity with PG 16")
+
+            # 14. 2D arrays (INT[][] and TEXT[][] with NULLs) in BOTH text and binary!
+            q_arr2 = "SELECT ARRAY[[1, 2], [3, NULL]]::INT[][], ARRAY[['a,b', NULL], ['c\"d', 'e']]::TEXT[][]"
+            diff_send("2D arrays text", pg_c, ib_c, make_query(q_arr2))
+            diff_send(
+                "2D arrays binary",
+                pg_c,
+                ib_c,
+                make_parse("arr2_bin", q_arr2)
+                + make_bind("p_arr2_bin", "arr2_bin", [], [], [1])
+                + make_execute("p_arr2_bin", 0)
+                + make_sync(),
+            )
+            print("[OK] Differential: 2D arrays (INT[][], TEXT[][] with NULLs) text & binary parity with PG 16")
+
+            # 15. Cross-engine COPY BINARY: export PGCOPY bytes from real PG 16 -> import into iceblood -> compare SELECT!
+            from wire import make_copy_data, make_copy_done
+            pg_c.sendall(make_query("COPY (SELECT id, i2, i8, b, num, txt, d, ts, u FROM t_diff WHERE id <= 3 ORDER BY id) TO STDOUT (FORMAT BINARY)"))
+            pg_bin_stream = b"".join(b for t, b in pg_c.read_until_rfq() if t == b"d")
+            ib_c.query("CREATE TABLE t_from_pg16 (id INTEGER, i2 SMALLINT, i8 BIGINT, b BOOLEAN, num NUMERIC(18, 4), txt TEXT, d DATE, ts TIMESTAMP, u UUID)")
+            ib_c.sendall(make_query("COPY t_from_pg16 FROM STDIN (FORMAT BINARY)"))
+            assert ib_c.read_msg()[0] == b"G"
+            ib_c.sendall(make_copy_data(pg_bin_stream) + make_copy_done())
+            ib_done = ib_c.read_until_rfq()
+            assert any(t == b"C" and parse_command_tag(b) == "COPY 3" for t, b in ib_done), f"cross-engine COPY BINARY: {ib_done}"
+            pg_c.sendall(make_query("SELECT id, i2, i8, b, num, txt, d, ts, u FROM t_diff WHERE id <= 3 ORDER BY id"))
+            ib_c.sendall(make_query("SELECT id, i2, i8, b, num, txt, d, ts, u FROM t_from_pg16 ORDER BY id"))
+            assert summarize(pg_c.read_until_rfq()) == summarize(ib_c.read_until_rfq()), "cross-engine COPY BINARY rows diverged from PG 16!"
+            print("[OK] Differential: real PG 16 COPY BINARY -> iceblood COPY FROM STDIN (FORMAT BINARY) exact parity")
 
     print("differential.py: ALL PASSED")
 

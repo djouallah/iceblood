@@ -1,5 +1,7 @@
 /// PG wire execution bridge supporting both single-process (`Slot`) and multi-process (`Fleet`/engine) modes.
-/// In engine mode (`s.cfg.engine`), exposes internal `POST /v1/pg?do=describe|execute|copy_out`.
+/// Streams `SELECT` `DataRow` frames and `COPY TO STDOUT` in bounded 64 KiB chunks over loopback HTTP chunked
+/// encoding (or directly to the client socket in single-process mode), enforces `statement_timeout`, forwards
+/// `PgFormatOpts`, and parses streaming Text/CSV/Binary `COPY FROM STDIN` batches.
 namespace server
 
 /// Result of describing a SQL statement for PG `Parse` / `Describe`.
@@ -11,7 +13,7 @@ pub struct PgDescribeResult {
     pub fields: Vec<pgwire.FieldDesc>
 }
 
-/// Result of executing a SQL statement for PG `SimpleQuery` / `Execute`.
+/// Buffered result of executing a SQL statement (used only for suspended portals `max_rows > 0` and internal DML).
 pub struct PgExecResult {
     pub tag: str
     pub has_rows: bool
@@ -23,15 +25,14 @@ pub struct PgExecResult {
     pub row_frames: Vec<Vec<u8>>
 }
 
-/// Result of executing `COPY ... TO STDOUT`.
-pub struct PgCopyOutResult {
-    pub num_cols: u64
-    pub row_count: u64
-    pub payload: Vec<u8>
-}
-
-/// Maximum bytes buffered for a single `COPY FROM STDIN` stream (64 MiB).
-pub const PG_MAX_COPY_IN_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+/// Chunk flush threshold for streaming `DataRow` / `CopyData` frames (64 KiB).
+priv const PG_STREAM_FLUSH_BYTES: u64 = 65_536u64
+/// Rows per `engine.Piece` when streaming spilled `Answer` results.
+priv const PG_PIECE_ROWS: u64 = 16_384u64
+/// Stream framing record tags sent over chunked HTTP from engine to front.
+priv const PG_REC_WIRE_BYTES: u8 = 1u8
+priv const PG_REC_COMPLETE: u8 = 2u8
+priv const PG_REC_ERROR: u8 = 3u8
 
 // ---- Engine-side internal route (`POST /v1/pg`) ----
 
@@ -70,12 +71,12 @@ priv fn pg_engine_endpoint(mut c: Conn, mut d: Desk, s: Site, r: Request, body: 
             }
         }
         "execute" => {
-            let (sql, param_oids, param_fmts, params, res_fmts) = decode_exec_req(body) catch { f => {
+            let (sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, _is_ext) = decode_exec_req(body) catch { f => {
                 note_failure(s, id, f)
                 fail f.clone()
             } }
             let k: u64 = take_slot(s, r, id) catch { f => { note_failure(s, id, f); fail f.clone() } }
-            let got: Result<PgExecResult, pgwire.ErrorInfo> = pg_slot_execute(s, k, sql, param_oids, param_fmts, params, res_fmts)
+            let got: Result<PgExecResult, pgwire.ErrorInfo> = pg_slot_execute(s, k, sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms)
             let_go(s, id, k)
             match got {
                 .Ok(res) => {
@@ -97,27 +98,31 @@ priv fn pg_engine_endpoint(mut c: Conn, mut d: Desk, s: Site, r: Request, body: 
                 }
             }
         }
-        "copy_out" => {
-            let (sql, fmt, delim, header, null_str, quote) = decode_copy_out_req(body) catch { f => {
+        "execute_stream" => {
+            let (sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, is_extended) = decode_exec_req(body) catch { f => {
                 note_failure(s, id, f)
                 fail f.clone()
             } }
             let k: u64 = take_slot(s, r, id) catch { f => { note_failure(s, id, f); fail f.clone() } }
-            let got: Result<PgCopyOutResult, pgwire.ErrorInfo> = pg_slot_copy_out(s, k, sql, fmt, delim, header, null_str, quote)
-            let_go(s, id, k)
-            match got {
-                .Ok(res) => {
-                    let at: u64 = std.sys.Clock.now()
-                    s.queries.with(|mut q: Registry| { if q.open(id, 1, at) { q.finish(id, true, at) } })
-                    let body_out: std.bytes.Bytes = std.bytes.Bytes.new()
-                    pg_put_be64(mut body_out, res.num_cols)
-                    pg_put_be64(mut body_out, res.row_count)
-                    body_out.push_bytes(res.payload)
-                    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${body_out.len()}\r\n${closing(r.close)}\r\n", body_out)?
-                    true
+            defer let_go(s, id, k)
+            pg_engine_stream_execute(mut c, mut d, s, r, id, k, sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, is_extended) catch {
+                Lost {} => fail Lost {}
+                f => {
+                    note_failure(s, id, f)
+                    fail f
                 }
-                .Err(ei) => {
-                    let f: Fault = fault(400, ei.code, ei.message)
+            }
+        }
+        "copy_out_stream" => {
+            let (sql, fmt, delim, header, null_str, quote, fmt_opts, timeout_ms) = decode_copy_out_req(body) catch { f => {
+                note_failure(s, id, f)
+                fail f.clone()
+            } }
+            let k: u64 = take_slot(s, r, id) catch { f => { note_failure(s, id, f); fail f.clone() } }
+            defer let_go(s, id, k)
+            pg_engine_stream_copy_out(mut c, mut d, s, r, id, k, sql, fmt, delim, header, null_str, quote, fmt_opts, timeout_ms) catch {
+                Lost {} => fail Lost {}
+                f => {
                     note_failure(s, id, f)
                     fail f
                 }
@@ -125,6 +130,295 @@ priv fn pg_engine_endpoint(mut c: Conn, mut d: Desk, s: Site, r: Request, body: 
         }
         _ => fail fault(404, "08P01", "unknown /v1/pg operation"),
     }
+}
+
+/// Executes `engine.execute_for_pg` on slot `k` with optional `statement_timeout` (`timeout_ms > 0`).
+priv fn pg_exec_with_timeout(
+    s: Site,
+    k: u64,
+    sql: str,
+    values: Vec<engine.Value>,
+    lim: engine.Limits,
+    timeout_ms: u64,
+) -> Result<engine.PgExecAnswer, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let got: Result<engine.PgExecAnswer, engine.Error> = if timeout_ms > 0 {
+        let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        let finished: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let timed_out: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let wait_ns: u64 = std.u64.saturating_mul(timeout_ms, 1_000_000u64)
+        let res: Result<engine.PgExecAnswer, engine.Error> = scope {
+            let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if !finished.load(.Acquire) && !done.wait_timeout(wait_ns) && !finished.load(.Acquire) {
+                    timed_out.store(true, .Release)
+                    s.slots[k].pool.stop()
+                }
+            }
+            let r: Result<engine.PgExecAnswer, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.PgExecAnswer, engine.Error> {
+                try engine.execute_for_pg(sql, values, mut l, s.slots[k].pool, lim)
+            })
+            finished.store(true, .Release)
+            done.notify_all()
+            timer.join_ok()
+            move r
+        }
+        if timed_out.load(.Acquire) {
+            s.slots[k].pool.resume()
+            if move res is .Ok(ans) {
+                let engine.PgExecAnswer { rows, .. } = move ans
+                if move rows is .Some(a) { a.close() }
+            }
+            return .Err(pgwire.ErrorInfo.error("57014", "canceling statement due to statement timeout"))
+        }
+        move res
+    } else {
+        s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.PgExecAnswer, engine.Error> {
+            try engine.execute_for_pg(sql, values, mut l, s.slots[k].pool, lim)
+        })
+    }
+    match move got {
+        .Ok(ans) => .Ok(move ans),
+        .Err(e) => {
+            let (code, msg) = engine.pg_sqlstate_of(e)
+            .Err(pgwire.ErrorInfo.error(code, msg))
+        }
+    }
+}
+
+priv fn pg_send_http_chunk(mut c: Conn, mut d: Desk, kind: u8, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = 5 + payload.len()
+    hdr.push_hex(total, 1, .Lower)
+    hdr.push_str("\r\n")
+    hdr.push_byte(kind)
+    pg_put_be32(mut hdr, payload.len().to_u32())
+    c.send(mut d.poller, hdr, payload)?
+    c.send(mut d.poller, "\r\n", "")?
+}
+
+priv fn pg_send_http_chunk_error(mut c: Conn, mut d: Desk, ei: pgwire.ErrorInfo) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let eb: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cb: [u8] = std.bytes.of_str(ei.code)
+    let mb: [u8] = std.bytes.of_str(ei.message)
+    pg_put_be32(mut eb, cb.len().to_u32())
+    eb.push_bytes(cb)
+    pg_put_be32(mut eb, mb.len().to_u32())
+    eb.push_bytes(mb)
+    pg_send_http_chunk(mut c, mut d, PG_REC_ERROR, eb.view_of())?
+}
+
+priv fn pg_engine_stream_execute(
+    mut c: Conn,
+    mut d: Desk,
+    s: Site,
+    r: Request,
+    id: str,
+    k: u64,
+    sql: str,
+    param_oids: [u32],
+    param_fmts: pgwire.FormatSpec,
+    params: [Option<Vec<u8>>],
+    res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+    is_extended: bool,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+{
+    let values: Vec<engine.Value> = []
+    for i in 0..params.len() {
+        let oid: u32 = if i < param_oids.len() { param_oids[i] } else { pgwire.OID_TEXT }
+        let fmt: i16 = param_fmts.code_at(i)
+        let raw_opt: Option<Vec<u8>> = match params[i] {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        let val: engine.Value = pg_decode_param(raw_opt, oid, fmt) catch { we => {
+            let ei: pgwire.ErrorInfo = we.to_error_info()
+            fail fault(400, ei.code, ei.message)
+        } }
+        values.push(val)
+    }
+    let lim = engine.Limits {
+        scan: scan.ScanOptions { workers: s.cfg.workers },
+        memory: s.cfg.memory,
+        dir: s.cfg.temp.clone(),
+        whole: false,
+    }
+    let ans: engine.PgExecAnswer = match pg_exec_with_timeout(s, k, sql, values, lim, timeout_ms) {
+        .Ok(x) => move x,
+        .Err(ei) => fail fault(400, ei.code, ei.message),
+    }
+    let at: u64 = std.sys.Clock.now()
+    let still: bool = s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, at) })
+    if !still && !engine.may_change(sql) {
+        let engine.PgExecAnswer { rows, .. } = move ans
+        if move rows is .Some(a) { a.close() }
+        fail cancelled()
+    }
+    let engine.PgExecAnswer { tag, include_count, rows } = move ans
+    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n${closing(r.close)}\r\n", "")?
+    match move rows {
+        .None => {
+            pg_send_http_chunk(mut c, mut d, PG_REC_COMPLETE, std.bytes.of_str(tag))?
+        }
+        .Some(a) => {
+            let fmt_ctx: PgFormatCtx = pg_format_ctx_from_options(fmt_opts)
+            let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, res_fmts)
+            let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !is_extended {
+                pgwire.encode_row_description(fields, mut chunk)
+            }
+            let total_rows: u64 = 0
+            let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+            let err_opt: Option<pgwire.ErrorInfo> = .None
+            while err_opt is .None {
+                let more: bool = a.open_piece(mut piece) catch { e => {
+                    let (code, msg) = engine.pg_sqlstate_of(e)
+                    err_opt = .Some(pgwire.ErrorInfo.error(code, msg))
+                    break
+                } }
+                if !more { break }
+                let nrows: u64 = a.rows()
+                for row_i in 0..nrows {
+                    let enc_res: Result<(), pgwire.WireError> = try pg_encode_answer_row(a, row_i, fields, fmt_ctx, mut chunk)
+                    if enc_res is .Err(we) {
+                        err_opt = .Some(we.to_error_info())
+                        break
+                    }
+                    total_rows += 1
+                    if chunk.len() >= PG_STREAM_FLUSH_BYTES {
+                        pg_send_http_chunk(mut c, mut d, PG_REC_WIRE_BYTES, chunk.view_of())?
+                        chunk.clear()
+                    }
+                }
+            }
+            a.close()
+            if err_opt is .Some(ei) {
+                pg_send_http_chunk_error(mut c, mut d, ei)?
+            } else {
+                if chunk.len() > 0 {
+                    pg_send_http_chunk(mut c, mut d, PG_REC_WIRE_BYTES, chunk.view_of())?
+                }
+                let final_tag: str = if include_count { "$tag $total_rows" } else { tag }
+                pg_send_http_chunk(mut c, mut d, PG_REC_COMPLETE, std.bytes.of_str(final_tag))?
+            }
+        }
+    }
+    c.send(mut d.poller, "0\r\n\r\n", "")?
+    let done: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, true, done) })
+    true
+}
+
+priv fn pg_engine_stream_copy_out(
+    mut c: Conn,
+    mut d: Desk,
+    s: Site,
+    r: Request,
+    id: str,
+    k: u64,
+    query_sql: str,
+    fmt: PgCopyFormat,
+    delim: u8,
+    header: bool,
+    null_str: str,
+    quote: u8,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+{
+    let lim = engine.Limits {
+        scan: scan.ScanOptions { workers: s.cfg.workers },
+        memory: s.cfg.memory,
+        dir: s.cfg.temp.clone(),
+        whole: false,
+    }
+    let ans: engine.PgExecAnswer = match pg_exec_with_timeout(s, k, query_sql, [], lim, timeout_ms) {
+        .Ok(x) => move x,
+        .Err(ei) => fail fault(400, ei.code, ei.message),
+    }
+    let engine.PgExecAnswer { rows, .. } = move ans
+    let .Some(a) = move rows else {
+        fail fault(400, "42601", "COPY TO STDOUT requires a row-returning query")
+    }
+    let at: u64 = std.sys.Clock.now()
+    let still: bool = s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, at) })
+    if !still {
+        a.close()
+        fail cancelled()
+    }
+    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n${closing(r.close)}\r\n", "")?
+    let fmt_ctx: PgFormatCtx = pg_format_ctx_from_options(fmt_opts)
+    let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, .Unified { code: pgwire.FORMAT_TEXT })
+    let ncols: u64 = fields.len()
+    let overall: u8 = if fmt == .Binary { 1u8 } else { 0u8 }
+    let col_fmts: Vec<i16> = [if fmt == .Binary { 1i16 } else { 0i16 } for _ in 0..ncols]
+    let wire_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pgwire.encode_copy_out_response(overall, col_fmts, mut wire_buf)
+    let data_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if fmt == .Binary {
+        pgwire.encode_copy_binary_header(mut data_buf)
+    } else if header {
+        for ci in 0..ncols {
+            if ci > 0 { data_buf.push_byte(delim) }
+            data_buf.push_str(fields[ci].name)
+        }
+        data_buf.push_byte('\n')
+    }
+    let is_csv: bool = fmt == .Csv
+    let total_rows: u64 = 0
+    let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+    let err_opt: Option<pgwire.ErrorInfo> = .None
+    while err_opt is .None {
+        let more: bool = a.open_piece(mut piece) catch { e => {
+            let (code, msg) = engine.pg_sqlstate_of(e)
+            err_opt = .Some(pgwire.ErrorInfo.error(code, msg))
+            break
+        } }
+        if !more { break }
+        let nrows: u64 = a.rows()
+        for row_i in 0..nrows {
+            if fmt == .Binary {
+                if (try pg_encode_copy_row_binary(a, row_i, fields, mut data_buf)) is .Err(we) {
+                    err_opt = .Some(we.to_error_info())
+                    break
+                }
+            } else {
+                pg_encode_copy_row_text(a, row_i, fields, fmt_ctx, delim, null_str, is_csv, quote, mut data_buf)
+            }
+            total_rows += 1
+            if data_buf.len() >= PG_STREAM_FLUSH_BYTES {
+                pgwire.encode_copy_data(data_buf.view_of(), mut wire_buf)
+                data_buf.clear()
+                pg_send_http_chunk(mut c, mut d, PG_REC_WIRE_BYTES, wire_buf.view_of())?
+                wire_buf.clear()
+            }
+        }
+    }
+    a.close()
+    if err_opt is .Some(ei) {
+        if wire_buf.len() > 0 {
+            pg_send_http_chunk(mut c, mut d, PG_REC_WIRE_BYTES, wire_buf.view_of())?
+        }
+        pg_send_http_chunk_error(mut c, mut d, ei)?
+    } else {
+        if fmt == .Binary {
+            pgwire.encode_copy_binary_trailer(mut data_buf)
+        }
+        if data_buf.len() > 0 {
+            pgwire.encode_copy_data(data_buf.view_of(), mut wire_buf)
+        }
+        pgwire.encode_copy_done(mut wire_buf)
+        pg_send_http_chunk(mut c, mut d, PG_REC_WIRE_BYTES, wire_buf.view_of())?
+        pg_send_http_chunk(mut c, mut d, PG_REC_COMPLETE, std.bytes.of_str("COPY $total_rows"))?
+    }
+    c.send(mut d.poller, "0\r\n\r\n", "")?
+    let done: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, true, done) })
+    true
 }
 
 // ---- Direct slot execution (`!s.fronts()` or engine side) ----
@@ -182,6 +476,8 @@ priv fn pg_slot_execute(
     param_fmts: pgwire.FormatSpec,
     params: [Option<Vec<u8>>],
     res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
 ) -> Result<PgExecResult, pgwire.ErrorInfo>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
 {
@@ -200,61 +496,148 @@ priv fn pg_slot_execute(
         scan: scan.ScanOptions { workers: s.cfg.workers },
         memory: s.cfg.memory,
         dir: s.cfg.temp.clone(),
-        whole: true,
+        whole: false,
     }
-    let got: Result<engine.PgExecAnswer, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.PgExecAnswer, engine.Error> {
-        try engine.execute_for_pg(sql, values, mut l, s.slots[k].pool, lim)
-    })
-    match move got {
-        .Err(e) => {
-            let (code, msg) = engine.pg_sqlstate_of(e)
-            .Err(pgwire.ErrorInfo.error(code, msg))
-        }
-        .Ok(ans) => {
-            let engine.PgExecAnswer { tag, include_count, rows } = move ans
-            match move rows {
-                .None => .Ok(PgExecResult {
-                    tag: tag,
-                    has_rows: false,
-                    include_count: false,
-                    row_count: 0,
-                    row_desc_msg: [],
-                    row_frames: [],
-                }),
-                .Some(a) => {
-                    let encoded: Result<PgExecResult, pgwire.WireError> = try {
-                        let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, res_fmts)
-                        let rd_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-                        pgwire.encode_row_description(fields, mut rd_buf)
-                        let nrows: u64 = a.rows()
-                        let frames: Vec<Vec<u8>> = []
-                        let row_buf: std.bytes.Bytes = std.bytes.Bytes.new()
-                        for r in 0..nrows {
-                            row_buf.clear()
-                            pg_encode_answer_row(a, r, fields, mut row_buf)?
-                            frames.push(row_buf.view_of().to_vec())
-                        }
-                        PgExecResult {
-                            tag: tag,
-                            has_rows: true,
-                            include_count: include_count,
-                            row_count: nrows,
-                            row_desc_msg: rd_buf.view_of().to_vec(),
-                            row_frames: frames,
-                        }
+    let ans: engine.PgExecAnswer = match pg_exec_with_timeout(s, k, sql, values, lim, timeout_ms) {
+        .Ok(x) => move x,
+        .Err(ei) => return .Err(ei),
+    }
+    let engine.PgExecAnswer { tag, include_count, rows } = move ans
+    match move rows {
+        .None => .Ok(PgExecResult {
+            tag: tag,
+            has_rows: false,
+            include_count: false,
+            row_count: 0,
+            row_desc_msg: [],
+            row_frames: [],
+        }),
+        .Some(a) => {
+            let fmt_ctx: PgFormatCtx = pg_format_ctx_from_options(fmt_opts)
+            let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, res_fmts)
+            let rd_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            pgwire.encode_row_description(fields, mut rd_buf)
+            let frames: Vec<Vec<u8>> = []
+            let row_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let total_rows: u64 = 0
+            let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+            let err_opt: Option<pgwire.ErrorInfo> = .None
+            while err_opt is .None {
+                let more: bool = a.open_piece(mut piece) catch { e => {
+                    let (code, msg) = engine.pg_sqlstate_of(e)
+                    err_opt = .Some(pgwire.ErrorInfo.error(code, msg))
+                    break
+                } }
+                if !more { break }
+                let nrows: u64 = a.rows()
+                for row_i in 0..nrows {
+                    row_buf.clear()
+                    if (try pg_encode_answer_row(a, row_i, fields, fmt_ctx, mut row_buf)) is .Err(we) {
+                        err_opt = .Some(we.to_error_info())
+                        break
                     }
-                    a.close()
-                    match encoded {
-                        .Ok(res) => .Ok(res),
-                        .Err(we) => .Err(we.to_error_info()),
-                    }
+                    frames.push(row_buf.view_of().to_vec())
+                    total_rows += 1
                 }
             }
+            a.close()
+            if err_opt is .Some(ei) { return .Err(ei) }
+            .Ok(PgExecResult {
+                tag: tag,
+                has_rows: true,
+                include_count: include_count,
+                row_count: total_rows,
+                row_desc_msg: rd_buf.view_of().to_vec(),
+                row_frames: frames,
+            })
         }
     }
 }
 
-priv fn pg_slot_copy_out(
+priv fn pg_slot_execute_stream(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut d: Desk,
+    s: Site,
+    k: u64,
+    sql: str,
+    param_oids: [u32],
+    param_fmts: pgwire.FormatSpec,
+    params: [Option<Vec<u8>>],
+    res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+    is_extended: bool,
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost }
+{
+    let values: Vec<engine.Value> = []
+    for i in 0..params.len() {
+        let oid: u32 = if i < param_oids.len() { param_oids[i] } else { pgwire.OID_TEXT }
+        let fmt: i16 = param_fmts.code_at(i)
+        let raw_opt: Option<Vec<u8>> = match params[i] {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+        let val: engine.Value = pg_decode_param(raw_opt, oid, fmt) catch { e => return .Err(e.to_error_info()) }
+        values.push(val)
+    }
+    let lim = engine.Limits {
+        scan: scan.ScanOptions { workers: s.cfg.workers },
+        memory: s.cfg.memory,
+        dir: s.cfg.temp.clone(),
+        whole: false,
+    }
+    let ans: engine.PgExecAnswer = match pg_exec_with_timeout(s, k, sql, values, lim, timeout_ms) {
+        .Ok(x) => move x,
+        .Err(ei) => return .Err(ei),
+    }
+    let engine.PgExecAnswer { tag, include_count, rows } = move ans
+    match move rows {
+        .None => .Ok(tag),
+        .Some(a) => {
+            let fmt_ctx: PgFormatCtx = pg_format_ctx_from_options(fmt_opts)
+            let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, res_fmts)
+            if !is_extended {
+                pgwire.encode_row_description(fields, mut pg.tx_buf)
+            }
+            let total_rows: u64 = 0
+            let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+            let err_opt: Option<pgwire.ErrorInfo> = .None
+            while err_opt is .None {
+                let more: bool = a.open_piece(mut piece) catch { e => {
+                    let (code, msg) = engine.pg_sqlstate_of(e)
+                    err_opt = .Some(pgwire.ErrorInfo.error(code, msg))
+                    break
+                } }
+                if !more { break }
+                let nrows: u64 = a.rows()
+                for row_i in 0..nrows {
+                    if (try pg_encode_answer_row(a, row_i, fields, fmt_ctx, mut pg.tx_buf)) is .Err(we) {
+                        err_opt = .Some(we.to_error_info())
+                        break
+                    }
+                    total_rows += 1
+                    if pg.tx_buf.len() >= PG_STREAM_FLUSH_BYTES {
+                        let flushed: Result<(), Lost> = try pg_flush_out(mut c, mut pg, mut d)
+                        if flushed is .Err(lost) {
+                            a.close()
+                            fail lost
+                        }
+                    }
+                }
+            }
+            a.close()
+            if err_opt is .Some(ei) { return .Err(ei) }
+            .Ok(if include_count { "$tag $total_rows" } else { tag })
+        }
+    }
+}
+
+priv fn pg_slot_copy_out_stream(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut d: Desk,
     s: Site,
     k: u64,
     query_sql: str,
@@ -263,65 +646,84 @@ priv fn pg_slot_copy_out(
     header: bool,
     null_str: str,
     quote: u8,
-) -> Result<PgCopyOutResult, pgwire.ErrorInfo>
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
     let lim = engine.Limits {
         scan: scan.ScanOptions { workers: s.cfg.workers },
         memory: s.cfg.memory,
         dir: s.cfg.temp.clone(),
-        whole: true,
+        whole: false,
     }
-    let got: Result<engine.PgExecAnswer, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.PgExecAnswer, engine.Error> {
-        try engine.execute_for_pg(query_sql, [], mut l, s.slots[k].pool, lim)
-    })
-    match move got {
-        .Err(e) => {
+    let ans: engine.PgExecAnswer = match pg_exec_with_timeout(s, k, query_sql, [], lim, timeout_ms) {
+        .Ok(x) => move x,
+        .Err(ei) => return .Err(ei),
+    }
+    let engine.PgExecAnswer { rows, .. } = move ans
+    let .Some(a) = move rows else {
+        return .Err(pgwire.ErrorInfo.error("42601", "COPY TO STDOUT requires a row-returning query"))
+    }
+    let fmt_ctx: PgFormatCtx = pg_format_ctx_from_options(fmt_opts)
+    let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, .Unified { code: pgwire.FORMAT_TEXT })
+    let ncols: u64 = fields.len()
+    let overall: u8 = if fmt == .Binary { 1u8 } else { 0u8 }
+    let col_fmts: Vec<i16> = [if fmt == .Binary { 1i16 } else { 0i16 } for _ in 0..ncols]
+    pgwire.encode_copy_out_response(overall, col_fmts, mut pg.tx_buf)
+    let data_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if fmt == .Binary {
+        pgwire.encode_copy_binary_header(mut data_buf)
+    } else if header {
+        for ci in 0..ncols {
+            if ci > 0 { data_buf.push_byte(delim) }
+            data_buf.push_str(fields[ci].name)
+        }
+        data_buf.push_byte('\n')
+    }
+    let is_csv: bool = fmt == .Csv
+    let total_rows: u64 = 0
+    let piece: engine.Piece = engine.Piece.of(PG_PIECE_ROWS)
+    let err_opt: Option<pgwire.ErrorInfo> = .None
+    while err_opt is .None {
+        let more: bool = a.open_piece(mut piece) catch { e => {
             let (code, msg) = engine.pg_sqlstate_of(e)
-            .Err(pgwire.ErrorInfo.error(code, msg))
-        }
-        .Ok(ans) => {
-            let engine.PgExecAnswer { rows, .. } = move ans
-            let .Some(a) = move rows else {
-                return .Err(pgwire.ErrorInfo.error("42601", "COPY TO STDOUT requires a row-returning query"))
-            }
-            let encoded: Result<PgCopyOutResult, pgwire.WireError> = try {
-                let fields: Vec<pgwire.FieldDesc> = pg_fields_from_answer(a, .Unified { code: pgwire.FORMAT_TEXT })
-                let ncols: u64 = fields.len()
-                let nrows: u64 = a.rows()
-                let payload: std.bytes.Bytes = std.bytes.Bytes.new()
-                if fmt == .Binary {
-                    pgwire.encode_copy_binary_header(mut payload)
-                    for r in 0..nrows {
-                        pg_encode_copy_row_binary(a, r, fields, mut payload)?
-                    }
-                    pgwire.encode_copy_binary_trailer(mut payload)
-                } else {
-                    if header {
-                        for c in 0..ncols {
-                            if c > 0 { payload.push_byte(delim) }
-                            payload.push_str(fields[c].name)
-                        }
-                        payload.push_byte('\n')
-                    }
-                    let is_csv: bool = fmt == .Csv
-                    for r in 0..nrows {
-                        pg_encode_copy_row_text(a, r, fields, delim, null_str, is_csv, quote, mut payload)
-                    }
+            err_opt = .Some(pgwire.ErrorInfo.error(code, msg))
+            break
+        } }
+        if !more { break }
+        let nrows: u64 = a.rows()
+        for row_i in 0..nrows {
+            if fmt == .Binary {
+                if (try pg_encode_copy_row_binary(a, row_i, fields, mut data_buf)) is .Err(we) {
+                    err_opt = .Some(we.to_error_info())
+                    break
                 }
-                PgCopyOutResult {
-                    num_cols: ncols,
-                    row_count: nrows,
-                    payload: payload.view_of().to_vec(),
-                }
+            } else {
+                pg_encode_copy_row_text(a, row_i, fields, fmt_ctx, delim, null_str, is_csv, quote, mut data_buf)
             }
-            a.close()
-            match encoded {
-                .Ok(res) => .Ok(res),
-                .Err(we) => .Err(we.to_error_info()),
+            total_rows += 1
+            if data_buf.len() >= PG_STREAM_FLUSH_BYTES {
+                pgwire.encode_copy_data(data_buf.view_of(), mut pg.tx_buf)
+                data_buf.clear()
+                let flushed: Result<(), Lost> = try pg_flush_out(mut c, mut pg, mut d)
+                if flushed is .Err(lost) {
+                    a.close()
+                    fail lost
+                }
             }
         }
     }
+    a.close()
+    if err_opt is .Some(ei) { return .Err(ei) }
+    if fmt == .Binary {
+        pgwire.encode_copy_binary_trailer(mut data_buf)
+    }
+    if data_buf.len() > 0 {
+        pgwire.encode_copy_data(data_buf.view_of(), mut pg.tx_buf)
+    }
+    pgwire.encode_copy_done(mut pg.tx_buf)
+    .Ok("COPY $total_rows")
 }
 
 // ---- Front-side execution dispatcher (handles both `!s.fronts()` and `s.fronts()`) ----
@@ -363,6 +765,8 @@ priv fn pg_run_execute(
     param_fmts: pgwire.FormatSpec,
     params: [Option<Vec<u8>>],
     res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
 ) -> Result<PgExecResult, pgwire.ErrorInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
 {
@@ -372,59 +776,232 @@ priv fn pg_run_execute(
             .None => enter(s) catch { f => return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message)) },
         }
         s.slots[k].pool.resume()
-        s.pg.cancels.with(|mut c: PgCancels| { c.set_active_query(conn_id, "", .Some(k)) })
-        let res: Result<PgExecResult, pgwire.ErrorInfo> = pg_slot_execute(s, k, sql, param_oids, param_fmts, params, res_fmts)
-        s.pg.cancels.with(|mut c: PgCancels| { c.clear_active_query(conn_id) })
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(conn_id, "", .Some(k)) })
+        let res: Result<PgExecResult, pgwire.ErrorInfo> = pg_slot_execute(s, k, sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms)
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(conn_id) })
         if tx_slot is .None { leave(s, k) }
         return res
     }
-    let body: std.bytes.Bytes = encode_exec_req(sql, param_oids, param_fmts, params, res_fmts)
+    let body: std.bytes.Bytes = encode_exec_req(sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, false)
     let raw: Vec<u8> = pg_front_call(mut d, s, conn_id, tx_id, "execute", body.view_of())?
     decode_exec_resp(raw)
 }
 
-priv fn pg_run_copy_out(
+/// Streams a PG statement directly onto `c` / `pg.tx_buf` without unbounded row buffering.
+/// Returns the final `CommandComplete` tag (e.g. `"SELECT 250000"`) on success.
+priv fn pg_run_execute_stream(
+    mut c: Conn,
+    mut pg: PgConn,
     mut d: Desk,
     s: Site,
-    conn_id: u64,
-    tx_id: str,
-    tx_slot: Option<u64>,
+    sql: str,
+    param_oids: [u32],
+    param_fmts: pgwire.FormatSpec,
+    params: [Option<Vec<u8>>],
+    res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+    is_extended: bool,
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
+{
+    if !s.fronts() {
+        let k: u64 = match pg.tx_slot {
+            .Some(slot_k) => slot_k,
+            .None => enter(s) catch { f => return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message)) },
+        }
+        s.slots[k].pool.resume()
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, "", .Some(k)) })
+        let res: Result<Result<str, pgwire.ErrorInfo>, Lost> = try pg_slot_execute_stream(mut c, mut pg, mut d, s, k, sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, is_extended)
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+        if pg.tx_slot is .None { leave(s, k) }
+        match res {
+            .Ok(r) => return r,
+            .Err(lost) => fail lost,
+        }
+    }
+    let body: std.bytes.Bytes = encode_exec_req(sql, param_oids, param_fmts, params, res_fmts, fmt_opts, timeout_ms, is_extended)
+    pg_front_stream_call(mut c, mut pg, mut d, s, "execute_stream", body.view_of())?
+}
+
+/// Streams `COPY ... TO STDOUT` directly onto `c` / `pg.tx_buf` without unbounded buffering.
+/// Returns the final `CommandComplete` tag (`"COPY N"`) on success.
+priv fn pg_run_copy_out_stream(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut d: Desk,
+    s: Site,
     query_sql: str,
     fmt: PgCopyFormat,
     delim: u8,
     header: bool,
     null_str: str,
     quote: u8,
-) -> Result<PgCopyOutResult, pgwire.ErrorInfo>
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
     if !s.fronts() {
-        let k: u64 = match tx_slot {
+        let k: u64 = match pg.tx_slot {
             .Some(slot_k) => slot_k,
             .None => enter(s) catch { f => return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message)) },
         }
         s.slots[k].pool.resume()
-        s.pg.cancels.with(|mut c: PgCancels| { c.set_active_query(conn_id, "", .Some(k)) })
-        let res: Result<PgCopyOutResult, pgwire.ErrorInfo> = pg_slot_copy_out(s, k, query_sql, fmt, delim, header, null_str, quote)
-        s.pg.cancels.with(|mut c: PgCancels| { c.clear_active_query(conn_id) })
-        if tx_slot is .None { leave(s, k) }
-        return res
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, "", .Some(k)) })
+        let res: Result<Result<str, pgwire.ErrorInfo>, Lost> = try pg_slot_copy_out_stream(mut c, mut pg, mut d, s, k, query_sql, fmt, delim, header, null_str, quote, fmt_opts, timeout_ms)
+        s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+        if pg.tx_slot is .None { leave(s, k) }
+        match res {
+            .Ok(r) => return r,
+            .Err(lost) => fail lost,
+        }
     }
-    let body: std.bytes.Bytes = encode_copy_out_req(query_sql, fmt, delim, header, null_str, quote)
-    let raw: Vec<u8> = pg_front_call(mut d, s, conn_id, tx_id, "copy_out", body.view_of())?
-    if raw.len() < 16 {
-        return .Err(pgwire.ErrorInfo.error("XX000", "truncated copy_out response from engine"))
-    }
-    let num_cols: u64 = read_be64(raw, 0)
-    let row_count: u64 = read_be64(raw, 8)
-    .Ok(PgCopyOutResult {
-        num_cols: num_cols,
-        row_count: row_count,
-        payload: raw[16..raw.len()].to_vec(),
-    })
+    let body: std.bytes.Bytes = encode_copy_out_req(query_sql, fmt, delim, header, null_str, quote, fmt_opts, timeout_ms)
+    pg_front_stream_call(mut c, mut pg, mut d, s, "copy_out_stream", body.view_of())?
 }
 
-/// Calls an engine's `POST /v1/pg?do=<op>` over loopback HTTP via `Fleet`/`Line`/`Transactions`.
+/// Calls an engine's chunked streaming `POST /v1/pg?do=execute_stream|copy_out_stream` endpoint
+/// and forwards each `PG_REC_WIRE_BYTES` chunk straight to the PG client socket `c`.
+priv fn pg_front_stream_call(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut d: Desk,
+    s: Site,
+    op: str,
+    body: [u8],
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost }
+{
+    let id: str = new_id() catch { f => return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message)) }
+    let head: str = "POST /v1/pg?do=$op HTTP/1.1\r\nContent-Length: ${body.len()}\r\n\r\n"
+    let r: Request = match (try parse_request(std.bytes.of_str(head))) {
+        .Ok(.Some(req)) => req,
+        _ => return .Err(pgwire.ErrorInfo.error("XX000", "failed to construct internal /v1/pg request")),
+    }
+    if pg.tx_id.len() > 0 { r.transaction = pg.tx_id.clone() }
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) {
+        return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message))
+    }
+    s.pg.cancels.with(|mut reg: PgCancels| { reg.set_active_query(pg.conn_id, id, .None) })
+    defer s.pg.cancels.with(|mut reg: PgCancels| { reg.clear_active_query(pg.conn_id) })
+
+    let absent: Conn = Conn.new(.Absent)
+    absent.asked_ns = std.perf.now_ns()
+    let started: Result<(Seat, Reply), Fault> = try {
+        if pg.tx_id.len() == 0 {
+            let share: Share = stand(s, id, 0, now, s.cfg.max_waiting, || -> bool { false })?
+            absent.share = share
+        }
+        let (at, p) = run_on_engine(mut absent, mut d, s, r, id, body)?
+        let done: u64 = std.sys.Clock.now()
+        if !s.queries.with(|mut q: Registry| -> bool { q.open(id, 1, done) }) {
+            let Reply { link, .. } = move p
+            link.close()
+            fail s.queries.with(|mut q: Registry| -> Fault { q.why(id) })
+        }
+        (at, move p)
+    }
+    absent.close()
+    match move started {
+        .Err(f) => {
+            let end: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.end(id, f, end) })
+            let code: str = if f.sqlstate.len() == 5 { f.sqlstate.clone() } else { "XX000" }
+            .Err(pgwire.ErrorInfo.error(code, f.message))
+        }
+        .Ok((at, p)) => pg_front_stream_drain(mut c, mut pg, mut d, s, id, at, move p)?,
+    }
+}
+
+priv fn pg_front_stream_drain(
+    mut c: Conn,
+    mut pg: PgConn,
+    mut d: Desk,
+    s: Site,
+    id: str,
+    at: Seat,
+    move p: Reply,
+) -> Result<str, pgwire.ErrorInfo>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost }
+{
+    // Flush any queued pipeline responses (ParseComplete/BindComplete) before streaming wire bytes.
+    let flush_pre: Result<(), Lost> = try pg_flush_out(mut c, mut pg, mut d)
+    if flush_pre is .Err(lost) {
+        let Reply { link, .. } = move p
+        link.close()
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.finish(id, false, end) })
+        fail lost
+    }
+
+    let Reply { link, body: frames, .. } = move p
+    let l: Conn = move link
+    let f: Frames = frames
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let complete_tag: Option<str> = .None
+    let stream_err: Option<pgwire.ErrorInfo> = .None
+    let client_lost: bool = false
+    let engine_ok: bool = true
+
+    while !f.done && engine_ok && !client_lost {
+        let used: u64 = 0
+        while used < l.rx.len() && !f.done {
+            let (from, to) = f.next(l.rx.view_of(), mut used)
+            if to > from {
+                acc.push_bytes(l.rx.view_range(from, to))
+            }
+        }
+        if used > 0 { l.rx.consume(used) }
+
+        while acc.len() >= 5 {
+            let kind: u8 = acc.view_of()[0]
+            let plen: u64 = read_be32(acc.view_of(), 1).to_u64()
+            if acc.len() < 5 + plen { break }
+            if kind == PG_REC_WIRE_BYTES {
+                let payload: Vec<u8> = acc.view_range(5, 5 + plen).to_vec()
+                if (try c.send(mut d.poller, payload, "")).is_err() {
+                    client_lost = true
+                    break
+                }
+            } else if kind == PG_REC_COMPLETE {
+                complete_tag = .Some(std.text.from_utf8_lossy(acc.view_range(5, 5 + plen)))
+            } else if kind == PG_REC_ERROR {
+                let eb: [u8] = acc.view_range(5, 5 + plen)
+                if eb.len() >= 8 {
+                    let clen: u64 = read_be32(eb, 0).to_u64()
+                    if 4 + clen + 4 <= eb.len() {
+                        let code: str = std.text.from_utf8_lossy(eb[4..4 + clen])
+                        let mlen: u64 = read_be32(eb, 4 + clen).to_u64()
+                        let mstart: u64 = 8 + clen
+                        let mend: u64 = std.num.min(eb.len(), mstart + mlen)
+                        let msg: str = std.text.from_utf8_lossy(eb[mstart..mend])
+                        stream_err = .Some(pgwire.ErrorInfo.error(code, msg))
+                    }
+                }
+            }
+            acc.consume(5 + plen)
+        }
+        if f.done || client_lost { break }
+        engine_ok = (try hear(mut l, mut d)).is_ok()
+    }
+
+    let whole: bool = f.done && engine_ok && !client_lost
+    if whole { put_link(s, at, move l) } else { l.close() }
+    let end: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, whole, end) })
+    if client_lost { fail Lost {} }
+    if stream_err is .Some(ei) { return .Err(ei) }
+    if !whole {
+        let hf: Fault = hung_up(s, at)
+        let code: str = if hf.sqlstate.len() == 5 { hf.sqlstate.clone() } else { "XX000" }
+        return .Err(pgwire.ErrorInfo.error(code, hf.message))
+    }
+    .Ok(complete_tag ?? "OK")
+}
+
+/// Calls an engine's non-streaming `POST /v1/pg?do=<op>` over loopback HTTP via `Fleet`/`Line`/`Transactions`.
 priv fn pg_front_call(
     mut d: Desk,
     s: Site,
@@ -453,7 +1030,8 @@ priv fn pg_front_call(
     absent.asked_ns = std.perf.now_ns()
     let got: Result<Vec<u8>, Fault> = try {
         if tx_id.len() == 0 {
-            let _ = stand(s, id, now, s.cfg.max_waiting, || -> bool { false })?
+            let share: Share = stand(s, id, 0, now, s.cfg.max_waiting, || -> bool { false })?
+            absent.share = share
         }
         let (at, p) = run_on_engine(mut absent, mut d, s, r, id, body)?
         let done: u64 = std.sys.Clock.now()
@@ -504,6 +1082,7 @@ priv fn pg_front_tx_begin(mut d: Desk, s: Site) -> Result<str, pgwire.ErrorInfo>
     reserve_transaction(mut d, s) catch { f => return .Err(pgwire.ErrorInfo.error(f.sqlstate, f.message)) }
     let absent: Conn = Conn.new(.Absent)
     let at_res: Result<Seat, Fault> = try begin_board(mut absent, mut d, s)
+    let share: Share = absent.share
     absent.close()
     let at: Seat = match at_res {
         .Ok(seat) => seat,
@@ -513,7 +1092,7 @@ priv fn pg_front_tx_begin(mut d: Desk, s: Site) -> Result<str, pgwire.ErrorInfo>
         }
     }
     s.fleet.with(|mut f: Fleet| { f.keep(at, true) })
-    alight(s, at)
+    alight(s, at, share)
     let now: u64 = std.sys.Clock.now()
     s.transactions.with(|mut t: Transactions| { t.add(id, at, now) })
     match call_engine(mut d, s, at, "/v1/transaction", ENGINE_CALL_NS) {
@@ -590,22 +1169,49 @@ priv fn read_be64(b: [u8], at: u64) -> u64 {
     (read_be32(b, at).to_u64() << 32) | read_be32(b, at + 4).to_u64()
 }
 
+priv fn push_len_str(s: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = std.bytes.of_str(s)
+    pg_put_be32(mut out, b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn read_len_str(b: [u8], mut at: u64) -> str fails { Fault } {
+    if at + 4 > b.len() { fail fault(400, "08P01", "truncated length-prefixed string") }
+    let n: u64 = read_be32(b, at).to_u64()
+    at += 4
+    if at + n > b.len() { fail fault(400, "08P01", "corrupt length-prefixed string") }
+    let s: str = std.bytes.to_str(b[at..at + n]) catch { _ => fail fault(400, "08P01", "non-utf8 string") }
+    at += n
+    s
+}
+
+priv fn push_format_opts(opts: PgFormatOpts, mut out: std.bytes.Bytes) {
+    push_len_str(opts.timezone, mut out)
+    push_len_str(opts.datestyle, mut out)
+    push_len_str(opts.intervalstyle, mut out)
+    push_len_str(opts.bytea_output, mut out)
+}
+
+priv fn read_format_opts(b: [u8], mut at: u64) -> PgFormatOpts fails { Fault } {
+    let tz: str = read_len_str(b, mut at)?
+    let ds: str = read_len_str(b, mut at)?
+    let ist: str = read_len_str(b, mut at)?
+    let bo: str = read_len_str(b, mut at)?
+    PgFormatOpts { timezone: tz, datestyle: ds, intervalstyle: ist, bytea_output: bo }
+}
+
 priv fn encode_describe_req(sql: str, param_oids: [u32]) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let sb: [u8] = std.bytes.of_str(sql)
-    pg_put_be32(mut out, sb.len().to_u32())
-    out.push_bytes(sb)
+    push_len_str(sql, mut out)
     pg_put_be32(mut out, param_oids.len().to_u32())
     for o in param_oids { pg_put_be32(mut out, o) }
     out
 }
 
 priv fn decode_describe_req(b: [u8]) -> (str, Vec<u32>) fails { Fault } {
-    if b.len() < 8 { fail fault(400, "08P01", "truncated describe request") }
-    let slen: u64 = read_be32(b, 0).to_u64()
-    if 4 + slen + 4 > b.len() { fail fault(400, "08P01", "bad describe sql length") }
-    let sql: str = std.bytes.to_str(b[4..4 + slen]) catch { _ => fail fault(400, "08P01", "non-utf8 describe sql") }
-    let at: u64 = 4 + slen
+    let at: u64 = 0
+    let sql: str = read_len_str(b, mut at)?
+    if at + 4 > b.len() { fail fault(400, "08P01", "bad describe param count") }
     let n: u64 = read_be32(b, at).to_u64()
     at += 4
     if at + n * 4 > b.len() { fail fault(400, "08P01", "bad describe param_oids length") }
@@ -622,16 +1228,12 @@ priv fn encode_describe_resp(res: PgDescribeResult) -> std.bytes.Bytes {
     let kbyte: u8 = match res.kind { .Empty => 0u8, .Rows => 1u8, .Utility => 2u8 }
     out.push_byte(kbyte)
     out.push_byte(if res.include_count { 1u8 } else { 0u8 })
-    let tb: [u8] = std.bytes.of_str(res.command_tag)
-    pg_put_be32(mut out, tb.len().to_u32())
-    out.push_bytes(tb)
+    push_len_str(res.command_tag, mut out)
     pg_put_be32(mut out, res.param_oids.len().to_u32())
     for o in res.param_oids { pg_put_be32(mut out, o) }
     pg_put_be32(mut out, res.fields.len().to_u32())
     for f in res.fields {
-        let nb: [u8] = std.bytes.of_str(f.name)
-        pg_put_be32(mut out, nb.len().to_u32())
-        out.push_bytes(nb)
+        push_len_str(f.name, mut out)
         pg_put_be32(mut out, f.type_oid)
         pg_put_be16(mut out, f.type_size.to_u16())
         pg_put_be32(mut out, f.type_modifier.to_u32())
@@ -739,11 +1341,12 @@ priv fn encode_exec_req(
     param_fmts: pgwire.FormatSpec,
     params: [Option<Vec<u8>>],
     res_fmts: pgwire.FormatSpec,
+    fmt_opts: PgFormatOpts,
+    timeout_ms: u64,
+    is_extended: bool,
 ) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let sb: [u8] = std.bytes.of_str(sql)
-    pg_put_be32(mut out, sb.len().to_u32())
-    out.push_bytes(sb)
+    push_len_str(sql, mut out)
     pg_put_be32(mut out, param_oids.len().to_u32())
     for o in param_oids { pg_put_be32(mut out, o) }
     push_format_spec(param_fmts, mut out)
@@ -759,16 +1362,16 @@ priv fn encode_exec_req(
         }
     }
     push_format_spec(res_fmts, mut out)
+    push_format_opts(fmt_opts, mut out)
+    pg_put_be64(mut out, timeout_ms)
+    out.push_byte(if is_extended { 1u8 } else { 0u8 })
     out
 }
 
-priv fn decode_exec_req(b: [u8]) -> (str, Vec<u32>, pgwire.FormatSpec, Vec<Option<Vec<u8>>>, pgwire.FormatSpec) fails { Fault } {
-    if b.len() < 8 { fail fault(400, "08P01", "truncated execute request") }
-    let slen: u64 = read_be32(b, 0).to_u64()
-    let at: u64 = 4
-    if at + slen + 4 > b.len() { fail fault(400, "08P01", "corrupt execute sql") }
-    let sql: str = std.bytes.to_str(b[at..at + slen]) catch { _ => fail fault(400, "08P01", "non-utf8 execute sql") }
-    at += slen
+priv fn decode_exec_req(b: [u8]) -> (str, Vec<u32>, pgwire.FormatSpec, Vec<Option<Vec<u8>>>, pgwire.FormatSpec, PgFormatOpts, u64, bool) fails { Fault } {
+    let at: u64 = 0
+    let sql: str = read_len_str(b, mut at)?
+    if at + 4 > b.len() { fail fault(400, "08P01", "corrupt execute param count") }
     let no: u64 = read_be32(b, at).to_u64()
     at += 4
     if at + no * 4 > b.len() { fail fault(400, "08P01", "corrupt execute param_oids") }
@@ -798,16 +1401,18 @@ priv fn decode_exec_req(b: [u8]) -> (str, Vec<u32>, pgwire.FormatSpec, Vec<Optio
         }
     }
     let rfmts: pgwire.FormatSpec = read_format_spec(b, mut at)?
-    (sql, oids, pfmts, params, rfmts)
+    let fmt_opts: PgFormatOpts = read_format_opts(b, mut at)?
+    if at + 9 > b.len() { fail fault(400, "08P01", "truncated execute timeout/extended") }
+    let timeout_ms: u64 = read_be64(b, at)
+    let is_ext: bool = b[at + 8] != 0u8
+    (sql, oids, pfmts, params, rfmts, fmt_opts, timeout_ms, is_ext)
 }
 
 priv fn encode_exec_resp(res: PgExecResult) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(if res.has_rows { 1u8 } else { 0u8 })
     out.push_byte(if res.include_count { 1u8 } else { 0u8 })
-    let tb: [u8] = std.bytes.of_str(res.tag)
-    pg_put_be32(mut out, tb.len().to_u32())
-    out.push_bytes(tb)
+    push_len_str(res.tag, mut out)
     pg_put_be64(mut out, res.row_count)
     pg_put_be32(mut out, res.row_desc_msg.len().to_u32())
     out.push_bytes(res.row_desc_msg)
@@ -857,42 +1462,246 @@ priv fn decode_exec_resp(b: [u8]) -> Result<PgExecResult, pgwire.ErrorInfo> {
     })
 }
 
-priv fn encode_copy_out_req(sql: str, fmt: PgCopyFormat, delim: u8, header: bool, null_str: str, quote: u8) -> std.bytes.Bytes {
+priv fn encode_copy_out_req(sql: str, fmt: PgCopyFormat, delim: u8, header: bool, null_str: str, quote: u8, fmt_opts: PgFormatOpts, timeout_ms: u64) -> std.bytes.Bytes {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let fb: u8 = match fmt { .Text => 0u8, .Csv => 1u8, .Binary => 2u8 }
     out.push_byte(fb)
     out.push_byte(delim)
     out.push_byte(if header { 1u8 } else { 0u8 })
     out.push_byte(quote)
-    let sb: [u8] = std.bytes.of_str(sql)
-    pg_put_be32(mut out, sb.len().to_u32())
-    out.push_bytes(sb)
-    let nb: [u8] = std.bytes.of_str(null_str)
-    pg_put_be32(mut out, nb.len().to_u32())
-    out.push_bytes(nb)
+    push_len_str(sql, mut out)
+    push_len_str(null_str, mut out)
+    push_format_opts(fmt_opts, mut out)
+    pg_put_be64(mut out, timeout_ms)
     out
 }
 
-priv fn decode_copy_out_req(b: [u8]) -> (str, PgCopyFormat, u8, bool, str, u8) fails { Fault } {
+priv fn decode_copy_out_req(b: [u8]) -> (str, PgCopyFormat, u8, bool, str, u8, PgFormatOpts, u64) fails { Fault } {
     if b.len() < 12 { fail fault(400, "08P01", "truncated copy_out request") }
     let fmt: PgCopyFormat = match b[0] { 1u8 => .Csv, 2u8 => .Binary, _ => .Text }
     let delim: u8 = b[1]
     let header: bool = b[2] != 0u8
     let quote: u8 = b[3]
-    let slen: u64 = read_be32(b, 4).to_u64()
-    let at: u64 = 8
-    if at + slen + 4 > b.len() { fail fault(400, "08P01", "corrupt copy_out sql") }
-    let sql: str = std.bytes.to_str(b[at..at + slen]) catch { _ => fail fault(400, "08P01", "non-utf8 copy_out sql") }
-    at += slen
-    let nlen: u64 = read_be32(b, at).to_u64()
-    at += 4
-    if at + nlen > b.len() { fail fault(400, "08P01", "corrupt copy_out null_str") }
-    let null_str: str = std.bytes.to_str(b[at..at + nlen]) catch { _ => fail fault(400, "08P01", "non-utf8 copy_out null_str") }
-    (sql, fmt, delim, header, null_str, quote)
+    let at: u64 = 4
+    let sql: str = read_len_str(b, mut at)?
+    let null_str: str = read_len_str(b, mut at)?
+    let fmt_opts: PgFormatOpts = read_format_opts(b, mut at)?
+    if at + 8 > b.len() { fail fault(400, "08P01", "truncated copy_out timeout") }
+    let timeout_ms: u64 = read_be64(b, at)
+    (sql, fmt, delim, header, null_str, quote, fmt_opts, timeout_ms)
 }
 
-/// Parses staged `COPY ... FROM STDIN` text/CSV bytes into a batched `INSERT INTO ... VALUES ...` SQL
-/// statement and returns `(insert_sql, row_count)`. Never touches the server filesystem.
+// ---- Streaming COPY FROM STDIN parsers (Text, CSV, and Binary) ----
+
+/// Drains complete Text/CSV lines from `carry` into `pending_values` (`VALUES (...), (...)`).
+/// If `final_eof` is true, also parses any remaining unterminated trailing line.
+priv fn pg_copy_in_drain_text(
+    fmt: PgCopyFormat,
+    delim: u8,
+    null_str: str,
+    quote: u8,
+    expected_cols: u64,
+    mut header_skipped: bool,
+    mut text_eof_seen: bool,
+    mut carry: std.bytes.Bytes,
+    mut pending_values: std.bytes.Bytes,
+    mut pending_rows: u64,
+    final_eof: bool,
+) -> Result<(), pgwire.ErrorInfo> {
+    if text_eof_seen {
+        carry.clear()
+        return .Ok(())
+    }
+    let is_csv: bool = fmt == .Csv
+    loop {
+        let view_b: [u8] = carry.view_of()
+        if view_b.len() == 0 { break }
+        let nl_pos: Option<u64> = if is_csv {
+            find_csv_record_end(view_b, quote)
+        } else {
+            find_byte_pos(view_b, '\n')
+        }
+        let (line_end, consume_n): (u64, u64) = match nl_pos {
+            .Some(pos) => (pos, pos + 1),
+            .None => if final_eof { (view_b.len(), view_b.len()) } else { break },
+        }
+        let line_bytes: [u8] = if line_end > 0 && view_b[line_end - 1] == '\r' {
+            view_b[0..line_end - 1]
+        } else {
+            view_b[0..line_end]
+        }
+        let line: str = std.bytes.to_str(line_bytes) catch { _ => return .Err(pgwire.ErrorInfo.error("22021", "invalid UTF-8 in COPY FROM STDIN payload")) }
+        carry.consume(consume_n)
+        if line.len() == 0 { continue }
+        if !is_csv && line == "\\." {
+            text_eof_seen = true
+            carry.clear()
+            break
+        }
+        if !header_skipped {
+            header_skipped = true
+            continue
+        }
+        let cols_vals: Vec<Option<str>> = if is_csv {
+            parse_csv_line(line, delim, quote, null_str)
+        } else {
+            parse_copy_text_line(line, delim, null_str)
+        }
+        if expected_cols > 0 && cols_vals.len() != expected_cols {
+            return .Err(pgwire.ErrorInfo.error("22P04", "extra or missing data for COPY row: expected $expected_cols columns, got ${cols_vals.len()}"))
+        }
+        if pending_rows > 0 { pending_values.push_str(", ") }
+        pending_values.push_byte('(')
+        for i in 0..cols_vals.len() {
+            if i > 0 { pending_values.push_str(", ") }
+            match cols_vals[i] {
+                .None => pending_values.push_str("NULL"),
+                .Some(v) => {
+                    pending_values.push_byte('\'')
+                    pending_values.push_str(v.replace("'", "''"))
+                    pending_values.push_byte('\'')
+                }
+            }
+        }
+        pending_values.push_byte(')')
+        pending_rows += 1
+    }
+    .Ok(())
+}
+
+/// Drains complete tuples from a PostgreSQL `COPY ... FROM STDIN (FORMAT BINARY)` stream in `carry`
+/// into `pending_values`. Validates the 19-byte `PGCOPY\n\xff\r\n\0` header, per-row `i16` field
+/// count, `i32` field lengths, and `-1i16` EOF trailer.
+priv fn pg_copy_in_drain_binary(
+    col_oids: [u32],
+    mut header_parsed: bool,
+    mut binary_eof_seen: bool,
+    mut carry: std.bytes.Bytes,
+    mut pending_values: std.bytes.Bytes,
+    mut pending_rows: u64,
+    final_eof: bool,
+) -> Result<(), pgwire.ErrorInfo> {
+    if !header_parsed {
+        let raw: [u8] = carry.view_of()
+        if raw.len() < 19 {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "truncated PGCOPY binary header"))
+            }
+            return .Ok(())
+        }
+        let ext_len_i: i32 = read_be32(raw, 15).to_i32()
+        if ext_len_i < 0 {
+            return .Err(pgwire.ErrorInfo.error("22P04", "negative header extension length in COPY binary header"))
+        }
+        let need: u64 = 19 + ext_len_i.to_u64()
+        if raw.len() < need {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "truncated COPY binary header extension"))
+            }
+            return .Ok(())
+        }
+        let start_off: u64 = pgwire.parse_copy_binary_header(raw[0..need]) catch { we => return .Err(pgwire.ErrorInfo.error("22P04", we.to_error_info().message)) }
+        carry.consume(start_off)
+        header_parsed = true
+    }
+
+    while !binary_eof_seen {
+        let raw: [u8] = carry.view_of()
+        if raw.len() == 0 {
+            if final_eof {
+                // PostgreSQL accepts CopyDone cleanly at a tuple boundary even without an explicit -1i16 trailer (used by pgx/v5 CopyFrom).
+                binary_eof_seen = true
+            }
+            break
+        }
+        if raw.len() < 2 {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "unexpected EOF in COPY binary data (truncated tuple header)"))
+            }
+            break
+        }
+        let nfields: i16 = read_be16(raw, 0).to_i16()
+        if nfields == -1i16 {
+            carry.consume(2)
+            binary_eof_seen = true
+            break
+        }
+        if nfields < 0i16 || nfields.to_u64() != col_oids.len() {
+            return .Err(pgwire.ErrorInfo.error("22P04", "COPY binary row field count $nfields does not match table column count ${col_oids.len()}"))
+        }
+        // Scan ahead to check if the entire tuple is buffered in `carry`.
+        let at: u64 = 2
+        let complete: bool = true
+        let nf: u64 = nfields.to_u64()
+        for _ in 0..nf {
+            if at + 4 > raw.len() {
+                complete = false
+                break
+            }
+            let flen: i32 = read_be32(raw, at).to_i32()
+            at += 4
+            if flen == -1i32 { continue }
+            if flen < -1i32 {
+                return .Err(pgwire.ErrorInfo.error("22P04", "invalid negative field length $flen in COPY binary tuple"))
+            }
+            if at + flen.to_u64() > raw.len() {
+                complete = false
+                break
+            }
+            at += flen.to_u64()
+        }
+        if !complete {
+            if final_eof {
+                return .Err(pgwire.ErrorInfo.error("22P04", "unexpected EOF in COPY binary tuple"))
+            }
+            break
+        }
+        // Decode all fields of this complete tuple into `pending_values`.
+        let tuple_sql: std.bytes.Bytes = std.bytes.Bytes.new()
+        tuple_sql.push_byte('(')
+        let pos: u64 = 2
+        for fi in 0..nf {
+            if fi > 0 { tuple_sql.push_str(", ") }
+            let flen: i32 = read_be32(raw, pos).to_i32()
+            pos += 4
+            if flen == -1i32 {
+                tuple_sql.push_str("NULL")
+            } else {
+                let n: u64 = flen.to_u64()
+                pg_decode_copy_bin_field_to_sql(raw[pos..pos + n], col_oids[fi], mut tuple_sql) catch { we => {
+                    return .Err(we.to_error_info())
+                } }
+                pos += n
+            }
+        }
+        tuple_sql.push_byte(')')
+        if pending_rows > 0 { pending_values.push_str(", ") }
+        pending_values.push_bytes(tuple_sql.view_of())
+        pending_rows += 1
+        carry.consume(pos)
+    }
+
+    if final_eof {
+        if carry.len() > 0 {
+            return .Err(pgwire.ErrorInfo.error("22P04", "trailing data after COPY binary EOF trailer"))
+        }
+    }
+    .Ok(())
+}
+
+/// Builds a full `INSERT INTO <table> [(cols)] VALUES <pending_values>` SQL statement from staged batch values.
+pub fn pg_copy_in_batch_sql(table: str, columns: [str], values_sql: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("INSERT INTO $table")
+    if columns.len() > 0 {
+        out.push_str(" (${std.text.join(columns.to_vec(), ", ")})")
+    }
+    out.push_str(" VALUES ")
+    out.push_bytes(values_sql)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Convenience helper for unit tests: parses whole text/CSV COPY IN payload into `(insert_sql, row_count)`.
 pub fn pg_build_copy_in_insert(
     table: str,
     columns: [str],
@@ -904,48 +1713,46 @@ pub fn pg_build_copy_in_insert(
     raw: [u8],
 ) -> Result<(str, u64), pgwire.ErrorInfo> {
     if fmt == .Binary {
-        return .Err(pgwire.ErrorInfo.error("0A000", "COPY FROM STDIN BINARY is not yet supported; use TEXT or CSV"))
+        return .Err(pgwire.ErrorInfo.error("0A000", "use streaming binary COPY IN with target table column OIDs"))
     }
-    let text: str = std.bytes.to_str(raw) catch { _ => return .Err(pgwire.ErrorInfo.error("22021", "invalid UTF-8 in COPY FROM STDIN payload")) }
-    let lines: Vec<str> = text.split("\n")
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_str("INSERT INTO $table")
-    if columns.len() > 0 {
-        out.push_str(" (${std.text.join(columns.to_vec(), ", ")})")
-    }
-    out.push_str(" VALUES ")
-    let skipped_header: bool = !header
+    let carry: std.bytes.Bytes = std.bytes.Bytes.new()
+    carry.push_bytes(raw)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
     let rows: u64 = 0
-    for line_raw in lines {
-        let line: str = if line_raw.ends_with("\r") { line_raw[0..line_raw.len() - 1].clone() } else { line_raw.clone() }
-        if line.len() == 0 { continue }
-        if fmt == .Text && line == "\\." { break }
-        if !skipped_header {
-            skipped_header = true
-            continue
-        }
-        let cols_vals: Vec<Option<str>> = if fmt == .Csv {
-            parse_csv_line(line, delim, quote, null_str)
-        } else {
-            parse_copy_text_line(line, delim, null_str)
-        }
-        if rows > 0 { out.push_str(", ") }
-        out.push_byte('(')
-        for i in 0..cols_vals.len() {
-            if i > 0 { out.push_str(", ") }
-            match cols_vals[i] {
-                .None => out.push_str("NULL"),
-                .Some(v) => {
-                    out.push_byte('\'')
-                    out.push_str(v.replace("'", "''"))
-                    out.push_byte('\'')
-                }
-            }
-        }
-        out.push_byte(')')
-        rows += 1
+    let header_skipped: bool = !header
+    let eof_seen: bool = false
+    pg_copy_in_drain_text(fmt, delim, null_str, quote, 0, mut header_skipped, mut eof_seen, mut carry, mut pending, mut rows, true)?
+    .Ok((pg_copy_in_batch_sql(table, columns, pending.view_of()), rows))
+}
+
+priv fn find_byte_pos(b: [u8], target: u8) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == target { return .Some(i) }
     }
-    .Ok((std.text.from_utf8_lossy(out.view_of()), rows))
+    .None
+}
+
+priv fn find_csv_record_end(b: [u8], quote: u8) -> Option<u64> {
+    let in_q: bool = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c: u8 = b[i]
+        if in_q {
+            if c == quote {
+                if i + 1 < b.len() && b[i + 1] == quote {
+                    i += 2
+                    continue
+                }
+                in_q = false
+            }
+        } else if c == quote {
+            in_q = true
+        } else if c == '\n' {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
 }
 
 priv fn parse_copy_text_line(line: str, delim: u8, null_str: str) -> Vec<Option<str>> {

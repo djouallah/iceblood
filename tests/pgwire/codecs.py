@@ -284,6 +284,76 @@ def run(binary: str):
             assert errs and errs[0]["C"] in ("22003", "22P02"), f"expected 22003/22P02 for int4 overflow, got {errs}"
             print("[OK] Codecs: malformed, truncated, oversized, and overflow parameter errors")
 
+            # 8. Large streaming SELECT (100,000 rows via range(100000))
+            msgs = c.query("SELECT range FROM range(100000)")
+            data_rows = [b for t, b in msgs if t == b"D"]
+            assert len(data_rows) == 100_000, f"expected 100000 streamed rows, got {len(data_rows)}"
+            assert parse_data_row(data_rows[0]) == [b"0"]
+            assert parse_data_row(data_rows[-1]) == [b"99999"]
+            assert any(t == b"C" and b == b"SELECT 100000\x00" for t, b in msgs)
+            print("[OK] Codecs: 100,000-row streaming SELECT")
+
+            # 9. Session format GUCs: TimeZone, DateStyle, IntervalStyle, bytea_output + 22023 invalid rejection
+            c.query("SET TimeZone = 'America/New_York'")
+            _, tz_rows = ext_exec(
+                c,
+                "SELECT TIMESTAMPTZ '2026-01-15 12:00:00+00', TIMESTAMPTZ '2026-07-15 12:00:00+00'",
+                res_fmts=[0],
+            )
+            assert tz_rows[0] == [b"2026-01-15 07:00:00-05", b"2026-07-15 08:00:00-04"], f"TimeZone DST: {tz_rows}"
+
+            c.query("SET bytea_output = 'escape'")
+            _, ba_rows = ext_exec(c, "SELECT from_hex('00415cff')", res_fmts=[0])
+            assert ba_rows[0] == [b"\\000A\\\\\\377"], f"bytea_output escape: {ba_rows}"
+
+            for ds, exp_date in [
+                ("SQL, MDY", b"04/19/2026"),
+                ("SQL, DMY", b"19/04/2026"),
+                ("German", b"19.04.2026"),
+                ("Postgres, MDY", b"04-19-2026"),
+            ]:
+                c.query(f"SET DateStyle = '{ds}'")
+                _, dr = ext_exec(c, "SELECT DATE '2026-04-19'", res_fmts=[0])
+                assert dr[0] == [exp_date], f"DateStyle {ds}: got {dr[0]} != {exp_date}"
+
+            for ist, exp_iv in [
+                ("iso_8601", b"P1Y2M3DT4H5M6S"),
+                ("sql_standard", b"+1-2 +3 +4:05:06"),
+                ("postgres_verbose", b"@ 1 year 2 mons 3 days 4 hours 5 mins 6 secs"),
+                ("postgres", b"1 year 2 mons 3 days 04:05:06"),
+            ]:
+                c.query(f"SET IntervalStyle = '{ist}'")
+                _, ir = ext_exec(c, "SELECT INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'", res_fmts=[0])
+                assert ir[0] == [exp_iv], f"IntervalStyle {ist}: got {ir[0]} != {exp_iv}"
+
+            # Invalid format GUC values rejected with 22023
+            for bad_set in [
+                "SET TimeZone = 'Mars/Olympus_Mons'",
+                "SET DateStyle = 'NotAStyle'",
+                "SET IntervalStyle = 'bogus'",
+                "SET bytea_output = 'base64'",
+            ]:
+                errs = [parse_error_fields(b) for t, b in c.query(bad_set) if t == b"E"]
+                assert errs and errs[0]["C"] == "22023", f"expected 22023 for {bad_set!r}, got {errs}"
+            c.query("RESET ALL")
+            print("[OK] Codecs: TimeZone DST, bytea_output=escape, DateStyle, IntervalStyle + 22023 validation")
+
+            # 10. Multi-dimensional arrays (2D INT[][] and TEXT[][] with NULLs) in text & binary
+            rd2, a2_t = ext_exec(
+                c,
+                "SELECT [[1, 2], [3, NULL]]::INT[][], [['a,b', NULL], ['c\"d', 'e']]::VARCHAR[][]",
+                res_fmts=[0],
+            )
+            assert [f["type_oid"] for f in rd2] == [1007, 1009], f"2D array OIDs: {[f['type_oid'] for f in rd2]}"
+            assert a2_t[0][0] == b"{{1,2},{3,NULL}}", f"2D int text: {a2_t[0][0]!r}"
+            assert a2_t[0][1] == b'{{"a,b",NULL},{"c\\"d",e}}', f"2D text array: {a2_t[0][1]!r}"
+
+            _, a2_b = ext_exec(c, "SELECT [[1, 2], [3, NULL]]::INT[][]", res_fmts=[1])
+            ndim, has_null, elem_oid, dims, items = decode_pg_array_bin(a2_b[0][0])
+            assert ndim == 2 and has_null == 1 and elem_oid == OID_INT4 and dims == [(2, 1), (2, 1)], f"2D bin hdr: {(ndim, has_null, elem_oid, dims)}"
+            assert [struct.unpack("!i", x)[0] if x is not None else None for x in items] == [1, 2, 3, None]
+            print("[OK] Codecs: 2D arrays (INT[][], VARCHAR[][]) with NULLs in text & binary")
+
     print("codecs.py: ALL PASSED")
 
 

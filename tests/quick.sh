@@ -37,6 +37,8 @@ ducklake/compare.py --rounds 6
 ducklake/hostile.py
 mcp/pipe.py 1 8 2
 pgwire/run.py
+pgwire/differential.py
+pgwire/drivers.py
 server/streamed.py 1 15
 server/numbered.py
 python/check.py

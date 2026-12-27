@@ -21,9 +21,15 @@ import uuid
 from wire import PgServer
 
 
+def _require_or_skip(name: str):
+    if os.environ.get("PGWIRE_REQUIRE_ALL_DRIVERS") == "1":
+        raise RuntimeError(f"PGWIRE_REQUIRE_ALL_DRIVERS=1 but {name} is not installed")
+    print(f"[SKIP] {name} not installed")
+
+
 def run_psql(port: int, token: str):
     if not shutil.which("psql"):
-        print("[SKIP] psql not installed")
+        _require_or_skip("psql")
         return
     env = os.environ.copy()
     env["PGPASSWORD"] = token
@@ -48,13 +54,32 @@ def run_psql(port: int, token: str):
         env=env, check=True, capture_output=True, text=True, timeout=15,
     )
     assert out.stdout == "id,name,amt\n1,alpha,10.50\n2,beta,-3.25\n", f"psql \\copy out: {out.stdout!r}"
-    print("[OK] Driver 1/6: psql (libpq 16) STARTTLS + SCRAM-SHA-256-PLUS + \\copy")
+
+    # psql catalog meta-commands: \l, \dn, \dt, \dv, \d t_drv, \d v_drv
+    subprocess.run(
+        ["psql", dsn, "-X", "-v", "ON_ERROR_STOP=1", "-c", "CREATE OR REPLACE VIEW v_drv AS SELECT id, name FROM t_drv"],
+        env=env, check=True, capture_output=True, text=True, timeout=15,
+    )
+    for meta, expect in [
+        (r"\l", "UTF8"),
+        (r"\dn", "main"),
+        (r"\dt", "t_drv"),
+        (r"\dv", "v_drv"),
+        (r"\d t_drv", "amt"),
+        (r"\d v_drv", "name"),
+    ]:
+        mr = subprocess.run(
+            ["psql", dsn, "-X", "-v", "ON_ERROR_STOP=1", "-c", meta],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert mr.returncode == 0 and expect in mr.stdout, f"psql {meta} failed: rc={mr.returncode} out={mr.stdout!r} err={mr.stderr!r}"
+    print("[OK] Driver 1/6: psql (libpq 16) STARTTLS + SCRAM-SHA-256-PLUS + \\copy + \\l/\\dn/\\dt/\\dv/\\d")
 
 
 def run_psycopg3(port: int, token: str):
     import psycopg
 
-    # STARTTLS + binary + pipeline + copy
+    # STARTTLS + binary + pipeline + copy (text, CSV, and BINARY!)
     with psycopg.connect(
         host="127.0.0.1", port=port, user="postgres", password=token, dbname="iceblood",
         sslmode="require", channel_binding="require", autocommit=True,
@@ -75,6 +100,13 @@ def run_psycopg3(port: int, token: str):
                 for chunk in cp:
                     lines.append(bytes(chunk).decode())
             assert "".join(lines) == "3,gamma\n"
+            # Binary COPY FROM STDIN via psycopg3 native binary writer + binary COPY TO STDOUT
+            cur.execute("CREATE OR REPLACE TABLE t_psy_bin (id INT, name VARCHAR)")
+            with cur.copy("COPY t_psy_bin FROM STDIN (FORMAT BINARY)") as cp:
+                cp.set_types(["int4", "text"])
+                cp.write_row((10, "bin_ten"))
+                cp.write_row((20, None))
+            assert cur.execute("SELECT id, name FROM t_psy_bin ORDER BY id").fetchall() == [(10, "bin_ten"), (20, None)]
 
     # PG 17 sslnegotiation=direct + explicit tx + 25P02 recovery
     with psycopg.connect(
@@ -95,7 +127,7 @@ def run_psycopg3(port: int, token: str):
             pass
         conn.rollback()
         assert conn.execute("SELECT COUNT(*) FROM t_drv").fetchone() == (3,)
-    print("[OK] Driver 2/6: psycopg3 (libpq 17+) STARTTLS + Direct TLS + binary + pipeline + copy + tx")
+    print("[OK] Driver 2/6: psycopg3 (libpq 17+) STARTTLS + Direct TLS + binary + pipeline + binary copy + tx")
 
 
 def run_asyncpg(port: int, token: str):
@@ -132,6 +164,12 @@ def run_asyncpg(port: int, token: str):
             assert rec["ts"] == datetime.datetime(2026, 4, 19, 8, 9, 10, 123456)
             assert rec["u"] == u and rec["raw"] == b"\x00\xff\xab"
 
+            # 1D & 2D array binary decoding + type introspection (exercises asyncpg INTRO_LOOKUP_TYPES!)
+            assert await conn.fetchval("SELECT [1, NULL, 3]::INT[]") == [1, None, 3]
+            assert await conn.fetchval("SELECT [[1, 2], [3, NULL]]::INT[][]") == [[1, 2], [3, None]]
+            assert await conn.fetchval("SELECT [['a', 'b'], ['c', NULL]]::VARCHAR[][]") == [["a", "b"], ["c", None]]
+            assert await conn.fetchval("SELECT set_config('jit', 'off', false)") == "off"
+
             # Transaction rollback + commit
             try:
                 async with conn.transaction():
@@ -157,7 +195,7 @@ def run_asyncpg(port: int, token: str):
             await pool.close()
 
     asyncio.run(go())
-    print("[OK] Driver 3/6: asyncpg (binary Extended + prepared + rich types + tx + pool reset)")
+    print("[OK] Driver 3/6: asyncpg (binary Extended + prepared + 1D/2D arrays + type introspection + tx + pool)")
 
 
 def run_psycopg2_sqlalchemy(port: int, token: str):
@@ -176,7 +214,7 @@ def run_psycopg2_sqlalchemy(port: int, token: str):
     finally:
         conn.close()
 
-    # SQLAlchemy 2.x engine (fires pg_catalog.version(), current_schema(), SHOW standard_conforming_strings, SHOW transaction isolation level)
+    # SQLAlchemy 2.x engine: startup probes + full schema/table/view/column/constraint inspect() reflection
     engine = sa.create_engine(
         f"postgresql+psycopg2://postgres:{token}@127.0.0.1:{port}/iceblood",
         connect_args={"sslmode": "require"},
@@ -185,15 +223,26 @@ def run_psycopg2_sqlalchemy(port: int, token: str):
         with engine.connect() as sc:
             res = sc.execute(sa.text("SELECT id, name, amt FROM t_drv WHERE id = :id"), {"id": 2}).fetchall()
             assert res == [(2, "beta", decimal.Decimal("-3.25"))]
+        insp = sa.inspect(engine)
+        assert insp.default_schema_name == "main", f"default_schema_name={insp.default_schema_name!r}"
+        assert "main" in insp.get_schema_names()
+        assert "t_drv" in insp.get_table_names()
+        assert "v_drv" in insp.get_view_names()
+        cols = insp.get_columns("t_drv")
+        assert [c["name"] for c in cols] == ["id", "name", "amt"], f"inspect columns={cols}"
+        assert insp.get_pk_constraint("t_drv")["constrained_columns"] == []
+        assert insp.get_foreign_keys("t_drv") == []
+        assert insp.get_indexes("t_drv") == []
     finally:
         engine.dispose()
-    print("[OK] Driver 4/6: psycopg2 + SQLAlchemy 2.x (startup probes + parameterized SQL + tx)")
+    print("[OK] Driver 4/6: psycopg2 + SQLAlchemy 2.x (startup probes + inspect() reflection + parameterized SQL + tx)")
 
 
 def run_node_pg(port: int, token: str):
-    node_modules = "/tmp/pgwire-node-driver/node_modules"
+    node_dir = os.environ.get("NODE_PG_DIR", "/tmp/pgwire-node-driver")
+    node_modules = os.path.join(node_dir, "node_modules")
     if not shutil.which("node") or not os.path.isdir(node_modules):
-        print("[SKIP] node-postgres not installed")
+        _require_or_skip("node-postgres")
         return
     script = f"""
 const {{ Client }} = require('{node_modules}/pg');
@@ -227,9 +276,9 @@ const {{ Client }} = require('{node_modules}/pg');
 
 
 def run_pgx_go(port: int, token: str):
-    go_dir = "/tmp/pgwire-go-driver"
+    go_dir = os.environ.get("GO_PGX_DIR", "/tmp/pgwire-go-driver")
     if not shutil.which("go") or not os.path.isfile(os.path.join(go_dir, "go.mod")):
-        print("[SKIP] pgx/v5 Go module not installed")
+        _require_or_skip("pgx/v5 Go module")
         return
     go_src = f"""package main
 
@@ -289,6 +338,26 @@ func main() {{
 		panic(err)
 	}}
 	if simple != 123 {{ os.Exit(2) }}
+
+	// 5. CopyFrom (native binary COPY FROM STDIN in pgx/v5!)
+	if _, err := conn.Exec(ctx, "CREATE OR REPLACE TABLE t_pgx_copy (id INT, name VARCHAR)"); err != nil {{
+		panic(err)
+	}}
+	copyCount, err := conn.CopyFrom(
+		ctx,
+		pgx.Identifier{{"t_pgx_copy"}},
+		[]string{{"id", "name"}},
+		pgx.CopyFromRows([][]any{{
+			{{int32(100), "pgx_one"}},
+			{{int32(200), "pgx_two"}},
+			{{int32(300), nil}},
+		}}),
+	)
+	if err != nil {{ panic(fmt.Errorf("CopyFrom: %w", err)) }}
+	if copyCount != 3 {{ panic(fmt.Sprintf("CopyFrom count=%d", copyCount)) }}
+	var csum int64
+	if err := conn.QueryRow(ctx, "SELECT SUM(id) FROM t_pgx_copy").Scan(&csum); err != nil {{ panic(err) }}
+	if csum != 600 {{ panic(fmt.Sprintf("CopyFrom sum=%d", csum)) }}
 }}
 """
     main_go = os.path.join(go_dir, "main.go")
@@ -296,7 +365,7 @@ func main() {{
         f.write(go_src)
     r = subprocess.run(["go", "run", "."], cwd=go_dir, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, f"pgx/v5 failed:\n{r.stdout}\n{r.stderr}"
-    print("[OK] Driver 6/6: pgx/v5 (Go) CacheStatement + binary + SendBatch pipeline + tx + SimpleProtocol")
+    print("[OK] Driver 6/6: pgx/v5 (Go) CacheStatement + binary + SendBatch + CopyFrom (binary) + tx + SimpleProtocol")
 
 
 def run(binary: str):
