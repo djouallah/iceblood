@@ -1,0 +1,543 @@
+/// Pure PostgreSQL authentication primitives:
+/// - PBKDF2-HMAC-SHA-256 (RFC 2898 / RFC 7677)
+/// - SASLprep (RFC 4013 with PostgreSQL raw-bytes fallback)
+/// - SCRAM-SHA-256 & SCRAM-SHA-256-PLUS (RFC 5802 / RFC 7677 / RFC 5929)
+/// - SASL OAUTHBEARER initial response parsing (PostgreSQL 18 / RFC 7628)
+///
+/// All secret comparisons use `std.crypto.ct_eq` and all intermediate key material is
+/// wiped with `std.mem.volatile_zero` / `HmacSha256.wipe()`.
+namespace pgwire
+
+pub const SCRAM_DEFAULT_ITERATIONS: u32 = 4096u32
+pub const SCRAM_MAX_ITERATIONS: u32 = 100_000u32
+pub const SCRAM_MECH: str = "SCRAM-SHA-256"
+pub const SCRAM_PLUS_MECH: str = "SCRAM-SHA-256-PLUS"
+pub const OAUTHBEARER_MECH: str = "OAUTHBEARER"
+
+/// Computes 32-byte PBKDF2-HMAC-SHA-256 (`Hi(password, salt, iterations)`).
+pub fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32) -> [u8; 32] {
+    let u: [u8; 32] = [0u8; 32]
+    let out: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut u)
+
+    // U_1 = HMAC(password, salt || INT_32_BE(1))
+    let step1: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(password)
+    step1.update(salt)
+    let one: [u8; 4] = [0u8, 0u8, 0u8, 1u8]
+    step1.update(one)
+    step1.finish_into_wipe(mut u)
+
+    let k: u64 = 0
+    while k < 32 {
+        out[k] = u[k]
+        k = k + 1
+    }
+
+    let iter: u32 = 1u32
+    while iter < iterations {
+        let next: [u8; 32] = [0u8; 32]
+        std.crypto.hmac_sha256_into(password, u, mut next)
+        k = 0
+        while k < 32 {
+            u[k] = next[k]
+            out[k] = out[k] ^ next[k]
+            k = k + 1
+        }
+        std.mem.volatile_zero(mut next)
+        iter = iter + 1u32
+    }
+    out
+}
+
+/// Applies RFC 4013 SASLprep normalization to `input`, falling back to raw bytes if
+/// `input` is invalid UTF-8 or contains prohibited codepoints (PostgreSQL §54.3.1).
+pub fn saslprep_pg(input: [u8]) -> Vec<u8> {
+    // Fast path: pure printable ASCII 0x20..=0x7E needs no normalization.
+    let pure_ascii: bool = true
+    let i: u64 = 0
+    while i < input.len {
+        let b: u8 = input[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            pure_ascii = false
+            break
+        }
+        i = i + 1
+    }
+    if pure_ascii {
+        return copy_slice(input)
+    }
+
+    let text: str = try {
+        std.text.from_utf8_slice(input)?
+    } catch {
+        std.Malformed { .. } => return copy_slice(input)
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len)
+    for cp in text.chars() {
+        // RFC 3454 Table B.1 (commonly mapped to nothing)
+        if is_sasl_mapped_to_nothing(cp) {
+            continue
+        }
+        // RFC 3454 Table C.1.2 (non-ASCII space -> ASCII 0x20)
+        if is_sasl_non_ascii_space(cp) {
+            out.push_byte(0x20u8)
+            continue
+        }
+        // Prohibited control / surrogate / non-character / private-use ranges -> raw fallback
+        if is_sasl_prohibited(cp) {
+            return copy_slice(input)
+        }
+        push_utf8_scalar(mut out, cp)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_slice(src: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(src.len)
+    let i: u64 = 0
+    while i < src.len {
+        v.push(src[i])
+        i = i + 1
+    }
+    v
+}
+
+priv fn is_sasl_mapped_to_nothing(cp: u32) -> bool {
+    cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0x1806u32
+        || (cp >= 0x180Bu32 && cp <= 0x180Du32)
+        || (cp >= 0x200Bu32 && cp <= 0x200Du32)
+        || cp == 0x2060u32
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || cp == 0xFEFFu32
+}
+
+priv fn is_sasl_non_ascii_space(cp: u32) -> bool {
+    cp == 0x00A0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn is_sasl_prohibited(cp: u32) -> bool {
+    // C.2.1 ASCII control, C.2.2 non-ASCII control, C.3 private use, C.4 non-chars, C.5 surrogates
+    cp <= 0x1Fu32 || cp == 0x7Fu32
+        || (cp >= 0x80u32 && cp <= 0x9Fu32)
+        || (cp >= 0xD800u32 && cp <= 0xDFFFu32)
+        || (cp >= 0xE000u32 && cp <= 0xF8FFu32)
+        || (cp >= 0xFDD0u32 && cp <= 0xFDEFu32)
+        || ((cp & 0xFFFFu32) == 0xFFFEu32)
+        || ((cp & 0xFFFFu32) == 0xFFFFu32)
+        || cp >= 0xF0000u32
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Precomputed SCRAM-SHA-256 verifier (never stores plaintext password).
+pub struct ScramVerifier {
+    pub iterations: u32
+    pub salt: Vec<u8>
+    pub stored_key: [u8; 32]
+    pub server_key: [u8; 32]
+}
+
+priv fn wipe_vec(mut v: Vec<u8>) {
+    let raw: Vec<u8> = std.mem.take(mut v)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.from_vec(move raw)
+    buf.zeroize()
+}
+
+/// Derives a `ScramVerifier` from a raw password, 16-byte salt, and iteration count.
+pub fn ScramVerifier.from_password(password: [u8], salt: [u8], iterations: u32) -> ScramVerifier {
+    let norm: Vec<u8> = saslprep_pg(password)
+    defer wipe_vec(mut norm)
+
+    let salted: [u8; 32] = pbkdf2_hmac_sha256(norm, salt, iterations)
+    defer std.mem.volatile_zero(mut salted)
+
+    let client_key: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut client_key)
+    std.crypto.hmac_sha256_into(salted, std.bytes.of_str("Client Key"), mut client_key)
+
+    let stored_key: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(client_key, mut stored_key)
+
+    let server_key: [u8; 32] = [0u8; 32]
+    std.crypto.hmac_sha256_into(salted, std.bytes.of_str("Server Key"), mut server_key)
+
+    ScramVerifier {
+        iterations,
+        salt: copy_slice(salt),
+        stored_key,
+        server_key,
+    }
+}
+
+/// Derives a deterministic anti-enumeration mock verifier (`scram_mock_salt`) for unknown users.
+pub fn ScramVerifier.mock(instance_secret: [u8], username: str) -> ScramVerifier {
+    let mac: [u8; 32] = [0u8; 32]
+    std.crypto.hmac_sha256_into(instance_secret, std.bytes.of_str(username), mut mac)
+    let salt: Vec<u8> = copy_slice(mac[0..16])
+    let stored_key: [u8; 32] = [0u8; 32]
+    let server_key: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(mac, mut stored_key)
+    std.crypto.sha256_into(stored_key, mut server_key)
+    std.mem.volatile_zero(mut mac)
+    ScramVerifier {
+        iterations: SCRAM_DEFAULT_ITERATIONS,
+        salt,
+        stored_key,
+        server_key,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ScramPhase {
+    AwaitInitial
+    AwaitFinal
+    Done
+}
+
+/// Sans-I/O SCRAM-SHA-256 / SCRAM-SHA-256-PLUS server state machine.
+pub struct ScramServer {
+    priv phase: ScramPhase
+    priv username: str
+    priv verifier: ScramVerifier
+    priv mock: bool
+    priv server_nonce: str
+    /// Raw RFC 5929 `tls-server-end-point` leaf certificate digest when TLS is active.
+    priv channel_binding: Option<Vec<u8>>
+    priv gs2_header: str
+    priv use_channel_binding: bool
+    priv client_first_bare: str
+    priv server_first: str
+    priv full_nonce: str
+}
+
+/// Constructs a `ScramServer`. `server_nonce_raw` should be >= 18 CSPRNG bytes.
+pub fn ScramServer.new(
+    username: str,
+    move verifier: ScramVerifier,
+    mock: bool,
+    server_nonce_raw: [u8],
+    move channel_binding: Option<Vec<u8>>,
+) -> ScramServer {
+    let server_nonce: str = std.enc.base64_str(server_nonce_raw, .Standard)
+    ScramServer {
+        phase: .AwaitInitial,
+        username: username.clone(),
+        verifier,
+        mock,
+        server_nonce,
+        channel_binding,
+        gs2_header: "",
+        use_channel_binding: false,
+        client_first_bare: "",
+        server_first: "",
+        full_nonce: "",
+    }
+}
+
+/// Lists advertised SASL mechanisms in preference order.
+pub fn ScramServer.mechanisms(s: ScramServer) -> Vec<str> {
+    if s.channel_binding.is_some() {
+        [SCRAM_PLUS_MECH, SCRAM_MECH]
+    } else {
+        [SCRAM_MECH]
+    }
+}
+
+/// Processes `SASLInitialResponse` and returns `server-first-message` for `AuthenticationSASLContinue`.
+pub fn ScramServer.step_initial(mut s: ScramServer, move init: SaslInitial) -> str fails { WireError } {
+    if s.phase != .AwaitInitial {
+        fail WireError.Protocol { fatal: true, what: "unexpected SCRAM initial message" }
+    }
+    let has_cb: bool = s.channel_binding.is_some()
+    let wants_plus: bool = if init.mechanism == SCRAM_PLUS_MECH {
+        if !has_cb {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS is not available on this connection" }
+        }
+        true
+    } else if init.mechanism == SCRAM_MECH {
+        false
+    } else {
+        fail WireError.Protocol { fatal: true, what: "unsupported SASL mechanism: ${init.mechanism}" }
+    }
+
+    let raw_data: Vec<u8> = match move init.data {
+        .Some(d) => d
+        .None => fail WireError.Protocol { fatal: true, what: "missing SCRAM client-first-message" }
+    }
+    let msg: str = try {
+        std.text.from_utf8(raw_data)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid UTF-8 in SCRAM client-first-message" }
+    }
+
+    // Parse GS2 header: ("n" | "y" | "p=<cb-name>") "," [authzid] ","
+    let c1: u64 = try { msg.find(",")? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed SCRAM GS2 header" } }
+    let c2: u64 = try { msg.find_from(",", c1 + 1)? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed SCRAM GS2 header" } }
+    let flag: view str = msg[0..c1]
+    let authzid: view str = msg[c1 + 1..c2]
+    if authzid.len() > 0 {
+        fail WireError.Unsupported { fatal: true, what: "SCRAM authorization identity is not supported" }
+    }
+    if flag == "n" {
+        if wants_plus {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS requires channel binding" }
+        }
+        s.use_channel_binding = false
+    } else if flag == "y" {
+        if wants_plus {
+            fail WireError.Auth { code: "08P01", what: "SCRAM-SHA-256-PLUS requires channel binding" }
+        }
+        // RFC 5802 §6 downgrade defense: client thinks server lacked -PLUS while server advertised it.
+        if has_cb {
+            fail WireError.Auth { code: "28P01", what: "SCRAM channel binding downgrade detected" }
+        }
+        s.use_channel_binding = false
+    } else if flag == "p=tls-server-end-point" {
+        if !wants_plus {
+            fail WireError.Auth { code: "08P01", what: "channel binding used without SCRAM-SHA-256-PLUS" }
+        }
+        s.use_channel_binding = true
+    } else {
+        fail WireError.Auth { code: "08P01", what: "unsupported SCRAM channel binding flag" }
+    }
+
+    let gs2_end: u64 = c2 + 1
+    s.gs2_header = msg[0..gs2_end].clone()
+    let bare: str = msg[gs2_end..msg.len()].clone()
+    let c_nonce: str = parse_client_first_bare(bare)?
+
+    let full_nonce: str = "${c_nonce}${s.server_nonce}"
+    let salt_b64: str = std.enc.base64_str(s.verifier.salt, .Standard)
+    let server_first: str = "r=$full_nonce,s=$salt_b64,i=${s.verifier.iterations}"
+
+    s.client_first_bare = bare
+    s.full_nonce = full_nonce
+    s.server_first = server_first.clone()
+    s.phase = .AwaitFinal
+    server_first
+}
+
+priv fn parse_client_first_bare(bare: str) -> str fails { WireError } {
+    if bare.is_empty() {
+        fail WireError.Protocol { fatal: true, what: "empty SCRAM client-first-message-bare" }
+    }
+    let parts: Vec<str> = bare.split(",")
+    if parts.len() < 2 {
+        fail WireError.Protocol { fatal: true, what: "malformed SCRAM client-first-message" }
+    }
+    let saw_user: bool = false
+    let c_nonce: str = ""
+    let idx: u64 = 0
+    while idx < parts.len() {
+        let p: view str = parts[idx]
+        if p.len() < 2 || p.byte(1) != '=' {
+            fail WireError.Protocol { fatal: true, what: "malformed SCRAM attribute" }
+        }
+        let k: u8 = p.byte(0)
+        if k == 'm' {
+            fail WireError.Unsupported { fatal: true, what: "SCRAM mandatory extensions are not supported" }
+        } else if k == 'n' {
+            if idx != 0 {
+                fail WireError.Protocol { fatal: true, what: "misplaced SCRAM username attribute" }
+            }
+            // Per PostgreSQL §54.3.1, username in client-first-message is ignored in favor of StartupMessage user.
+            saw_user = true
+        } else if k == 'r' {
+            if c_nonce.len() > 0 {
+                fail WireError.Protocol { fatal: true, what: "duplicate SCRAM client nonce" }
+            }
+            let val: view str = p[2..p.len()]
+            if !is_valid_scram_nonce(val) {
+                fail WireError.Protocol { fatal: true, what: "invalid SCRAM client nonce" }
+            }
+            c_nonce = val.to_owned()
+        }
+        idx = idx + 1
+    }
+    if !saw_user || c_nonce.is_empty() {
+        fail WireError.Protocol { fatal: true, what: "SCRAM client-first-message missing required attributes" }
+    }
+    c_nonce
+}
+
+priv fn is_valid_scram_nonce(s: str) -> bool {
+    if s.is_empty() || s.len() > 256 {
+        return false
+    }
+    let b: [u8] = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len {
+        let c: u8 = b[i]
+        // RFC 5802 printable ASCII excluding ','
+        if c < 0x21u8 || c > 0x7Eu8 || c == ',' {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+/// Processes `SASLResponse` (`client-final-message`) and returns `server-final-message`
+/// (`v=<base64(ServerSignature)>`) for `AuthenticationSASLFinal`.
+pub fn ScramServer.step_final(mut s: ScramServer, payload: [u8]) -> str fails { WireError } {
+    if s.phase != .AwaitFinal {
+        fail WireError.Protocol { fatal: true, what: "unexpected SCRAM final message" }
+    }
+    s.phase = .Done
+
+    let msg: str = try {
+        std.text.from_utf8_slice(payload)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid UTF-8 in SCRAM client-final-message" }
+    }
+
+    // Find ",p=" proof suffix; everything before it is `client-final-message-without-proof`.
+    let proof_sep: u64 = find_proof_prefix(msg)?
+    let without_proof: str = msg[0..proof_sep].clone()
+    let proof_b64: str = msg[proof_sep + 3..msg.len()].clone()
+    if proof_b64.contains(",") {
+        fail WireError.Protocol { fatal: true, what: "unexpected attributes after SCRAM proof" }
+    }
+
+    // Parse c= and r= from without_proof.
+    let parts: Vec<str> = without_proof.split(",")
+    if parts.len() < 2 {
+        fail WireError.Protocol { fatal: true, what: "malformed SCRAM client-final-message" }
+    }
+    let p0: view str = parts[0]
+    let p1: view str = parts[1]
+    if !p0.starts_with("c=") || !p1.starts_with("r=") {
+        fail WireError.Protocol { fatal: true, what: "SCRAM client-final-message must begin with c= and r=" }
+    }
+    let cbind_b64: view str = p0[2..p0.len()]
+    let nonce: view str = p1[2..p1.len()]
+
+    // Build expected channel-binding input: RAW concatenation of gs2-header || cbind-data, THEN base64.
+    let expected_cb_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.gs2_header.len() + 64)
+    expected_cb_raw.push_str(s.gs2_header)
+    if s.use_channel_binding {
+        if s.channel_binding is .Some(cb) {
+            expected_cb_raw.push_bytes(cb)
+        }
+    }
+    let expected_cb_b64: str = std.enc.base64_str(expected_cb_raw.view_of(), .Standard)
+    if !std.crypto.ct_eq(std.bytes.of_str(cbind_b64), std.bytes.of_str(expected_cb_b64)) {
+        fail WireError.Auth { code: "28P01", what: "SCRAM channel binding mismatch for user \"${s.username}\"" }
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(nonce), std.bytes.of_str(s.full_nonce)) {
+        fail WireError.Auth { code: "28P01", what: "SCRAM nonce mismatch for user \"${s.username}\"" }
+    }
+
+    let proof: Vec<u8> = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(proof_b64), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid base64 in SCRAM proof" }
+    }
+    defer wipe_vec(mut proof)
+    if proof.len() != 32 {
+        fail WireError.Auth { code: "28P01", what: "password authentication failed for user \"${s.username}\"" }
+    }
+
+    // AuthMessage = client-first-message-bare + "," + server-first-message + "," + client-final-without-proof
+    let auth_msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        s.client_first_bare.len() + s.server_first.len() + without_proof.len() + 2
+    )
+    auth_msg.push_str(s.client_first_bare)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(s.server_first)
+    auth_msg.push_byte(',')
+    auth_msg.push_str(without_proof)
+
+    let client_sig: [u8; 32] = [0u8; 32]
+    let candidate_key: [u8; 32] = [0u8; 32]
+    let candidate_stored: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut client_sig)
+    defer std.mem.volatile_zero(mut candidate_key)
+    defer std.mem.volatile_zero(mut candidate_stored)
+
+    std.crypto.hmac_sha256_into(s.verifier.stored_key, auth_msg.view_of(), mut client_sig)
+    let i: u64 = 0
+    while i < 32 {
+        candidate_key[i] = proof[i] ^ client_sig[i]
+        i = i + 1
+    }
+    std.crypto.sha256_into(candidate_key, mut candidate_stored)
+
+    let matched: bool = std.crypto.ct_eq(candidate_stored, s.verifier.stored_key)
+    if s.mock || !matched {
+        fail WireError.Auth { code: "28P01", what: "password authentication failed for user \"${s.username}\"" }
+    }
+
+    let server_sig: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut server_sig)
+    std.crypto.hmac_sha256_into(s.verifier.server_key, auth_msg.view_of(), mut server_sig)
+    let sig_b64: str = std.enc.base64_str(server_sig, .Standard)
+    "v=$sig_b64"
+}
+
+priv fn find_proof_prefix(msg: str) -> u64 fails { WireError } {
+    let b: [u8] = std.bytes.of_str(msg)
+    if b.len < 4 {
+        fail WireError.Protocol { fatal: true, what: "truncated SCRAM client-final-message" }
+    }
+    let i: u64 = 0
+    while i + 3 <= b.len {
+        if b[i] == ',' && b[i + 1] == 'p' && b[i + 2] == '=' {
+            return i
+        }
+        i = i + 1
+    }
+    fail WireError.Protocol { fatal: true, what: "SCRAM client-final-message missing proof" }
+}
+
+/// Parses a PostgreSQL 18 SASL `OAUTHBEARER` initial response (RFC 7628) and returns the bearer token.
+pub fn parse_oauthbearer_initial(payload: [u8]) -> str fails { WireError } {
+    let text: str = try {
+        std.text.from_utf8_slice(payload)?
+    } catch {
+        std.Malformed { .. } => fail WireError.Protocol { fatal: true, what: "invalid UTF-8 in OAUTHBEARER payload" }
+    }
+    let c1: u64 = try { text.find(",")? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed OAUTHBEARER GS2 header" } }
+    let c2: u64 = try { text.find_from(",", c1 + 1)? } catch { std.NotFound { .. } => fail WireError.Protocol { fatal: true, what: "malformed OAUTHBEARER GS2 header" } }
+    let flag: view str = text[0..c1]
+    if flag != "n" && flag != "y" {
+        fail WireError.Unsupported { fatal: true, what: "OAUTHBEARER channel binding is not supported" }
+    }
+    let rest_start: u64 = c2 + 1
+    if rest_start >= text.len() || text.byte(rest_start) != 1u8 {
+        fail WireError.Protocol { fatal: true, what: "malformed OAUTHBEARER separator" }
+    }
+    let body: str = text[rest_start + 1..text.len()].clone()
+    let fields: Vec<str> = body.split("\x01")
+    for f in fields {
+        if f.len() > 12 && f.starts_with("auth=") {
+            let auth_val: view str = f[5..f.len()]
+            if auth_val.len() > 7 {
+                let prefix: str = std.text.lower(auth_val[0..7])
+                if prefix == "bearer " {
+                    return auth_val[7..auth_val.len()].clone()
+                }
+            }
+        }
+    }
+    fail WireError.Auth { code: "28000", what: "OAUTHBEARER response missing Bearer token" }
+}

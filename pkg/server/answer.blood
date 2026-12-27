@@ -49,6 +49,8 @@ pub struct Site {
     priv transaction_slots: std.sync.Semaphore,
     /// What models may do, and their calls.
     priv agent: Agent,
+    /// Shared PostgreSQL wire protocol state (cancels, SCRAM verifier, cert hash).
+    priv pg: PgShared,
     /// Where traces go, if anywhere.
     priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }
@@ -198,6 +200,10 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
             "tool" if s.cfg.engine => {
                 if !(r.method is .Post) { fail wrong_method() }
                 return tool(mut c, mut d, s, r, text_of(body)?)?
+            }
+            "pg" if s.cfg.engine => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return pg_engine_endpoint(mut c, mut d, s, r, body)?
             }
             "schema" => {
                 if !(r.method is .Post) { fail wrong_method() }

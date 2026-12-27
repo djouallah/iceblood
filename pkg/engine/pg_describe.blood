@@ -1,0 +1,356 @@
+/// PostgreSQL wire protocol helpers on top of `engine`:
+/// - Statement classification into PG `CommandComplete` tags (suppressing DuckDB's synthetic Count/Success tables)
+/// - Pure non-executing `Describe` (`describe_for_pg`) supporting unbound `$1..$N` parameters and preserving `Statement.kinds`/`said`
+/// - PG-aware execution (`execute_for_pg`) returning structured tags + optional row sets
+/// - Granular PostgreSQL SQLSTATE mapping from `engine.Error`
+namespace engine
+
+/// How a SQL statement maps onto PostgreSQL wire result semantics.
+@derive(Eq, Show)
+pub enum PgCommandKind {
+    /// Returns rows (`RowDescription` + `DataRow`s + `"<tag> <rows>"`, or bare `"<tag>"` for EXPLAIN/SHOW).
+    Rows { tag: str, include_count: bool }
+    /// Non-returning DML / CTAS / COPY whose `Answer` holds a 1x1 `"Count"` column.
+    Counted { tag: str }
+    /// DDL / TCL / SET / RESET / PREPARE / DEALLOCATE returning no rows (`NoData` in `Describe`).
+    Utility { tag: str }
+    /// `BEGIN` / `START TRANSACTION`.
+    Begin { reads: bool }
+    /// `COMMIT` / `END`.
+    Commit
+    /// `ROLLBACK` / `ABORT`.
+    Rollback
+}
+
+/// Column metadata exposed for PostgreSQL `RowDescription` (preserving `kinds` and `said` alongside `types`).
+pub struct PgColumnMeta {
+    pub name: str
+    pub typ: exec.Type
+    pub kind: exec.Type
+    pub said: str
+    pub shape: Vec<tabular.Part>
+}
+
+/// Result of non-executing `describe_for_pg`.
+pub struct PgStatementMeta {
+    pub kind: PgCommandKind
+    pub param_count: u64
+    pub param_types: Vec<exec.Type>
+    pub columns: Vec<PgColumnMeta>
+}
+
+/// Result of `execute_for_pg`: exact PG command tag and optional row-bearing `Answer`.
+pub struct PgExecAnswer {
+    pub tag: str
+    pub include_count: bool
+    pub rows: Option<Answer>
+}
+
+/// Classifies a single SQL statement into its PostgreSQL command kind and `$n` parameter count.
+pub fn classify_statement(given: str) -> (PgCommandKind, u64) fails { Error } {
+    let (s, wanted) = sql.parse_statement(given) catch { sql.SyntaxError { at, what } => fail syntax_error(given, at, what) }
+    (kind_of_statement(s), wanted)
+}
+
+priv fn kind_of_statement(s: sql.Statement) -> PgCommandKind {
+    match s {
+        .Query { .. } => .Rows { tag: "SELECT", include_count: true },
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas | .ShowDatabases | .ShowIndexes { .. } => .Rows { tag: "SELECT", include_count: true },
+        .Explain { .. } => .Rows { tag: "EXPLAIN", include_count: false },
+        .Insert { .. } => .Counted { tag: "INSERT 0" },
+        .Update { .. } => .Counted { tag: "UPDATE" },
+        .Delete { .. } => .Counted { tag: "DELETE" },
+        .Merge { .. } => .Counted { tag: "MERGE" },
+        .Truncate { .. } => .Utility { tag: "TRUNCATE TABLE" },
+        .Change { returning, of, .. } => {
+            let base: str = match of {
+                .Insert { .. } => "INSERT 0",
+                .Update { .. } => "UPDATE",
+                .Delete { .. } => "DELETE",
+                .Merge { .. } => "MERGE",
+                _ => "SELECT",
+            }
+            if returning.len() > 0 {
+                .Rows { tag: base, include_count: true }
+            } else {
+                .Counted { tag: base }
+            }
+        }
+        .Stepped { of, .. } => kind_of_statement(of),
+        .CreateTable { make } => if make.query.len() > 0 { .Counted { tag: "SELECT" } } else { .Utility { tag: "CREATE TABLE" } },
+        .CreateSchema { .. } => .Utility { tag: "CREATE SCHEMA" },
+        .CreateView { .. } => .Utility { tag: "CREATE VIEW" },
+        .CreateIndex { .. } => .Utility { tag: "CREATE INDEX" },
+        .Reindex { .. } => .Utility { tag: "REINDEX" },
+        .DropIndex { .. } => .Utility { tag: "DROP INDEX" },
+        .CreateTrigger { .. } => .Utility { tag: "CREATE TRIGGER" },
+        .DropTrigger { .. } => .Utility { tag: "DROP TRIGGER" },
+        .RenameView { .. } => .Utility { tag: "ALTER VIEW" },
+        .CommentView { .. } => .Utility { tag: "COMMENT" },
+        .Drop { kind, .. } => match kind {
+            .Table => .Utility { tag: "DROP TABLE" },
+            .View => .Utility { tag: "DROP VIEW" },
+            .Schema => .Utility { tag: "DROP SCHEMA" },
+        },
+        .Alter { .. } => .Utility { tag: "ALTER TABLE" },
+        .Copy { .. } => .Counted { tag: "COPY" },
+        .Begin { reads } => .Begin { reads: reads },
+        .Commit => .Commit,
+        .Rollback => .Rollback,
+        .Keep { keep } => match keep {
+            .Option { .. } | .Variable { .. } => .Utility { tag: "SET" },
+            .ResetOption { .. } | .ResetVariable { .. } => .Utility { tag: "RESET" },
+            .Prepare { .. } => .Utility { tag: "PREPARE" },
+            .Deallocate { .. } => .Utility { tag: "DEALLOCATE" },
+            .CreateMacro { .. } => .Utility { tag: "CREATE FUNCTION" },
+            .DropMacro { .. } => .Utility { tag: "DROP FUNCTION" },
+            .CreateType { .. } => .Utility { tag: "CREATE TYPE" },
+            .DropType { .. } => .Utility { tag: "DROP TYPE" },
+            .CreateSequence { .. } => .Utility { tag: "CREATE SEQUENCE" },
+            .DropSequence { .. } => .Utility { tag: "DROP SEQUENCE" },
+            .OwnSequence { .. } => .Utility { tag: "ALTER SEQUENCE" },
+            .Comment { .. } => .Utility { tag: "COMMENT" },
+        },
+        .Maintain { .. } => .Rows { tag: "CALL", include_count: false },
+        _ => .Utility { tag: "OK" },
+    }
+}
+
+priv fn columns_from_prepared(p: Prepared) -> Vec<PgColumnMeta> {
+    let s: view Statement = p.statement
+    let out: Vec<PgColumnMeta> = []
+    let n: u64 = s.names.len()
+    let i: u64 = 0
+    while i < n {
+        let t: exec.Type = s.types[i]
+        let k: exec.Type = if i < s.kinds.len() { s.kinds[i] } else { t }
+        let said: str = if i < s.said.len() { s.said[i].clone() } else { t.name() }
+        let shape: Vec<tabular.Part> = match t {
+            .Nested(idx) => if idx.to_u64() < s.shapes.len() { s.shapes[idx.to_u64()].clone() } else { [] },
+            _ => [],
+        }
+        out.push(PgColumnMeta {
+            name: s.names[i].clone(),
+            typ: t,
+            kind: k,
+            said: said,
+            shape: shape,
+        })
+        i = i + 1
+    }
+    out
+}
+
+priv fn columns_from_tuples(names: Vec<str>, types: Vec<exec.Type>, shapes: Vec<Vec<tabular.Part>>) -> Vec<PgColumnMeta> {
+    let out: Vec<PgColumnMeta> = []
+    let i: u64 = 0
+    while i < names.len() {
+        let t: exec.Type = types[i]
+        let shape: Vec<tabular.Part> = match t {
+            .Nested(idx) => if idx.to_u64() < shapes.len() { shapes[idx.to_u64()].clone() } else { [] },
+            _ => [],
+        }
+        out.push(PgColumnMeta {
+            name: names[i].clone(),
+            typ: t,
+            kind: t,
+            said: t.name(),
+            shape: shape,
+        })
+        i = i + 1
+    }
+    out
+}
+
+/// Pure non-executing `Describe` for PostgreSQL Extended Query (`Parse` / `Describe('S')`).
+/// Accepts unbound `$1..$N` parameters with optional OID-derived `param_hints` and never
+/// executes side-effecting statements.
+pub fn describe_for_pg(
+    given: str,
+    param_hints: Vec<Option<exec.Type>>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+) -> PgStatementMeta needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let text: str = given.clone()
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let kind: PgCommandKind = kind_of_statement(s)
+
+    let total_params: u64 = std.num.max(wanted, param_hints.len())
+    let known: Vec<exec.Ex> = []
+    let param_types: Vec<exec.Type> = []
+    let i: u64 = 0
+    while i < total_params {
+        let hint: Option<exec.Type> = if i < param_hints.len() { param_hints[i] } else { .None }
+        let pt: exec.Type = hint ?? .Null
+        known.push(exec.Ex.null(pt))
+        param_types.push(if pt == .Null { .Text } else { pt })
+        i = i + 1
+    }
+
+    s = lake.fill_in(s, text, [], Limits {})?
+    if s is .Execute { call } {
+        let (of, own) = lake.executed(call, text, Limits {})?
+        s = move of
+        text = move own
+    }
+    if s is .Stepped { steps, of } {
+        s = without_steps(steps, of, text, known, mut lake, pool)?
+    }
+
+    let columns: Vec<PgColumnMeta> = match s {
+        .Query { query } => columns_from_prepared(prepare_query(query, text, known, mut lake, pool, scan.ScanOptions {}, true)?),
+        .Describe { .. } | .Summarize { .. } | .ShowTables { .. } | .ShowSchemas | .ShowDatabases | .ShowIndexes { .. } => {
+            let (ns, ts, sh) = shape_shown(s)
+            columns_from_tuples(ns, ts, sh)
+        }
+        .Change { with, returning, of } => {
+            if returning.len() == 0 {
+                []
+            } else {
+                let j = Job { text: text.clone(), known: move known, limits: Limits {}, with: with.clone(), returning: returning.clone() }
+                let (p, first): (Prepared, u64) = prepare_change(j, of, mut lake, pool)?
+                let all: Vec<PgColumnMeta> = columns_from_prepared(p)
+                let slice: Vec<PgColumnMeta> = []
+                let k: u64 = first
+                while k < all.len() {
+                    slice.push(PgColumnMeta {
+                        name: all[k].name.clone(),
+                        typ: all[k].typ,
+                        kind: all[k].kind,
+                        said: all[k].said.clone(),
+                        shape: all[k].shape.clone(),
+                    })
+                    k = k + 1
+                }
+                slice
+            }
+        }
+        .Explain { .. } => [
+            PgColumnMeta { name: "explain_key", typ: .Text, kind: .Text, said: "VARCHAR", shape: [] },
+            PgColumnMeta { name: "explain_value", typ: .Text, kind: .Text, said: "VARCHAR", shape: [] },
+        ],
+        .Maintain { task } => {
+            let (ns, ts) = upkeep_columns(task)?
+            columns_from_tuples(ns, ts, [])
+        }
+        // Non-returning DML, DDL, TCL, SET/RESET/PREPARE/DEALLOCATE -> NoData!
+        _ => [],
+    }
+
+    PgStatementMeta {
+        kind: kind,
+        param_count: total_params,
+        param_types: param_types,
+        columns: columns,
+    }
+}
+
+/// Executes a single SQL statement for PostgreSQL wire clients, separating row-bearing results
+/// from counted DML (`INSERT 0 N`, `UPDATE N`, `DELETE N`, `MERGE N`) and utility tags.
+pub fn execute_for_pg(
+    given: str,
+    values: Vec<Value>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    lim: Limits = Limits {},
+) -> PgExecAnswer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (kind, _wanted) = classify_statement(given)?
+    match kind {
+        .Begin { reads } => {
+            lake.begin(reads)?
+            return PgExecAnswer { tag: "BEGIN", include_count: false, rows: .None }
+        }
+        .Commit => {
+            let tag: str = lake.end_pg(true, pool)?
+            return PgExecAnswer { tag: tag, include_count: false, rows: .None }
+        }
+        .Rollback => {
+            let tag: str = lake.end_pg(false, pool)?
+            return PgExecAnswer { tag: tag, include_count: false, rows: .None }
+        }
+        _ => {}
+    }
+
+    let a: Answer = execute_within(given, values, mut lake, pool, lim, .None)?
+    match kind {
+        .Rows { tag, include_count } => PgExecAnswer { tag: tag, include_count: include_count, rows: .Some(move a) },
+        .Counted { tag } => {
+            let n: i64 = if a.rows() > 0 && a.ids.len() > 0 && a.column(0).has(0) { a.column(0).vals[0] } else { 0 }
+            PgExecAnswer { tag: "$tag $n", include_count: false, rows: .None }
+        }
+        .Utility { tag } => PgExecAnswer { tag: tag, include_count: false, rows: .None },
+        _ => PgExecAnswer { tag: "OK", include_count: false, rows: .None },
+    }
+}
+
+/// Maps an `engine.Error` to a granular 5-character PostgreSQL SQLSTATE code and message.
+pub fn pg_sqlstate_of(e: Error) -> (str, str) {
+    match e {
+        .Query { what, .. } => {
+            let low: str = std.text.lower(what)
+            let code: str = if low.contains("current transaction is aborted") {
+                "25P02"
+            } else if low.contains("no column") || low.contains("unknown column") || low.contains("doesn't have a column") {
+                "42703"
+            } else if low.contains("ambiguous") {
+                "42702"
+            } else if low.contains("no function") || low.contains("unknown function") {
+                "42883"
+            } else if low.contains("expected ") || low.contains("unexpected ") || low.contains("unterminated ") || low.contains("syntax") {
+                "42601"
+            } else if low.contains("no table") || low.contains("doesn't exist") {
+                "42P01"
+            } else {
+                "42601"
+            }
+            (code, what.clone())
+        }
+        .Unsupported { what } => ("0A000", "not supported yet: $what"),
+        .Overflow { what } => ("22003", "out of range: $what"),
+        .Value { what } => {
+            let low: str = std.text.lower(what)
+            let code: str = if low.contains("division by zero") || low.contains("divide by zero") {
+                "22012"
+            } else if low.contains("json") {
+                "22032"
+            } else {
+                "22P02"
+            }
+            (code, what.clone())
+        }
+        .MissingValues { wanted, given } => ("42P02", values_text(wanted, given)),
+        .ExtraValues { wanted, given } => ("08P01", values_text(wanted, given)),
+        .ReadOnly => ("25006", "this server is read-only"),
+        .Memory { what } => ("53200", what.clone()),
+        .Disk { what } => ("58030", what.clone()),
+        .Trial => ("57014", "statement trial expired"),
+        .Catalog { error } => match error {
+            .NoTable { .. } => ("42P01", reason(e)),
+            .NoSpace { .. } => ("3F000", reason(e)),
+            .ReadOnly => ("25006", reason(e)),
+            _ => ("58030", reason(e)),
+        },
+        .Scan { error } => match error {
+            .Cancelled => ("57014", "canceling statement due to user request"),
+            .NoVersion { .. } => ("42P01", reason(e)),
+            .Column { .. } => ("0A000", reason(e)),
+            .Json { .. } => ("22032", reason(e)),
+            .Store { error: se } => match se {
+                .Unwritten { .. } => ("53100", reason(e)),
+                .TooLarge { .. } => ("54000", reason(e)),
+                _ => if missing_table(se) is .Some(_) { ("42P01", reason(e)) } else { ("58030", reason(e)) },
+            },
+            _ => ("58030", reason(e)),
+        },
+        .Ledger { error } => match error {
+            .Conflict { .. } => ("40001", reason(e)),
+            .Exists { .. } => ("42P07", reason(e)),
+            .NoTable { .. } => ("42P01", reason(e)),
+            .Unsupported { .. } => ("0A000", reason(e)),
+            .Unsure { .. } | .Partly { .. } => ("08007", reason(e)),
+            .Wrong { .. } => ("42601", reason(e)),
+            _ => ("58030", reason(e)),
+        },
+        .Numbers { .. } => ("40001", reason(e)),
+    }
+}

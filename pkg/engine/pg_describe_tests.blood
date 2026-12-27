@@ -1,0 +1,51 @@
+/// Tests for `pkg/engine/pg_describe.blood` and PG transaction/Value extensions.
+namespace engine
+
+test "describe_for_pg describes SELECT with unbound params and suppresses DML Count columns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let dir: str = "${std.sys.temp_dir()}/iceblood-pg-describe-test"
+        std.sys.Fs.make_dir_all(dir)?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(dir)
+
+        let mk: PgExecAnswer = execute_for_pg("CREATE OR REPLACE TABLE items (id INT, price DECIMAL(12, 2), name VARCHAR)", [], mut lake, pool)?
+        assert mk.tag == "CREATE TABLE" && (mk.rows is .None)
+
+        let ins: PgExecAnswer = execute_for_pg("INSERT INTO items VALUES (1, 12.50, 'a'), (2, 3.75, 'b')", [], mut lake, pool)?
+        assert ins.tag == "INSERT 0 2" && (ins.rows is .None)
+
+        // Pure Describe on parameterized SELECT without executing
+        let desc_sel: PgStatementMeta = describe_for_pg("SELECT id, price, name FROM items WHERE id = $1", [.Some(.Int)], mut lake, pool)?
+        assert desc_sel.param_count == 1
+        assert desc_sel.columns.len() == 3
+        assert desc_sel.columns[0].name == "id"
+        assert desc_sel.columns[1].name == "price" && desc_sel.columns[1].kind == .Decimal { precision: 12, scale: 2 }
+        assert desc_sel.columns[2].name == "name"
+
+        // Pure Describe on parameterized INSERT without RETURNING -> NoData (0 columns)
+        let desc_ins: PgStatementMeta = describe_for_pg("INSERT INTO items VALUES ($1, $2, $3)", [.Some(.Int), .Some(.Decimal { precision: 12, scale: 2 }), .Some(.Text)], mut lake, pool)?
+        assert desc_ins.param_count == 3
+        assert desc_ins.columns.len() == 0
+
+        // Execute with extended Value variants (Uuid, Blob, Time, Interval)
+        let uuid_raw: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+        let blob_raw: Vec<u8> = [0xDEu8, 0xADu8]
+        let ans: PgExecAnswer = execute_for_pg("SELECT $1 AS u, $2 AS b, $3 AS t", [.Uuid(uuid_raw), .Blob(blob_raw), .Time(3_661_000_000)], mut lake, pool)?
+        assert ans.tag == "SELECT"
+        let .Some(rows) = ans.rows else { assert false; return }
+        assert rows.rows() == 1 && rows.ids.len() == 3
+        rows.close()
+
+        // Transaction aborted state -> end_pg(true) returns "ROLLBACK" without failing
+        let b_res: PgExecAnswer = execute_for_pg("BEGIN", [], mut lake, pool)?
+        assert b_res.tag == "BEGIN" && lake.in_turn() && !lake.is_broken()
+        let bad = try execute_for_pg("SELECT * FROM no_such_table_xyz", [], mut lake, pool)
+        assert bad is .Err(_)
+        assert lake.in_turn() && lake.is_broken()
+        let c_res: PgExecAnswer = execute_for_pg("COMMIT", [], mut lake, pool)?
+        assert c_res.tag == "ROLLBACK" && !lake.in_turn() && !lake.is_broken()
+
+        lake.close()
+    }
+}
