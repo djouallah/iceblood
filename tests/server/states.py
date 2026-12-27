@@ -568,6 +568,13 @@ def again(turn, before, state):
     return whole(state.tables[m[2]]) == whole(before.tables[m[2]]) and any(n and m[1] in fires[n] for n in moments(m[2], turn[0].start, state.sure))
 
 
+def once_more(turn, before, state):
+    """Whether a CREATE OR REPLACE TRIGGER that has its commit made this one, too. If the answer to the first was lost and another client replaced
+    the trigger meanwhile, the table doesn't tell that it was made, so it is asked for again. Iceberg can't require what a property is."""
+    if len(turn) > 1 or not turn.made or turn.how not in ('ok', 'unknown') or not turn[0].text.startswith('create or replace trigger') or state.what[1:] != ['set-properties']: return False
+    return turn.start <= state.sure and state.first <= turn.end + LATE * (turn.how == 'unknown') and makes(turn, before, state)
+
+
 # Each commit belongs to one statement or transaction. Those whose number is new in the table come first.
 turns = []
 for w in writes:
@@ -598,6 +605,7 @@ for s in states:
     elif twice := next((t for t in order if again(t, before, s)), None): by = twice
     else: by = next((t for t in order if any(not x.text.startswith('select') for x in t) and makes(t, before, s)), None)
     if by: by.made.append(s)
+    elif any(once_more(t, before, s) for t in turns): pass
     else:
         def lines(t): return '\n        '.join(f'{x.text}  [{x.how} {x.error}]' for x in t)
         diff = {t: (contents.get(before.tables[t], ([], []))[0], contents.get(s.tables[t], ([], []))[0], [str(k) + (' +' if d > 0 else ' -') for c in [collections.Counter(contents.get(s.tables[t], ([], []))[1])] for e in [collections.Counter(contents.get(before.tables[t], ([], []))[1])] for k in c | e for d in [c[k] - e[k]] if d][:12]) for t in s.changed}
@@ -664,8 +672,8 @@ for t in turns:
     changes = [x for x in t if not x.text.startswith('select')]
     what = '\n        '.join(shown(x) for x in t) + f'\n      ended {t.how} {t.error}'
     if len(t.made) > 1 and not t[0].text.startswith('call '): wrong(f'made twice: {what}')
-    # An expiry can find the table dropped once it is made, as it removes files afterwards, and a cancelled call keeps what it had committed.
-    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '42P01' and t[0].text.startswith('call system.expire') or t.how == '57014' and t[0].text.startswith('call ')): wrong(f'failed, but its commit is there: {what} {t.made[0].what}')
+    # A cancelled call keeps what it had committed.
+    if t.made and t.how not in ('ok', 'unknown') and not (t.how == '57014' and t[0].text.startswith('call ')): wrong(f'failed, but its commit is there: {what} {t.made[0].what}')
     single = len(t) == 1 and '; ' not in t[0].text and t.how != 'rolled back'
     if t.how == 'ok' and not t.made and changes and not t[0].text.startswith('call ') and single and not without(t): wrong(f'succeeded, but there is no commit: {what}')
     if single and t.how[:2] in ('42', '0A') and not t[0].text.startswith('call ') and not without(t): wrong(f'refused without a reason: {what}')

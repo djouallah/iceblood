@@ -5,7 +5,7 @@
 One client changes a table in a transaction, another alters it, and the first commits: rows that break a new constraint, or lack the default of a new
 column, may not get in. Through the catalog of rest_catalog.py. Then in a folder, where two tables can't change together, triggers of several clients
 write to one table: whoever is told that nothing was changed has changed nothing. And a table that is replaced between two looks that one statement of a
-transaction takes at it ends that statement at once. Needs pyiceberg and pyarrow.
+transaction takes at it ends that statement at once, but not an expiry that has made its commit. Needs pyiceberg and pyarrow.
 """
 
 import http.client
@@ -171,6 +171,17 @@ def replaced(folder):
                     # A statement that looks only once isn't disturbed at the second look.
                     if how not in (["40001"] + ["ok"] * Between.late if met else ["ok"]): bad.append(f"begin; from t; {change} [t replaced at look {at}, trigger: {trigger}]\n  {how}")
                     print(f"{change}, t replaced at look {at}{' of one with a trigger' if trigger else ''}: {how}")
+        # The look after the commit of an expiry, for the files that nothing needs any more.
+        for then, right in (["drop table t", "create table t as select 9::integer id"], [(9,)]), (["drop table t"], None):
+            server.run("drop table t")
+            server.need("create table t as select 7::integer id")
+            server.need("insert into t values (8)")
+            Between.done.clear()
+            Between.seen, Between.late, Between.at, Between.do = 0, False, 2, lambda: [server.need(x) for x in then]
+            rows, how = server.run("call system.expire_snapshots(table => 't', older_than => timestamp '2100-01-01', retain_last => 1)")
+            met, Between.do = Between.do is None, None
+            if not met or how != "ok" or server.run("from t")[0] != right: bad.append(f"expire_snapshots [{'; '.join(then)}, after its commit: {met}]\n  {how} {rows}")
+            print(f"expire_snapshots, {'; '.join(then)} after its commit: {how} {rows}")
     finally:
         if server: server.process.terminate()
         between.shutdown()
@@ -203,5 +214,5 @@ with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b, tem
     replaced(c)
     in_folder(b)
 for x in bad: print("WRONG", x)
-print(f"{len(CASES) + 8} overlaps, {len(bad)} wrong")
+print(f"{len(CASES) + 10} overlaps, {len(bad)} wrong")
 sys.exit(bool(bad))
