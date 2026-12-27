@@ -45,15 +45,49 @@ pub struct ViewInfo {
     priv others: Vec<str> = [],
     /// Whether this view is a `CREATE SECURE VIEW` security barrier.
     pub secure: bool = false,
+    /// Version options inherited from `AT (VERSION => ...)` on a view in an attached catalog.
+    pub version: Vec<(str, str)> = [],
 }
+
+/// Prefix marking a table or view path resolved inside a version-pinned view (`["\0at", encoded, ...]`).
+priv const VIEW_VERSION_MARK: str = "\0at"
 
 /// What comes before `path`, a name in the view's query.
 pub fn ViewInfo.front(v: ViewInfo, path: Vec<str>) -> Vec<str> {
     if is_place(path) { return [] }
-    if path.len() == 1 { return v.space.clone() }
-    if v.others.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(path[0], n) }) { return [] }
-    if v.catalog.len() > 0 && path.len() > 2 && std.text.eq_ignore_ascii_case(path[0], v.catalog[0]) { return [] }
-    v.catalog.clone()
+    let base: Vec<str> = if path.len() == 1 {
+        v.space.clone()
+    } else if v.others.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(path[0], n) }) {
+        []
+    } else if v.catalog.len() > 0 && path.len() > 2 && std.text.eq_ignore_ascii_case(path[0], v.catalog[0]) {
+        []
+    } else {
+        v.catalog.clone()
+    }
+    if v.version.len() == 0 || v.catalog.len() == 0 { return base }
+    let in_own: bool = (base.len() > 0 && std.text.eq_ignore_ascii_case(base[0], v.catalog[0])) || (base.len() == 0 && path.len() > 0 && std.text.eq_ignore_ascii_case(path[0], v.catalog[0]))
+    if !in_own { return base }
+    let tagged: Vec<str> = [VIEW_VERSION_MARK.clone(), encode_version_tag(v.version)]
+    tagged.append_cloned(base)
+    tagged
+}
+
+priv fn encode_version_tag(opts: Vec<(str, str)>) -> str {
+    std.text.join(["${k.replace("%", "%25").replace("=", "%3D").replace("&", "%26")}=${v.replace("%", "%25").replace("=", "%3D").replace("&", "%26")}" for (k, v) in opts], "&")
+}
+
+priv fn decode_version_tag(tag: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if tag.len() == 0 { return out }
+    for part in tag.split("&") {
+        let s: str = part.clone()
+        if (try s.find("=")) is .Ok(at) {
+            let k: str = s[0..at].clone().replace("%26", "&").replace("%3D", "=").replace("%25", "%")
+            let v: str = s[at + 1..s.len()].clone().replace("%26", "&").replace("%3D", "=").replace("%25", "%")
+            out.push((move k, move v))
+        }
+    }
+    out
 }
 
 /// One visible column.
@@ -1174,7 +1208,8 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
             add_columns(mut b, name, made, columns)?
             b.scopes[top].columns.append_cloned(others)
             if alias.len() == 0 && find_cte(b, path) is .None && find_table(b, path) is .Some(k) {
-                let whole: Vec<str> = b.tables[k].path.clone()
+                let raw: Vec<str> = b.tables[k].path.clone()
+                let whole: Vec<str> = if raw.len() > 2 && raw[0] == VIEW_VERSION_MARK { raw[2..raw.len()].to_vec() } else { raw }
                 for i in b.scopes[top].columns.len() - made.len() - others.len()..b.scopes[top].columns.len() { b.scopes[top].columns[i].place = if whole.len() > 1 { whole[0..whole.len() - 1].to_vec() } else { ["main"] } }
             }
             plan

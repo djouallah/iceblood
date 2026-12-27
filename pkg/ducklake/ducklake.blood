@@ -190,7 +190,7 @@ priv fn opened(mut store: Store, place: Place, names: Vec<(str, Wish)>, move had
 }
 
 priv fn open_one(mut store: Store, place: Place, wish: Wish, pin: Pin, pool: objstore.Pool) -> scan.OpenTable<DuckLake> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Bad } {
-    let Found { id, uuid, dir, prefix } = find_tables(mut store, [(wish.table.clone(), pin.id)], wish.data_path, pool)?[0].clone()
+    let Found { id, uuid, dir, prefix } = find_tables(mut store, [(wish.table.clone(), pin.id)], wish.data_path, wish.attached, pool)?[0].clone()
     let mine: Option<(str, i64)> = .Some(("table_id", id))
     let in_postgres: bool = store.db is .None
     let got: Vec<Rows> = read_all(mut store, [
@@ -277,21 +277,29 @@ priv fn picked(e: tabular.Entry, t: tabular.Table, want: scan.Demand) -> tabular
     out
 }
 
-/// The schemas and tables of the newest snapshot, or of the one that `at` means.
+/// The schemas, tables and views of the newest snapshot, or of the one that `at` means.
 priv fn contents_of(mut store: Store, at: Moment, schemas: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<scan.Contents> needs { objstore.Host } fails { Bad } {
     let .Some(pin) = pins_of(mut store, [at], pool)?[0].clone() else { fail .NoVersion { which: "that version" } }
-    let got: Vec<Rows> = read_all(mut store, [Ask { table: "ducklake_metadata" }, Ask { table: "ducklake_schema", live: .Some(pin.id) }, Ask { table: "ducklake_table", live: .Some(pin.id) }], pool)?
+    let got: Vec<Rows> = read_all(mut store, [
+        Ask { table: "ducklake_metadata" },
+        Ask { table: "ducklake_schema", live: .Some(pin.id) },
+        Ask { table: "ducklake_table", live: .Some(pin.id) },
+        Ask { table: "ducklake_view", live: .Some(pin.id) },
+    ], pool)?
     let _ = settings_in(got[0])?
-    let (all, tables): (Vec<Named>, Vec<Named>) = (named_in(got[1], "schema")?, named_in(got[2], "table")?)
+    let (all, tables, views): (Vec<Named>, Vec<Named>, Vec<Named>) = (named_in(got[1], "schema")?, named_in(got[2], "table")?, named_in(got[3], "view")?)
     let out: Vec<scan.Contents> = []
     for path in schemas {
         let within: Option<Named> = schema_at(all, path)
         if path.len() > 0 && within is .None { out.push(scan.Contents {}); continue }
         let id: Option<i64> = if within is .Some(s) { .Some(s.id) } else { .None }
-        let (inner, own): (Vec<str>, Vec<str>) = ([s.name.clone() for s in all if s.within == id], if id is .Some(_) { [x.name.clone() for x in tables if x.within == id] } else { [] })
+        let inner: Vec<str> = [s.name.clone() for s in all if s.within == id]
+        let own: Vec<str> = if id is .Some(_) { [x.name.clone() for x in tables if x.within == id] } else { [] }
+        let seen: Vec<str> = if id is .Some(_) { [x.name.clone() for x in views if x.within == id] } else { [] }
         inner.sort()
         own.sort()
-        out.push(scan.Contents { schemas: move inner, tables: move own })
+        seen.sort()
+        out.push(scan.Contents { schemas: move inner, tables: move own, views: move seen })
     }
     out
 }

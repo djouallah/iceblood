@@ -339,8 +339,11 @@ priv fn relation_list(mut lake: Lake, pool: objstore.Pool) -> (Vec<Relation>, Ve
         let db: str = lake.database()
         if lake.current_mount() is .Some(k) {
             for (s, c) in lake.walk_mount(k, [], pool)? {
-                for n in c.tables {
-                    out.push(Relation { db: db.clone(), space: std.text.join(s, "."), name: n.clone(), kind: "BASE TABLE" })
+                let some: Vec<(str, str)> = [(n.clone(), "BASE TABLE") for n in c.tables]
+                for v in c.views { some.push((v.clone(), "VIEW")) }
+                some.sort_by { (a: (str, str), b: (str, str)) -> Ordering => a.0.cmp(b.0) }
+                for (n, kind) in some {
+                    out.push(Relation { db: db.clone(), space: std.text.join(s, "."), name: n.clone(), kind: kind.clone() })
                     names.push(name_in(db, joined_path(s, n)))
                 }
             }
@@ -395,15 +398,26 @@ priv fn described_all(move out: Vec<Relation>, names: Vec<Vec<str>>, mut lake: L
     } }
     let views: Vec<u64> = [i for i in 0..names.len() if out[i].kind == "VIEW" && out[i].db != "temp"]
     if views.len() > 0 {
-        let found: Vec<Option<ledger.View>> = find_views([names[i].clone() for i in views], mut lake, pool)?
-        for k in 0..views.len() { if found[k] is .Some(v) {
-            out[views[k]].note = v.comment()
-            out[views[k]].text = v.text.clone()
-            let space: Vec<str> = names[views[k]][0..names[views[k]].len() - 1].to_vec()
-            out[views[k]].settled = settled_text(v.text, v.space, if out[views[k]].space.len() > 0 { out[views[k]].space.split(".") } else { space }, !in_catalog(names[views[k]], lake)) catch { sql.SyntaxError { .. } => v.text.clone() }
-            out[views[k]].secure = v.secure
-            docs[views[k]] = v.docs()
-        } }
+        let view_names: Vec<Vec<str>> = [names[i].clone() for i in views]
+        let found: Vec<Option<ledger.View>> = find_views(view_names, mut lake, pool)?
+        let mounted: Vec<Option<scan.SourceView>> = find_mounted_views(view_names, lake, pool)?
+        for k in 0..views.len() {
+            if found[k] is .Some(v) {
+                out[views[k]].note = v.comment()
+                out[views[k]].text = v.text.clone()
+                out[views[k]].given = v.columns.clone()
+                let space: Vec<str> = names[views[k]][0..names[views[k]].len() - 1].to_vec()
+                out[views[k]].settled = settled_text(v.text, v.space, if out[views[k]].space.len() > 0 { out[views[k]].space.split(".") } else { space }, !in_catalog(names[views[k]], lake)) catch { sql.SyntaxError { .. } => v.text.clone() }
+                out[views[k]].secure = v.secure
+                docs[views[k]] = v.docs()
+            } else if mounted[k] is .Some(sv) {
+                out[views[k]].note = sv.comment.clone()
+                out[views[k]].text = sv.text.clone()
+                out[views[k]].given = sv.columns.clone()
+                out[views[k]].settled = settled_text(sv.text, sv.space, [MAIN.clone()], false) catch { sql.SyntaxError { .. } => sv.text.clone() }
+                docs[views[k]] = sv.docs.clone()
+            }
+        }
     }
     // They are nearly always in the order of `names`, so the search goes on where the last one ended.
     let next: u64 = 0

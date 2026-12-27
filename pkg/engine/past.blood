@@ -9,7 +9,8 @@ priv fn past_path(at: u64, view: Vec<str>) -> Vec<str> {
 }
 
 /// Opens tables as they were, which the statement names, or the query of `view`, whose names of one part are in `space`.
-priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+/// Returns any inner table or view paths referenced by mounted views opened at a past version.
+priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> Vec<Vec<str>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let asks: Vec<PastAsk> = []
@@ -24,7 +25,7 @@ priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, tex
         }
         asks.push(PastAsk { path: move full, moment: moment_of(t, text, known, mut lake, pool)?, at: at })
     }
-    open_wanted(others, mut lake, pool, mut out)?
+    let more: Vec<Vec<str>> = open_wanted(others, mut lake, pool, mut out)?
     let held: Vec<HeldText> = hold_together(asks, mut lake, pool)?
     // Where each is in `out`.
     let places: Vec<u64> = []
@@ -46,6 +47,7 @@ priv fn open_pasts(past: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, tex
         places.push(out.len())
         out.push(move info)
     }
+    more
 }
 
 /// A table that is read as it was at `moment`, named at `at`.

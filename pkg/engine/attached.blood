@@ -92,7 +92,7 @@ pub fn Lake.use_mount(mut l: Lake, path: Vec<str>) -> bool needs { std.sys.Fs } 
     if l.mounts.len() == 0 { return false }
     let named: Option<u64> = l.mount_called(path[0])
     let .Some(k) = (if named is .Some(_) { named } else { l.current_mount() }) else { return false }
-    if named is .None && l.rest.len() > 0 && l.rest[0].names().any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, path[0]) }) { return false }
+    if named is .None && (l.folder_called(path[0]) is .Some(_) || l.rest.len() > 0 && l.rest[0].names().any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, path[0]) })) { return false }
     l.space = if named is .None { path.clone() } else if path.len() > 1 { path[1..path.len()].to_vec() } else { l.mounts[k].space.clone() }
     l.chosen = l.mounts[k].name.clone()
     l.note_own_folder()
@@ -127,7 +127,7 @@ pub fn Lake.mounted(l: Lake, name: Vec<str>) -> Option<(u64, Vec<str>)> {
     let named: Option<u64> = l.mount_called(name[0])
     let .Some(k) = (if named is .Some(_) { named } else { l.current_mount() }) else { return .None }
     let own: Vec<str> = if named is .Some(_) { name[1..name.len()].to_vec() } else { name.clone() }
-    if named is .None && l.rest.len() > 0 && l.rest[0].named_in(name, 2).len() > 0 { return .None }
+    if named is .None && (name.len() >= 2 && l.folder_called(name[0]) is .Some(_) || l.rest.len() > 0 && l.rest[0].named_in(name, 2).len() > 0) { return .None }
     if own.len() != 1 { return .Some((k, own)) }
     let path: Vec<str> = if named is .Some(_) { l.mounts[k].space.clone() } else { l.here() }
     path.append_cloned(own)
@@ -139,7 +139,7 @@ pub fn Lake.mounted_space(l: Lake, space: Vec<str>) -> Option<(u64, Vec<str>)> {
     if l.mounts.len() == 0 { return .None }
     if space.len() > 0 && l.mount_called(space[0]) is .Some(k) { return .Some((k, space[1..space.len()].to_vec())) }
     let .Some(k) = l.current_mount() else { return .None }
-    if l.rest.len() > 0 && l.rest[0].named_in(space, 1).len() > 0 { return .None }
+    if space.len() > 0 && l.folder_called(space[0]) is .Some(_) || l.rest.len() > 0 && l.rest[0].named_in(space, 1).len() > 0 { return .None }
     .Some((k, space.clone()))
 }
 
@@ -162,21 +162,26 @@ priv struct Wanted {
     priv version: Vec<(str, str)> = [],
 }
 
-/// Opens those of `todo` that are in attached places, and takes them off it.
-priv fn open_mounted(mut todo: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if lake.mounts.len() == 0 { return }
+/// Opens those of `todo` that are in attached places, and takes them off it. Returns whether any views were opened and added their
+/// inner names back to `todo`.
+priv fn open_mounted(mut todo: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if lake.mounts.len() == 0 { return false }
     let rest: Vec<Vec<str>> = []
     let asks: Vec<Wanted> = []
     for n in todo {
-        if lake.mounted(n) is .Some((k, inner)) { asks.push(Wanted { path: n.clone(), name: n.clone(), of: k, inner: move inner }) } else { rest.push(n.clone()) }
+        let (real, ver): (Vec<str>, Vec<(str, str)>) = if n.len() > 2 && n[0] == VIEW_VERSION_MARK { (n[2..n.len()].to_vec(), decode_version_tag(n[1])) } else { (n.clone(), []) }
+        if lake.mounted(real) is .Some((k, inner)) { asks.push(Wanted { path: n.clone(), name: real, of: k, inner: move inner, version: move ver }) } else { rest.push(n.clone()) }
     }
-    open_wanted(asks, mut lake, pool, mut out)?
+    let more: Vec<Vec<str>> = open_wanted(asks, mut lake, pool, mut out)?
+    let expanded: bool = more.len() > 0
+    for full in more { if !rest.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { rest.push(full.clone()) } }
     todo = move rest
+    expanded
 }
 
-/// Opens tables of attached places, those of one format side by side.
-priv fn open_wanted(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if asks.len() == 0 { return }
+/// Opens tables and views of attached places, those of one format side by side. Returns inner paths referenced by any opened views.
+priv fn open_wanted(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if asks.len() == 0 { return [] }
     let paths: Vec<Vec<str>> = [lake.path_of(a, pool)? for a in asks]
     let calls: Vec<Option<scan.SourceCall>> = [.None for _ in asks]
     for k in 0..lake.mounts.len() {
@@ -197,10 +202,88 @@ priv fn open_wanted(asks: Vec<Wanted>, mut lake: Lake, pool: objstore.Pool, mut 
         let kind: SourceKind = lake.mounts[a.of].kind
         new.push(SourceTable { kind: kind, path: a.path.clone(), call: move call })
     }
-    open_sources(new, mut lake, pool, mut out) catch { e => {
+    let opened: Result<(), exec.Error> = try open_sources(new, mut lake, pool, mut out)
+    if opened is .Ok(_) { return [] }
+    let .Err(e) = move opened else { return [] }
+    let lacking: bool = new.any(|s: SourceTable| -> bool { is_lacking(e, s.call.url) })
+    if !lacking { fail located("", e) }
+    // One or more names weren't tables; check whether any of them are views in their catalog.
+    let found_views: Vec<Option<scan.SourceView>> = find_wanted_views(asks, paths, lake, pool)?
+    let views: Vec<TableInfo> = []
+    let remain_asks: Vec<Wanted> = []
+    let remain_new: Vec<SourceTable> = []
+    for i in 0..asks.len() {
+        if found_views[i] is .Some(sv) {
+            views.push(mounted_view_info(asks[i], sv, lake)?)
+        } else {
+            remain_asks.push(asks[i].clone())
+            remain_new.push(new[i].clone())
+        }
+    }
+    if views.len() == 0 {
         for i in 0..new.len() { if is_lacking(e, new[i].call.url) { fail lake.lacks(asks[i]) } }
         fail located("", e)
-    } }
+    }
+    if remain_new.len() > 0 {
+        open_sources(remain_new, mut lake, pool, mut out) catch { err => {
+            for i in 0..remain_new.len() { if is_lacking(err, remain_new[i].call.url) { fail lake.lacks(remain_asks[i]) } }
+            fail located("", err)
+        } }
+    }
+    for v in views { out.push(v.clone()) }
+    let next: Vec<Vec<str>> = []
+    let ahead: scan.Sighted = sight([names_in(v.view[0].query) for v in views], [], mut lake, pool)
+    for v in views {
+        for full in open_inside(v, ahead, mut lake, pool, mut out)? {
+            if !next.contains(full) && !out.any(|t: TableInfo| -> bool { t.path == full }) { next.push(full.clone()) }
+        }
+    }
+    next
+}
+
+/// Resolves `asks` (at resolved `paths`) against their mounts' view definitions, batched by mount and version.
+priv fn find_wanted_views(asks: Vec<Wanted>, paths: Vec<Vec<str>>, lake: Lake, pool: objstore.Pool) -> Vec<Option<scan.SourceView>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let out: Vec<Option<scan.SourceView>> = [.None for _ in asks]
+    let done: Vec<bool> = [false for _ in asks]
+    for i in 0..asks.len() {
+        if done[i] { continue }
+        let k: u64 = asks[i].of
+        let ver: Vec<(str, str)> = asks[i].version.clone()
+        let group: Vec<u64> = []
+        for j in i..asks.len() {
+            if !done[j] && asks[j].of == k && asks[j].version == ver {
+                done[j] = true
+                group.push(j)
+            }
+        }
+        let call: scan.SourceCall = lake.mounts[k].call.clone()
+        if ver.len() > 0 {
+            call.options = [o.clone() for o in call.options if !is_one_of(VERSIONS, o.0)]
+            call.options.append_cloned(ver)
+        }
+        let found: Vec<Option<scan.SourceView>> = views_in(lake.mounts[k].kind, call, [paths[j].clone() for j in group], pool) catch { e => fail .Scan { error: e.clone() } }
+        for g in 0..group.len() { out[group[g]] = found[g].clone() }
+    }
+    out
+}
+
+/// Turns a catalog `SourceView` into a boundable `TableInfo` scoped to its mount.
+priv fn mounted_view_info(a: Wanted, sv: scan.SourceView, lake: Lake) -> TableInfo fails { Error } {
+    let label: str = std.text.join(a.name, ".")
+    if sv.dialect.len() > 0 && !std.text.eq_ignore_ascii_case(sv.dialect, "duckdb") {
+        fail .Unsupported { what: "view $label in dialect ${sv.dialect}. DuckLake views in DuckDB SQL can be read" }
+    }
+    let (q, wanted) = sql.parse_counting(sv.text) catch { sql.SyntaxError { what, .. } => fail said("in view $label: $what") }
+    if wanted > 0 { fail said("in view $label: there are parameters without values") }
+    if lake.kept.nulls is .Some(_) || lake.kept.descending || !lake.kept.dividing.is_usual() {
+        let f: sql.Filling = sql.Filling.new(sql.Kept { nulls: lake.kept.nulls, descending: lake.kept.descending, dividing: lake.kept.dividing }, [])
+        q = f.query(q) catch { sql.SyntaxError { what, .. } => fail said("in view $label: $what") }
+    }
+    let mount_name: str = lake.mounts[a.of].name.clone()
+    let space: Vec<str> = [mount_name.clone()]
+    space.append_cloned(sv.space)
+    let others: Vec<str> = [f.name.clone() for f in lake.folders]
+    view_info(a.path, ViewInfo { query: move q, columns: sv.columns.clone(), space: move space, catalog: [move mount_name], others: move others, secure: false, version: a.version.clone() })
 }
 
 /// What is wrong when `a` isn't there. `iceberg_snapshots('t')` reads `t.iceberg_snapshots`.
@@ -305,6 +388,34 @@ pub fn Lake.list_mount(l: Lake, k: u64, path: Vec<str>, space: Vec<str>, tables:
     if tables && path.len() == 0 { front.append_cloned(at) }
     let c: scan.Contents = l.contents(k, [at], pool)?[0].clone()
     [joined_path(front, n) for n in if tables { c.tables } else { c.schemas }]
+}
+
+/// The views right in `space`, which is in place `k` as `path`, each named as `space` is.
+pub fn Lake.list_mount_views(l: Lake, k: u64, path: Vec<str>, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let at: Vec<str> = if path.len() == 0 { if space.len() > 0 { l.mounts[k].space.clone() } else { l.here() } } else { path.clone() }
+    let front: Vec<str> = if path.len() == 0 { [l.mounts[k].name.clone()] } else { space.clone() }
+    if path.len() == 0 { front.append_cloned(at) }
+    let c: scan.Contents = l.contents(k, [at], pool)?[0].clone()
+    [joined_path(front, n) for n in c.views]
+}
+
+/// Resolves mounted views among `names` for catalog introspection (`duckdb_views()`, `information_schema`, `COPY FROM DATABASE`).
+priv fn find_mounted_views(names: Vec<Vec<str>>, lake: Lake, pool: objstore.Pool) -> Vec<Option<scan.SourceView>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let out: Vec<Option<scan.SourceView>> = [.None for _ in names]
+    if lake.mounts.len() == 0 { return out }
+    let asks: Vec<Wanted> = []
+    let idx: Vec<u64> = []
+    for i in 0..names.len() {
+        if lake.mounted(names[i]) is .Some((k, inner)) {
+            asks.push(Wanted { path: names[i].clone(), name: names[i].clone(), of: k, inner: move inner })
+            idx.push(i)
+        }
+    }
+    if asks.len() == 0 { return out }
+    let paths: Vec<Vec<str>> = [lake.path_of(a, pool)? for a in asks]
+    let found: Vec<Option<scan.SourceView>> = find_wanted_views(asks, paths, lake, pool)?
+    for j in 0..idx.len() { out[idx[j]] = found[j].clone() }
+    out
 }
 
 /// What kind of tables the catalog called `name` has.

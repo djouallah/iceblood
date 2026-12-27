@@ -71,6 +71,14 @@ priv fn browse_in(kind: SourceKind, at: scan.SourceCall, schemas: Vec<Vec<str>>,
     }
 }
 
+/// Views at `paths` in an attached place, or `.None` for names that aren't views.
+priv fn views_in(kind: SourceKind, at: scan.SourceCall, paths: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<Option<scan.SourceView>> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    match kind {
+        .Listing => [.None for _ in paths],
+        .DuckLake => ducklake.find_views(at, paths, pool)?,
+    }
+}
+
 // ---- What is the same for every source ----
 
 /// A call of a source's table function.
