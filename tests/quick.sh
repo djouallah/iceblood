@@ -250,6 +250,7 @@ scan-random/no_nulls.py 1 150
 scan-random/proven_texts.py 1 150
 scan-random/plainly.py 1 150
 scan-random/few_groups.py 7 25
+scan-random/dictionaries.py 1 60
 scan-random/text_lists.py 1 150
 history/past.py
 history/metadata.py
