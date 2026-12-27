@@ -14,16 +14,20 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 [Getting started](https://github.com/nicosuave/iceblood/blob/main/docs/getting-started.md) · [Documentation](https://iceblood.org)
 
-**Upgrade from 0.2.0 if you load many CSV, JSON or Avro files at once.** 0.2.0 can run out of memory where 0.1.5 did not.
+Loads of many CSV files into tables are several times faster than in 0.2.1.
+
+## Faster
+
+- **`CREATE TABLE AS` and `INSERT .. SELECT` from CSV files with conditions on text columns** test `=`, `IN`, ranges and prefixes on the bytes of a value, and don't build the other values of rows that fail. Rows behind a late file are encoded by all workers while it is still read. With `auto_detect = false`, files are opened together, with one small read each.
+- **`MERGE` from many CSV or JSON files** streams them through the join instead of holding them in memory, if the target is smaller.
 
 ## Fixed
 
-- **Memory**: `CREATE TABLE AS` and `INSERT .. SELECT` from many CSV, JSON or Avro files held nearly all rows until the query ended, a regression in 0.2.0. 100 CSV files, 8 GB in total, now peak at 3.2 GB instead of 8.2 GB, and load in 45 s instead of 61 s, on 4 cores. The rows that wait behind one slow or very large first file have a limit too.
-- **Memory between statements**: the shell, the Python and Node packages and dbt return freed memory to the system once no statement follows.
-- **`COPY` to CSV and JSON** keeps the order of its source, as `COPY` to Parquet does. Earlier versions could mix the rows. Keeping the order makes these copies somewhat slower, most of all with little memory.
-- **Quantiles of `FLOAT`**: `median`, `quantile_cont`, `mad` and `approx_quantile` returned values that no `FLOAT` is, so values that print alike stayed apart in `DISTINCT`, `GROUP BY` and joins.
-- **`product(x ORDER BY y)`** keeps its order for integers too, which decides between 0 and `NaN` when a product overflows.
-- **Quoted numbers in `IN` lists** with a text column and a number, such as `'1.5' IN (y, 10)`, are read as the type of the number, as in DuckDB.
-- **REST catalogs**: when a catalog refuses a commit, the error carries the catalog's reason instead of blaming another writer. `CREATE OR REPLACE TABLE` no longer sends a redundant removal of the branch `main`, which some catalogs may refuse.
+- **`COPY` of a `UNION ALL`** to CSV and JSON could write the rows of a later branch before those of an earlier one.
+- **`read_csv` with `columns`** took a header with an empty name for a row of data.
 
-Everything else is as in [0.2.0](https://github.com/nicosuave/iceblood/releases/tag/v0.2.0), whose notes list what is new since 0.1.5.
+## Changed
+
+- With `auto_detect = false`, `read_csv` reports a faulty row when the scan reaches it, no longer before the query starts, as in DuckDB. A query that doesn't reach the row succeeds.
+
+Everything else is as in [0.2.1](https://github.com/nicosuave/iceblood/releases/tag/v0.2.1). The notes of [0.2.0](https://github.com/nicosuave/iceblood/releases/tag/v0.2.0) list what is new since 0.1.5.
