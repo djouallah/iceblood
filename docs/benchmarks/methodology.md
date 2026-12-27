@@ -13,8 +13,9 @@ How the published numbers were measured, by setup. Each report names its build, 
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | c9bea8d4 | TPC-H SF100 |
-| | 6bc7bb15 | ClickBench, TPC-H SF10 (local), ZeroDuck |
+| iceblood | c9bea8d4 | TPC-H SF100, warm |
+| | 0ea162d1 | TPC-H SF100 and ClickBench, first runs |
+| | 6bc7bb15 | ClickBench, warm, TPC-H SF10 (local), ZeroDuck |
 | | 0.1.2 (051bf2c6), a public release | TPC-H SF10 (R2), TPC-DS SF10 |
 | | d0fc1b74, and 2bb1fd09 for the laptop's first runs | Quixote on local Parquet |
 | | 5660047 | [WebAssembly](../webassembly.md#performance) |
@@ -28,7 +29,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | DataFusion | 56.0.0, Python package | TPC-H SF100, ClickBench, TPC-H SF10, TPC-DS SF10 |
 | blood_sql | 0.1.0 at [adf9c346](https://github.com/pauldix/blood_sql) | TPC-H SF100, TPC-H SF10 (local), ClickBench |
 | Pivot | [0.1.1](https://github.com/pivotlake/pivot) (9262fd69), built from source for macOS, which its authors have no release for | ClickBench, TPC-H SF10 (local) |
-| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | ClickBench, TPC-H SF10 (local) |
+| Lakeserve | [0.2.1](https://github.com/contrastdata/lakeserve), its macOS release | ClickBench, TPC-H SF10 (local), TPC-H SF100 first runs |
 | ZeroDuck | [5f97ac9](https://github.com/kamikaz1k/zeroduck), which has no releases | ZeroDuck |
 
 iceblood's versions are releases or commits of this repository.
@@ -48,7 +49,7 @@ iceblood's versions are releases or commits of this repository.
 - **Tuning**: iceblood was developed against an S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
 - **Output**: on local files, iceblood prints CSV from a native process, while Quixote, Polars and DuckDB build Arrow tables in Python.
 - **A process per query**: in the laptop reports, `clickhouse-local` and blood_sql start a new process for each query, the others run all queries in one.
-- **Warm only**: the laptop reports have no first runs. In an earlier build iceblood was slower than Quixote on them: see [Quixote on local Parquet](quixote.md).
+- **No first runs at SF10**: the laptop reports have them for TPC-H SF100 and ClickBench. At SF10, in an earlier build, iceblood was slower than Quixote on them: see [Quixote on local Parquet](quixote.md).
 
 ## What favors the other engines
 
@@ -68,11 +69,12 @@ iceblood's versions are releases or commits of this repository.
 | TPC-H SF100 | 600 million lineitem rows; 24.3 GB of Parquet, one file per table, written by DuckDB 2.0.1: Zstandard, 65,536 rows per row group, no page index |
 | TPC-H SF10 | 60 million lineitem rows, from the same generator |
 | ClickBench | 99,997,497 rows; ClickHouse's official 100-file Parquet set, converted once by the suite with PyArrow 26.0.0 (text as UTF-8, real dates and timestamps): 10.9 GB, Zstandard, 250,000 rows per row group, no page index |
-| Runs | Per round, each query once untimed and three times timed. Reported: the median of the nine timed runs |
-| Processes | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
+| Runs, warm | Per round, each query once untimed and three times timed. Reported: the median of the nine timed runs |
+| First runs | Per round, each query three times, each time in a new process or on a new server. The clock starts once the engine has started, and includes registering the tables. Files are in the page cache. Reported: the median of the nine |
+| Processes, warm | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
 | Rounds | 3. The engine order of round 1 is reversed in round 2 and rotated by three places in round 3 |
 | Cooldown | Before every engine: at least 60 seconds without load, then until the GPU sensor reads 45 °C or less. In an earlier series, engines that started on a warm laptop were about 20% slower |
-| Caches | Warm runs only. Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
+| Caches | Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
 | Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite. Pivot and Lakeserve are servers on the same machine, asked over PostgreSQL's protocol and Spark Connect: the client's time up to the complete result |
 | Results | Every query of every engine is checked in every round against DuckDB 2.0.1 on the same files. All were correct. Lakeserve's Q28 of ClickBench is checked against DuckDB's answer under Java's rule for patterns, where a dot matches no carriage return: 5 of 100 million rows fall into other groups |
 | Peak memory | The highest physical footprint of the engine's process over the session |
@@ -110,6 +112,8 @@ uv run --no-sync python benchmarks/tpch/suite.py --condition warm-session --data
 uv run --no-sync python benchmarks/clickbench/suite.py --condition warm-session --data-dir build/clickbench-data/partitioned \
   --out-dir OUT --engines ENGINE --threads 18 --runs 3 --lock LOCKFILE
 ```
+
+First runs have `--condition first-run`.
 
 `ENGINE` is `iceblood`, `iceblood-no-data-cache`, `quixote` (hand-written plans), `quixote-sql-open`, `polars`, `duckdb`, `duckdb-metadata-cache`, `blood-sql`, `clickhouse-local`, `pivot`, `pivot-no-data-cache`, `lakeserve`, `lakeserve-no-data-cache` or `lakeserve-join-reuse`. The runner starts iceblood as:
 
