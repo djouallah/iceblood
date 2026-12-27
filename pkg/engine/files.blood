@@ -162,7 +162,7 @@ priv fn open_files(names: Names, view: Vec<str>, text: str, known: Vec<exec.Ex>,
         let given: Vec<sql.Expr> = with_built_paths(name, args, text, known, mut lake, pool)?
         if looks_into_files(name) && lake.found_before(name, given, named, at, view, mut out) { continue }
         let before: u64 = out.len()
-        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped, bytes: lake.reads_bytes() }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
+        open_call(name, given, named, at, view, RowsAsked { number: names.numbered, group: names.grouped }, known, seen, lake.mentioned, pool, mut sets, mut out, lake.lockdown) catch { e => fail located(text, e) }
         if lake.twice && looks_into_files(name) { lake.found_once.push(ReaderFound { view: view.clone(), name: name.clone(), args: given.clone(), named: named.clone(), at: at, tables: [t.clone() for t in out[before..]] }) }
     }
     lake.note_rejects(mut out)?
