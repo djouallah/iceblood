@@ -15,6 +15,23 @@ python3 compare.py ./iceblood --rounds 10 --postgres 'host=127.0.0.1 port=5432 u
 `encrypted.py ICEBLOOD SEED N` asks N random queries of larger tables in encrypted files: several row groups and many pages per column chunk,
 every codec, both page versions, delete files, partitions and a column added later.
 
+`writes.py ICEBLOOD SEED STEPS` changes tables at random with iceblood and compares what both engines then read with the same changes of
+tables in DuckDB's memory: rows, filters and older snapshots. With `--mixed` DuckDB makes half of the changes, with `--duckdb` all. 30 steps
+take about 20 seconds. `--postgres` and `--mysql` take a server on which it may create a schema or a database (`lake_writes_..`). DuckDB's extension can't read
+catalogs in MySQL, so there iceblood's own answers are compared.
+
+```sh
+python3 writes.py ./iceblood 1 30 --mixed
+python3 writes.py ./iceblood 1 30 --postgres 'host=127.0.0.1 port=5432 user=postgres dbname=lake'
+```
+
+`writers.py ICEBLOOD SEED SECONDS` has six processes change one catalog at once and counts what has to be there, with `--duckdb` beside two of
+DuckDB's. It takes the same servers.
+
+```sh
+python3 writers.py ./iceblood 1 20 --mysql 'host=127.0.0.1 port=3306 user=root password=..'
+```
+
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.
 

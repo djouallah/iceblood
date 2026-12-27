@@ -91,6 +91,8 @@ pub struct WriteTarget {
     pub encrypted: bool,
     pub version: str,
     pub fields: Vec<tabular.Field>,
+    /// What columns get in rows that don't say, by their ids.
+    pub defaults: Vec<(i32, NewDefault)> = [],
     pub part_id: Option<i64>,
     pub part_spec: tabular.PartSpec,
     pub part_keys: Vec<i64>,
@@ -114,11 +116,11 @@ pub struct DmlCommit {
 
 /// One schema/metadata evolution action for `ALTER TABLE`.
 pub enum AlterOp {
-    AddColumn { field: tabular.Field, default_val: Option<str> }
+    AddColumn { field: tabular.Field, default_val: Option<NewDefault> }
     DropColumn { name: str, if_exists: bool }
     RenameColumn { from: str, to: str }
     SetType { name: str, typ: tabular.Field }
-    SetDefault { name: str, value: str }
+    SetDefault { name: str, value: NewDefault }
     DropDefault { name: str }
     SetNotNull { name: str, not_null: bool }
     RenameTable { to: str }
@@ -147,12 +149,12 @@ pub fn random_nonce_prefix() -> [u8; 4] needs { objstore.Host } fails { scan.Sca
     [b[0], b[1], b[2], b[3]]
 }
 
-/// Formats Iceberg/Parquet bound bytes (`pqwrite.Total.lo` / `.hi`) into DuckLake's string statistic format.
+/// A bound as Parquet stores values (`pqwrite.Total.lo` / `.hi`) in the text that DuckLake keeps of it, or nothing if it has none.
 pub fn ducklake_stat_str(typ: tabular.Type, raw: [u8]) -> Option<str> {
     match typ {
         .Bool => {
             if raw.len() < 1 { return .None }
-            .Some(if raw[0] != 0 { "true" } else { "false" })
+            .Some(if raw[0] != 0 { "1" } else { "0" })
         }
         .Int => {
             if raw.len() != 4 { return .None }
@@ -210,21 +212,21 @@ pub fn ducklake_stat_str(typ: tabular.Type, raw: [u8]) -> Option<str> {
         }
         .Decimal { precision, scale } => {
             if raw.len() == 0 || raw.len() > 16 { return .None }
-            let neg: bool = (raw[0] & 0x80) != 0
-            let hi: u64 = if neg { std.u64.MAX } else { 0 }
-            let lo: u64 = if neg { std.u64.MAX } else { 0 }
-            for b in raw {
-                hi = (hi << 8) | (lo >> 56)
-                lo = (lo << 8) | b.to_u64()
-            }
-            let w = exec.Wide { lo: lo, hi: hi.to_i64() }
+            // Up to 18 digits are an INT32 or INT64, lowest byte first, and more a FIXED_LEN_BYTE_ARRAY, highest first.
+            let w: exec.Wide = if precision > 18 { exec.Wide.from_bytes(raw) } else if raw.len() == 4 { exec.Wide.of(std.bytes.load_i32_le(raw, 0).to_i64()) } else if raw.len() == 8 { exec.Wide.of(std.bytes.load_i64_le(raw, 0)) } else { return .None }
             .Some(exec.show_wide(.Decimal { precision: precision, scale: scale }, w))
         }
-        .Text | .Json => .Some(std.text.from_utf8_lossy(raw)),
-        .Binary => .Some(exec.show_bytes(.Blob, raw)),
+        // PostgreSQL can't store a text with a zero byte.
+        .Text | .Json => if has_zero(raw) { .None } else { .Some(std.text.from_utf8_lossy(raw)) },
+        .Binary => .Some(std.text.upper(std.text.to_hex(raw.to_vec()))),
         .Uuid => if raw.len() == 16 { .Some(exec.show_bytes(.Uuid, raw)) } else { .None },
         _ => .None,
     }
+}
+
+priv fn has_zero(b: [u8]) -> bool {
+    for x in b { if x == 0 { return true } }
+    false
 }
 
 // ---- SQL value representation & backend transaction ----
@@ -831,6 +833,8 @@ priv fn ducklake_leaf_type(typ: tabular.Type, label: str) -> str fails { Bad } {
         "hugeint" | "int128" => return "int128"
         "uhugeint" | "uint128" => return "uint128"
         "json" => return "json"
+        "timetz" | "time with time zone" => return "timetz"
+        "timestamp_s" | "timestamp_ms" => return low_lbl
         _ => {}
     }
     match typ {
@@ -867,13 +871,13 @@ priv struct FlatCol {
     priv column_name: str,
     priv column_type: str,
     priv initial_default: Option<str>,
-    priv default_value: Option<str>,
+    priv default_value: Option<NewDefault>,
     priv nulls_allowed: bool,
     priv parent_column: Option<i32>,
 }
 
 /// Flattens a `tabular.Field` (including nested `Struct`, `List`, `Map` parts) into `ducklake_column` rows.
-priv fn flatten_field(f: tabular.Field, mut next_id: i32, order: i64, default_val: Option<str>, initial_def: Option<str>, mut out: Vec<FlatCol>) fails { Bad } {
+priv fn flatten_field(f: tabular.Field, mut next_id: i32, order: i64, default_val: Option<NewDefault>, initial_def: Option<str>, mut out: Vec<FlatCol>) fails { Bad } {
     if f.nested.len() == 0 {
         let cid: i32 = next_id
         next_id += 1
@@ -889,17 +893,18 @@ priv fn flatten_field(f: tabular.Field, mut next_id: i32, order: i64, default_va
         })
         return
     }
-    let _ = flatten_part(f.nested, 0, f.name, !f.required, order, .None, default_val, initial_def, mut next_id, mut out)?
+    let _ = flatten_part(f.nested, f.declared, 0, f.name, !f.required, order, .None, default_val, initial_def, mut next_id, mut out)?
 }
 
 priv fn flatten_part(
     parts: [tabular.Part],
+    declared: Vec<str>,
     at: u64,
     name: str,
     nullable: bool,
     order: i64,
     parent: Option<i32>,
-    default_val: Option<str>,
+    default_val: Option<NewDefault>,
     initial_def: Option<str>,
     mut next_id: i32,
     mut out: Vec<FlatCol>,
@@ -911,7 +916,7 @@ priv fn flatten_part(
         .Value => {
             out.push(FlatCol {
                 column_id: cid, column_order: order, column_name: name.clone(),
-                column_type: ducklake_leaf_type(p.typ, "")?,
+                column_type: ducklake_leaf_type(p.typ, if at < declared.len() { declared[at] } else { "" })?,
                 initial_default: initial_def.clone(), default_value: default_val.clone(),
                 nulls_allowed: nullable, parent_column: parent,
             })
@@ -924,7 +929,7 @@ priv fn flatten_part(
                 nulls_allowed: nullable, parent_column: parent,
             })
             let elem_name: str = if parts[at + 1].name.len() > 0 { parts[at + 1].name.clone() } else { "element" }
-            flatten_part(parts, at + 1, elem_name, true, 1, .Some(cid), .None, .None, mut next_id, mut out)?
+            flatten_part(parts, declared, at + 1, elem_name, true, 1, .Some(cid), .None, .None, mut next_id, mut out)?
         }
         .Map => {
             out.push(FlatCol {
@@ -933,9 +938,9 @@ priv fn flatten_part(
                 nulls_allowed: nullable, parent_column: parent,
             })
             let k_name: str = if parts[at + 1].name.len() > 0 { parts[at + 1].name.clone() } else { "key" }
-            let after_k: u64 = flatten_part(parts, at + 1, k_name, false, 1, .Some(cid), .None, .None, mut next_id, mut out)?
+            let after_k: u64 = flatten_part(parts, declared, at + 1, k_name, false, 1, .Some(cid), .None, .None, mut next_id, mut out)?
             let v_name: str = if parts[after_k].name.len() > 0 { parts[after_k].name.clone() } else { "value" }
-            flatten_part(parts, after_k, v_name, true, 2, .Some(cid), .None, .None, mut next_id, mut out)?
+            flatten_part(parts, declared, after_k, v_name, true, 2, .Some(cid), .None, .None, mut next_id, mut out)?
         }
         .Struct => {
             out.push(FlatCol {
@@ -948,7 +953,7 @@ priv fn flatten_part(
             let ord: i64 = 1
             while cur < end {
                 let fnm: str = parts[cur].name.clone()
-                cur = flatten_part(parts, cur, fnm, true, ord, .Some(cid), .None, .None, mut next_id, mut out)?
+                cur = flatten_part(parts, declared, cur, fnm, true, ord, .Some(cid), .None, .None, mut next_id, mut out)?
                 ord += 1
             }
             cur
@@ -970,14 +975,15 @@ priv fn tx_insert_column(mut tx: WriteTx, table_id: i64, snap_id: i64, c: FlatCo
         .Text(c.column_name.clone()),
         .Text(c.column_type.clone()),
         if c.initial_default is .Some(d) { .Text(d.clone()) } else { .Null },
-        if c.default_value is .Some(d) { .Text(d.clone()) } else { .Text("NULL") },
+        if c.default_value is .Some(d) { .Text(d.text.clone()) } else { .Text("NULL") },
         .Bool(c.nulls_allowed),
         if c.parent_column is .Some(p) { .Int(p.to_i64()) } else { .Null },
     ]
+    if c.default_value is .Some(d) && d.sql && !tx.has_col_v11 { fail unsupported("a default that isn't a constant in a DuckLake 1.0 catalog") }
     if tx.has_col_v11 {
         cols.push("default_value_type")
         cols.push("default_value_dialect")
-        vals.push(.Text("literal"))
+        vals.push(.Text(if c.default_value is .Some(d) && d.sql { "expression" } else { "literal" }))
         vals.push(.Text("duckdb"))
     }
     tx_insert(mut tx, "ducklake_column", cols, vals, pool)?
@@ -1044,7 +1050,12 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
     let norm_dir: str = if dir.len() > 0 && !dir.ends_with("/") { "$dir/" } else { dir }
     let all_cols: Vec<(Life, DlColumn)> = columns_in(tx_read_all(mut tx, "ducklake_column", [("table_id", .Int(tbl.id))], pool)?)?
     let live_cols: Vec<DlColumn> = columns_at(all_cols, snap.snap_id)
-    let (fields, _) = build_table_fields(live_cols)?
+    let (plain, declared) = build_table_fields(live_cols)?
+    let shaped: tabular.Table = scan.source_table(norm_dir, plain, [], [])
+    shaped.declare(declared)
+    let fields: Vec<tabular.Field> = shaped.fields.clone()
+    let defaults: Vec<(i32, NewDefault)> = []
+    for c in live_cols { if c.default_value is .Some(d) { defaults.push((c.column_id, d.clone())) } }
     // Active partition spec, if any.
     let pinfo: Rows = tx_read_all(mut tx, "ducklake_partition_info", [("table_id", .Int(tbl.id)), ("end_snapshot", .Null)], pool)?
     let active_pid: Option<i64> = if pinfo.rows.len() > 0 {
@@ -1120,7 +1131,7 @@ priv fn tx_load_write_target(mut tx: WriteTx, path: Vec<str>, pool: objstore.Poo
     WriteTarget {
         table_id: tbl.id, table_uuid: tbl.uuid.clone(), schema_id: sc.id,
         dir: move norm_dir, encrypted: tx.encrypted, version: tx.version.clone(),
-        fields: move fields, part_id: active_pid, part_spec: move part_spec, part_keys: move part_keys,
+        fields: move fields, defaults: move defaults, part_id: active_pid, part_spec: move part_spec, part_keys: move part_keys,
         data_files: move data_files, inlined: move inlined,
     }
 }
@@ -1205,7 +1216,7 @@ pub fn create_table(
     at: scan.SourceCall,
     path: Vec<str>,
     fields: Vec<tabular.Field>,
-    defaults: Vec<Option<str>>,
+    defaults: Vec<Option<NewDefault>>,
     mode: CreateMode,
     initial_files: Vec<NewDataFile>,
     written: Vec<str>,
@@ -1238,7 +1249,7 @@ priv fn tx_create_table(
     mut tx: WriteTx,
     path: Vec<str>,
     fields: Vec<tabular.Field>,
-    defaults: Vec<Option<str>>,
+    defaults: Vec<Option<NewDefault>>,
     replace: bool,
     if_not_exists: bool,
     initial_files: Vec<NewDataFile>,
@@ -1258,10 +1269,11 @@ priv fn tx_create_table(
     let flat: Vec<FlatCol> = []
     let next_cid: i32 = 1
     for i in 0..fields.len() {
-        let dv: Option<str> = if i < defaults.len() { defaults[i].clone() } else { .None }
+        let dv: Option<NewDefault> = if i < defaults.len() { defaults[i].clone() } else { .None }
         flatten_field(fields[i], mut next_cid, (i + 1).to_i64(), dv, .None, mut flat)?
     }
-    let change: str = "created_table:${quote_change_ident(sc.name)}.${quote_change_ident(tname)}"
+    let made: str = "created_table:${quote_change_ident(sc.name)}.${quote_change_ident(tname)}"
+    let change: str = if existing is .Some(old) { "dropped_table:${old.id},$made" } else { made }
     let (snap_id, sv, tid, first_fid) = tx_advance_snap(mut tx, true, 1, initial_files.len().to_i64(), change, pool)?
     if existing is .Some(old) {
         tx_expire(mut tx, "ducklake_table", "end_snapshot", snap_id, [("table_id", .Int(old.id))], .None, pool)?
@@ -1281,6 +1293,7 @@ priv fn tx_create_table(
     if initial_files.len() > 0 {
         let _ = tx_register_new_files(mut tx, tid, snap_id, first_fid, 0, initial_files, pool)?
         tx_recompute_table_stats(mut tx, tid, pool)?
+        tx_merge_column_stats(mut tx, tid, initial_files, false, pool)?
     }
     (true, tid)
 }
@@ -1352,8 +1365,10 @@ priv fn tx_alter_table(mut tx: WriteTx, path: Vec<str>, ops: Vec<AlterOp>, pool:
                 }
                 let flat: Vec<FlatCol> = []
                 let next_id: i32 = max_cid + 1
-                flatten_field(field, mut next_id, max_ord + 1, default_val, default_val, mut flat)?
+                if default_val is .Some(d) && d.sql { fail unsupported("adding a column to a DuckLake table with a default that isn't a constant. Add it without one and set the default then") }
+                flatten_field(field, mut next_id, max_ord + 1, default_val, if default_val is .Some(d) { .Some(d.text.clone()) } else { .None }, mut flat)?
                 for c in flat { tx_insert_column(mut tx, tbl.id, snap_id, c, pool)? }
+                tx_note_added_columns(mut tx, tbl.id, flat, pool)?
             }
             .DropColumn { name, if_exists } => {
                 let target: Option<DlColumn> = for c in live {
@@ -1375,7 +1390,7 @@ priv fn tx_alter_table(mut tx: WriteTx, path: Vec<str>, ops: Vec<AlterOp>, pool:
                 tx_insert_column(mut tx, tbl.id, snap_id, FlatCol {
                     column_id: col.column_id, column_order: col.column_order, column_name: to.clone(),
                     column_type: col.column_type.clone(), initial_default: col.initial_default.clone(),
-                    default_value: col.initial_default.clone(), nulls_allowed: col.nulls_allowed, parent_column: col.parent_column,
+                    default_value: col.default_value.clone(), nulls_allowed: col.nulls_allowed, parent_column: col.parent_column,
                 }, pool)?
             }
             .SetType { name, typ } => {
@@ -1385,7 +1400,7 @@ priv fn tx_alter_table(mut tx: WriteTx, path: Vec<str>, ops: Vec<AlterOp>, pool:
                 tx_insert_column(mut tx, tbl.id, snap_id, FlatCol {
                     column_id: col.column_id, column_order: col.column_order, column_name: col.column_name.clone(),
                     column_type: move new_type, initial_default: col.initial_default.clone(),
-                    default_value: col.initial_default.clone(), nulls_allowed: col.nulls_allowed, parent_column: col.parent_column,
+                    default_value: col.default_value.clone(), nulls_allowed: col.nulls_allowed, parent_column: col.parent_column,
                 }, pool)?
             }
             .SetDefault { name, value } => {
@@ -1412,7 +1427,7 @@ priv fn tx_alter_table(mut tx: WriteTx, path: Vec<str>, ops: Vec<AlterOp>, pool:
                 tx_insert_column(mut tx, tbl.id, snap_id, FlatCol {
                     column_id: col.column_id, column_order: col.column_order, column_name: col.column_name.clone(),
                     column_type: col.column_type.clone(), initial_default: col.initial_default.clone(),
-                    default_value: col.initial_default.clone(), nulls_allowed: !not_null, parent_column: col.parent_column,
+                    default_value: col.default_value.clone(), nulls_allowed: !not_null, parent_column: col.parent_column,
                 }, pool)?
             }
             .RenameTable { to } => {
@@ -1754,8 +1769,8 @@ priv fn tx_commit_dml(mut tx: WriteTx, c: DmlCommit, pool: objstore.Pool) needs 
         tx_insert(mut tx, "ducklake_delete_file", dcols, dvals, pool)?
         fid += 1
     }
-    // Update ducklake_table_stats and ducklake_table_column_stats from live files.
     tx_recompute_table_stats(mut tx, c.table_id, pool)?
+    tx_merge_column_stats(mut tx, c.table_id, c.new_files, next_row_id > 0, pool)?
 }
 
 priv fn tx_register_new_files(
@@ -1845,6 +1860,129 @@ priv fn tx_recompute_table_stats(mut tx: WriteTx, table_id: i64, pool: objstore.
         ["table_id", "record_count", "next_row_id", "file_size_bytes"],
         [.Int(table_id), .Int(total_rows), .Int(max_next), .Int(total_bytes)],
         pool)?
+}
+
+/// What `ducklake_table_column_stats` says of a column: bounds that hold for all of its rows. DuckDB answers from them, so they may be
+/// too wide or missing, but never too narrow.
+priv struct ColumnStats {
+    priv nulls: Option<bool>,
+    priv nans: Option<bool>,
+    priv lo: Option<str>,
+    priv hi: Option<str>,
+}
+
+priv fn stats_in(r: Rows) -> Map<i64, ColumnStats> fails { Bad } {
+    let out: Map<i64, ColumnStats> = Map.new()
+    let (id, nulls, nans, lo, hi): (Col, Col, Col, Col, Col) = (column(r, "column_id")?, column(r, "contains_null")?, column(r, "contains_nan")?, column(r, "min_value")?, column(r, "max_value")?)
+    for row in r.rows {
+        out.insert(number_of(r, row, id)?, ColumnStats { nulls: flag_of(r, row, nulls)?, nans: flag_of(r, row, nans)?, lo: text_of(r, row, lo)?, hi: text_of(r, row, hi)? })
+    }
+    out
+}
+
+/// Puts what `files` have into the statistics of the table's columns. Without `had_rows` they are all that it ever had.
+priv fn tx_merge_column_stats(mut tx: WriteTx, table_id: i64, files: Vec<NewDataFile>, had_rows: bool, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
+    if files.len() == 0 { return }
+    let old: Map<i64, ColumnStats> = stats_in(tx_read_all(mut tx, "ducklake_table_column_stats", [("table_id", .Int(table_id))], pool)?)?
+    let columns: Vec<(Life, DlColumn)> = columns_in(tx_read_all(mut tx, "ducklake_column", [("table_id", .Int(table_id))], pool)?)?
+    for (life, c) in columns {
+        if life.end is .Some(_) || ducklake_primitive_type(c.column_type) is .None { continue }
+        let id: i64 = c.column_id.to_i64()
+        let typ: Option<tabular.Type> = stats_type(c.column_type)
+        // Nothing is known of rows from before that nobody noted.
+        let was: Option<ColumnStats> = if old.lookup(id) is .Some(s) { .Some(s) } else if had_rows { .Some(ColumnStats { nulls: .None, nans: .None, lo: .None, hi: .None }) } else { .None }
+        let now: Option<ColumnStats> = was.clone()
+        for f in files {
+            let of: Option<ColumnStats> = for s in f.col_stats {
+                if s.column_id == c.column_id {
+                    // All null, it says nothing about the bounds.
+                    let bare: bool = s.value_count == 0 && now is .Some(_)
+                    let (lo, hi): (Option<str>, Option<str>) = if bare && now is .Some(n) { (n.lo.clone(), n.hi.clone()) } else { (s.min_value.clone(), s.max_value.clone()) }
+                    break .Some(ColumnStats { nulls: .Some(s.null_count > 0), nans: s.contains_nan, lo: move lo, hi: move hi })
+                }
+            } else { .None }
+            let more: ColumnStats = of ?? ColumnStats { nulls: .None, nans: .None, lo: .None, hi: .None }
+            now = .Some(if now is .Some(n) { joined_stats(n, more, typ) } else { more })
+        }
+        let .Some(n) = now else { continue }
+        if old.lookup(id) is .Some(s) {
+            if s.nulls == n.nulls && s.nans == n.nans && s.lo == n.lo && s.hi == n.hi { continue }
+            tx_delete_rows(mut tx, "ducklake_table_column_stats", [("table_id", .Int(table_id)), ("column_id", .Int(id))], pool)?
+        }
+        tx_insert_stats(mut tx, table_id, id, n, pool)?
+    }
+}
+
+/// Notes what the rows that a table has read in columns that were just added.
+priv fn tx_note_added_columns(mut tx: WriteTx, table_id: i64, added: Vec<FlatCol>, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
+    let r: Rows = tx_read_all(mut tx, "ducklake_table_stats", [("table_id", .Int(table_id))], pool)?
+    if r.rows.len() == 0 || (int_of(r, r.rows[0], column(r, "next_row_id")?)? ?? 0) == 0 { return }
+    for c in added {
+        if ducklake_primitive_type(c.column_type) is .None { continue }
+        let real: bool = stats_type(c.column_type) is .Some(.Float | .Double)
+        let nan: bool = real && c.initial_default is .Some(d) && std.text.lower(d) is "nan" | "-nan"
+        let bound: Option<str> = if nan || stats_type(c.column_type) is .None { .None } else { c.initial_default.clone() }
+        tx_insert_stats(mut tx, table_id, c.column_id.to_i64(), ColumnStats { nulls: .Some(c.initial_default is .None), nans: if real { .Some(nan) } else { .None }, lo: bound.clone(), hi: bound }, pool)?
+    }
+}
+
+priv fn tx_insert_stats(mut tx: WriteTx, table_id: i64, column_id: i64, s: ColumnStats, pool: objstore.Pool) needs { objstore.Host } fails { Bad } {
+    let cols: Vec<str> = ["table_id", "column_id", "contains_null", "contains_nan", "min_value", "max_value", "extra_stats"]
+    let vals: Vec<SqlVal> = [.Int(table_id), .Int(column_id), sql_flag(s.nulls), sql_flag(s.nans), sql_text(s.lo), sql_text(s.hi), .Null]
+    if tx.has_stats_exact {
+        cols.push("min_is_exact")
+        cols.push("max_is_exact")
+        vals.push(if s.lo is .Some(_) { .Bool(true) } else { .Null })
+        vals.push(if s.hi is .Some(_) { .Bool(true) } else { .Null })
+    }
+    tx_insert(mut tx, "ducklake_table_column_stats", cols, vals, pool)?
+}
+
+priv fn sql_flag(b: Option<bool>) -> SqlVal { if b is .Some(x) { .Bool(x) } else { .Null } }
+
+priv fn sql_text(s: Option<str>) -> SqlVal { if s is .Some(x) { .Text(x.clone()) } else { .Null } }
+
+/// The type by which the texts of bounds of a column of type `name` compare, if they do.
+priv fn stats_type(name: str) -> Option<tabular.Type> {
+    if std.text.lower(name) is "int128" | "hugeint" | "uint128" | "uhugeint" | "interval" | "variant" | "null" { return .None }
+    let .Ok((fields, _)) = (try build_table_fields([DlColumn { column_id: 1, column_order: 1, column_name: "x", column_type: name.clone() }])) else { return .None }
+    if fields.len() != 1 || fields[0].typ is .Geometry | .Variant | .Other | .Unknown { .None } else { .Some(fields[0].typ) }
+}
+
+/// `a` and `b` together. A bound that one of them lacks isn't known.
+priv fn joined_stats(a: ColumnStats, b: ColumnStats, typ: Option<tabular.Type>) -> ColumnStats {
+    ColumnStats { nulls: either(a.nulls, b.nulls), nans: either(a.nans, b.nans), lo: outer(a.lo, b.lo, typ, .Less), hi: outer(a.hi, b.hi, typ, .Greater) }
+}
+
+priv fn either(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == .Some(true) || b == .Some(true) { return .Some(true) }
+    if a is .None || b is .None { .None } else { .Some(false) }
+}
+
+priv fn outer(a: Option<str>, b: Option<str>, typ: Option<tabular.Type>, side: std.Ordering) -> Option<str> {
+    let (.Some(x), .Some(y), .Some(t)) = (a.clone(), b.clone(), typ) else { return .None }
+    let o: std.Ordering = stats_order(x, y, t)?
+    .Some(if o == side || o == .Equal { x } else { y })
+}
+
+/// How two bounds of type `typ` compare, or nothing if one can't be read.
+priv fn stats_order(a: str, b: str, typ: tabular.Type) -> Option<std.Ordering> {
+    if typ is .Text | .Json | .Binary | .Uuid { return .Some(std.bytes.of_str(a).cmp(std.bytes.of_str(b))) }
+    match (parse_ducklake_datum(a, typ)?, parse_ducklake_datum(b, typ)?) {
+        (.Raw(x), .Raw(y)) if typ is .Float | .Double => {
+            let (p, q): (f64, f64) = (std.f64.from_bits(std.bytes.load_u64_le(x, 0)), std.f64.from_bits(std.bytes.load_u64_le(y, 0)))
+            .Some(if p < q { .Less } else if p > q { .Greater } else { .Equal })
+        }
+        (x, y) => .Some(wide_in(x)?.cmp(wide_in(y)?)),
+    }
+}
+
+priv fn wide_in(d: tabular.Datum) -> Option<exec.Wide> {
+    match d {
+        .Int(x) => .Some(exec.Wide.of(x)),
+        .Raw(b) => .Some(exec.Wide.from_bytes(b)),
+        _ => .None,
+    }
 }
 
 // ---- PostgreSQL & MySQL DuckLake 1.1 catalog bootstrap ----

@@ -136,11 +136,21 @@ priv fn columns_in(r: Rows) -> Vec<(Life, DlColumn)> fails { Bad } {
     let (id, order, name, typ): (Col, Col, Col, Col) = (column(r, "column_id")?, column(r, "column_order")?, column(r, "column_name")?, column(r, "column_type")?)
     let (initial, nulls, parent): (Col, Col, Col) = (column(r, "initial_default")?, column(r, "nulls_allowed")?, column(r, "parent_column")?)
     let (begin, end): (Col, Col) = (column(r, "begin_snapshot")?, column(r, "end_snapshot")?)
+    let (given, how): (Col, Col) = (maybe(r, "default_value"), maybe(r, "default_value_type"))
     [(life_of(r, row, begin, end)?, DlColumn {
         column_id: id_of(r, row, id)?, column_order: number_of(r, row, order)?, column_name: name_of(r, row, name)?, column_type: name_of(r, row, typ)?,
-        initial_default: text_of(r, row, initial)?, nulls_allowed: flag_of(r, row, nulls)? ?? true,
+        initial_default: text_of(r, row, initial)?, default_value: given_default(text_of(r, row, given)?, text_of(r, row, how)?), nulls_allowed: flag_of(r, row, nulls)? ?? true,
         parent_column: if int_of(r, row, parent)? is .Some(_) { .Some(id_of(r, row, parent)?) } else { .None },
     }) for row in r.rows]
+}
+
+/// The default that `ducklake_column` says with `text` and its type `how`, which version 1.0 doesn't have.
+priv fn given_default(text: Option<str>, how: Option<str>) -> Option<NewDefault> {
+    let .Some(s) = text.clone() else { return .None }
+    let sql: bool = how is .Some(h) && std.text.lower(h) == "expression"
+    // No default is written as this word.
+    if !sql && s == "NULL" { return .None }
+    .Some(NewDefault { text: move s, sql: sql })
 }
 
 priv fn columns_at(all: Vec<(Life, DlColumn)>, snapshot: i64) -> Vec<DlColumn> { [c.clone() for (life, c) in all if holds(life, snapshot)] }
