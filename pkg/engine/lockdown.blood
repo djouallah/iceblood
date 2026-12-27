@@ -203,11 +203,12 @@ priv fn check_grants(l: Lake, gs: Vec<objstore.Grant>) needs { std.sys.Fs } fail
     for g in gs { if g.cfg.endpoint.len() > 0 { check_external_path(l, if g.cfg.endpoint.contains("://") { g.cfg.endpoint.clone() } else { "https://${g.cfg.endpoint}" })? } }
 }
 
-/// Fails if attaching an Iceberg REST catalog as `cfg` says (with warehouse `place`) is blocked by lockdown settings.
+/// Fails if attaching an Iceberg catalog as `cfg` says (with warehouse `place`) is blocked by lockdown settings.
 priv fn check_attach_catalog(l: Lake, place: str, cfg: catalog.Config) needs { std.sys.Fs } fails { Error } {
     let uri: str = cfg.uri.clone()
     for at in [uri.clone(), cfg.oauth_uri.clone()] { if at.len() > 0 { check_external_path(l, at)? } }
-    if place.contains("://") { check_external_path(l, place)? }
+    if place.contains("://") || cfg.database is .Some(_) && place.len() > 0 { check_external_path(l, place)? }
+    if cfg.database is .Some(d) && d.sslrootcert.len() > 0 && d.sslrootcert != "system" { check_external_path(l, d.sslrootcert)? }
     if !l.lockdown.external_access && uri.len() == 0 { fail said("External access is disabled: cannot attach external catalog '$place'") }
 }
 

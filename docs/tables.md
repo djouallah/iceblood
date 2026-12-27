@@ -1,6 +1,6 @@
 # Tables
 
-iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a REST catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
+iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog. This page covers creating, loading, changing, and inspecting tables; [Table maintenance](maintenance.md) covers compaction, snapshot expiration, and the other `CALL` procedures.
 
 Tables of format version 1 can be read; changing them needs `ALTER TABLE t SET ('format-version' = '2')`. Metadata without a member that its version requires, encrypted tables, deletion vectors whose cardinality differs from the manifest's record count, and files whose nested columns have another shape than the schema's are errors, not empty or `NULL` results.
 
@@ -364,6 +364,7 @@ COMMIT;
 | Tables | Changes to several tables |
 |---|---|
 | REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
+| [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) in PostgreSQL | Atomic, within one catalog |
 | REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error, except by [triggers](sql.md#triggers) in a folder, where the tables are committed one after another |
 
 Transactions support `INSERT`, `INSERT OVERWRITE`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, `DROP TABLE`, and `ALTER TABLE` (except `RENAME TO`). `COMMIT` can't drop a table and change others in one step, so `DROP TABLE` of a table that the transaction didn't make has to be its only change, or be followed by a `CREATE TABLE` of the same name. A statement that can't be part of a transaction is refused, and `COMMIT` then fails, as after any other error. Only a refused index leaves the transaction as it was. Not supported inside a transaction: new schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
