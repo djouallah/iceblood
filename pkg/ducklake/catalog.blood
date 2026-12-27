@@ -102,7 +102,7 @@ priv struct Found {
 }
 
 /// Finds the tables `names`, each at its snapshot. A path of names has at least two.
-priv fn find_tables(mut s: Store, names: Vec<(Vec<str>, i64)>, data_path: str, pool: objstore.Pool) -> Vec<Found> needs { objstore.Host } fails { Bad } {
+priv fn find_tables(mut s: Store, names: Vec<(Vec<str>, i64)>, data_path: str, attached: bool, pool: objstore.Pool) -> Vec<Found> needs { objstore.Host } fails { Bad } {
     let asks: Vec<Ask> = [Ask { table: "ducklake_metadata" }]
     for (path, at) in names {
         asks.push(Ask { table: "ducklake_schema", live: .Some(at) })
@@ -117,8 +117,10 @@ priv fn find_tables(mut s: Store, names: Vec<(Vec<str>, i64)>, data_path: str, p
         let .Some(schema) = schema_at(named_in(got[1 + 2 * i], "schema")?, path[0..path.len() - 1]) else { fail .NoTable }
         let last: str = path[path.len() - 1].clone()
         let .Some(t) = child_of(named_in(got[2 + 2 * i], "table")?, .Some(schema.id), last) else {
-            let views: Vec<Rows> = read_all(mut s, [Ask { table: "ducklake_view", live: .Some(at), named: .Some(("view_name", last.clone())) }], pool)?
-            if child_of(named_in(views[0], "view")?, .Some(schema.id), last) is .Some(_) { fail unsupported("$last is a view. Tables of a DuckLake catalog can be read, and views can't") }
+            if !attached {
+                let views: Vec<Rows> = read_all(mut s, [Ask { table: "ducklake_view", live: .Some(at), named: .Some(("view_name", last.clone())) }], pool)?
+                if child_of(named_in(views[0], "view")?, .Some(schema.id), last) is .Some(_) { fail unsupported("$last is a view. Attach the catalog with ATTACH to query its views") }
+            }
             fail .NoTable
         }
         // The path of a schema inside another one starts at the root too.

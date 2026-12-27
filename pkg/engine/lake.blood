@@ -42,7 +42,7 @@ pub fn Lake.tables_too(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> Vec
 
 /// The views of a namespace, likewise.
 pub fn Lake.views(mut l: Lake, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if l.mounted_space(space) is .Some(_) { return [] }
+    if l.mounted_space(space) is .Some((k, path)) { return l.list_mount_views(k, path, space, pool)? }
     if !space_in_catalog(space, l) { return l.folders(l.usual_space(space), .View)? }
     let at: Vec<str> = if space.len() > 0 { space.clone() } else { l.space.clone() }
     l.rest[0].views(at, pool) catch { e => fail .Catalog { error: e.clone() } }

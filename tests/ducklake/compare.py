@@ -73,7 +73,7 @@ class Round:
         version = self.r.choice(["1.0", "1.1"])
         self.run(f"ATTACH '{self.target}' AS lake (DATA_PATH '{self.dir}/data', DATA_INLINING_ROW_LIMIT {inline}, DUCKLAKE_VERSION '{version}'{extra})")
         if self.r.random() < 0.5: self.try_run("CALL lake.set_option('write_deletion_vectors', true)")
-        self.cols, self.n = {}, 0
+        self.cols, self.views, self.n = {}, [], 0
         for t in ["t", "u"][: self.r.randint(1, 2)]:
             self.create(t)
 
@@ -116,8 +116,8 @@ class Round:
     def step(self):
         r = self.r
         t = r.choice(list(self.cols))
-        k = r.choices(["insert", "big", "delete", "update", "add", "drop", "rename", "widen", "part", "sort", "merge", "flush", "rewrite", "expire", "txn", "nn", "file"],
-                      [8, 5, 5, 3, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2, 1, 2])[0]
+        k = r.choices(["insert", "big", "delete", "update", "add", "drop", "rename", "widen", "part", "sort", "merge", "flush", "rewrite", "expire", "txn", "nn", "file", "view"],
+                      [8, 5, 5, 3, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2, 1, 2, 2])[0]
         if k == "insert": self.run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(1, 9))}")
         elif k == "big": self.run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(20, 150))}")
         elif k == "delete": self.try_run(f"DELETE FROM lake.{t} WHERE {self.where(t)}")
@@ -159,6 +159,14 @@ class Round:
         elif k == "file": self.add_file(t)
         elif k == "nn": self.try_run(f"ALTER TABLE lake.{t} ALTER COLUMN id SET NOT NULL")
         elif k == "sort": self.try_run(f"ALTER TABLE lake.{t} SET SORTED BY (id)")
+        elif k == "view":
+            vn = r.choice(["v0", "v1"])
+            aliases = ' ("v_id", "v_cnt")' if r.random() < 0.4 else ""
+            if aliases:
+                q = f"CREATE OR REPLACE VIEW lake.{vn}{aliases} AS SELECT id, id + 1 FROM lake.{t} WHERE id > {r.randint(0, max(1, self.n // 2))}"
+            else:
+                q = f"CREATE OR REPLACE VIEW lake.{vn} AS SELECT id FROM lake.{t} WHERE id % {r.randint(2, 5)} = 0"
+            if self.try_run(q) and vn not in self.views: self.views.append(vn)
 
     def add_file(self, t):
         """Adds a Parquet file made elsewhere, which may have field ids of its own, miss columns or have some in its path."""
@@ -209,6 +217,10 @@ class Round:
                 f"SELECT coalesce(CAST(\"{c}\" AS VARCHAR), '<null>') FROM {src} ORDER BY \"{c}\" NULLS LAST LIMIT 3",
             ])
             out.append(q)
+        for vn in self.views:
+            out.append(f"SELECT * FROM lake.{vn} ORDER BY ALL")
+            if snaps:
+                out.append(f"SELECT * FROM lake.{vn} AT (VERSION => {r.choice(snaps)}) ORDER BY ALL")
         return out
 
     def kinds(self, src):

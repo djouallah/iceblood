@@ -115,3 +115,12 @@ test "values in the catalog that a file can't have are refused, and others are t
         assert !taken(bad, t.fields)
     }
 }
+
+test "view column aliases are parsed with quotes and escapes" {
+    assert parse_view_aliases("")? == []
+    assert parse_view_aliases("   ")? == []
+    assert parse_view_aliases("\"a\",\"b\"")? == ["a", "b"]
+    assert parse_view_aliases("\"col,1\",\"col\"\"2\"")? == ["col,1", "col\"2"]
+    assert parse_view_aliases("x, y")? == ["x", "y"]
+    assert (try parse_view_aliases("\"unterminated")) is .Err(.Corrupt { .. })
+}
