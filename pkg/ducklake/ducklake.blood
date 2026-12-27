@@ -110,6 +110,7 @@ priv fn store_at(p: Place, schema: str, pool: objstore.Pool) -> Store needs { st
             move store
         }
         .Postgres { config } => open_postgres(config, schema, pool)?
+        .Mysql { config } => open_mysql(config, schema, pool)?
     }
 }
 
@@ -156,6 +157,7 @@ priv fn open_in(mut wants: Vec<Wanted>, mine: Vec<u64>, pool: objstore.Pool) -> 
             place = .Postgres { config: config.clone() }
             (.None, move store)
         }
+        .Mysql { config } => (.None, open_mysql(config, schema, pool) catch { e => fail told_at(shown, .None, move e) })
     }
     let names: Vec<(str, Wish)> = [(wants[i].url.clone(), wants[i].wish.clone()) for i in mine]
     let failed: u64 = 0

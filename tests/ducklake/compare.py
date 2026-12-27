@@ -58,6 +58,7 @@ class Round:
         self.db = duckdb.connect()
         self.db.sql("SET TimeZone='UTC'")
         self.pg = args.postgres
+        self.my = args.mysql
         inline = self.r.choice([0, 10, 10, 100])
         if self.pg:
             self.schema = f"dl{seed}"
@@ -66,10 +67,18 @@ class Round:
             self.db.sql(f"CREATE SCHEMA raw.{self.schema}")
             self.target = f"ducklake:postgres:{self.pg}"
             extra = f", META_SCHEMA '{self.schema}'"
+        elif self.my:
+            self.schema = f"dl{seed}"
+            self.db.sql("LOAD mysql")
+            self.db.sql(f"ATTACH '{self.my}' AS raw (TYPE mysql)")
+            self.db.sql(f"DROP SCHEMA IF EXISTS raw.{self.schema}")
+            self.target = f"ducklake:mysql:{self.my}"
+            extra = f", METADATA_SCHEMA '{self.schema}'"
         else:
             self.target = f"ducklake:sqlite:{self.dir}/c.sqlite"
             extra = ""
         self.extra = extra
+        self.inline = inline
         version = self.r.choice(["1.0", "1.1"])
         enc = ", ENCRYPTED" if self.r.random() < 0.35 else ""
         self.run(f"ATTACH '{self.target}' AS lake (DATA_PATH '{self.dir}/data', DATA_INLINING_ROW_LIMIT {inline}, DUCKLAKE_VERSION '{version}'{enc}{extra})")
@@ -92,8 +101,11 @@ class Round:
 
     def create(self, t):
         self.cols[t] = {"id": "INTEGER"}
+        # DuckDB's mysql extension cannot inline nested types and rounds inlined DATETIME(6) on read/write.
+        skip = set(NESTED) | {"TIMESTAMP", "TIMESTAMP_NS", "TIME_NS"} if (self.my and self.inline > 0) else set()
+        pool = [y for y in TYPES if y not in skip]
         for i in range(self.r.randint(1, 6)):
-            self.cols[t][f"c{i}"] = self.r.choice(list(TYPES))
+            self.cols[t][f"c{i}"] = self.r.choice(pool)
         self.run(f"CREATE TABLE lake.{t} ({', '.join(f'{c} {y}' for c, y in self.cols[t].items())})")
 
     def rows(self, t, n):
@@ -119,12 +131,13 @@ class Round:
         t = r.choice(list(self.cols))
         k = r.choices(["insert", "big", "delete", "update", "add", "drop", "rename", "widen", "part", "sort", "merge", "flush", "rewrite", "expire", "txn", "nn", "file", "view"],
                       [8, 5, 5, 3, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2, 1, 2, 2])[0]
-        if k == "insert": self.run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(1, 9))}")
-        elif k == "big": self.run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(20, 150))}")
+        if k == "insert": self.try_run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(1, 9))}")
+        elif k == "big": self.try_run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(20, 150))}")
         elif k == "delete": self.try_run(f"DELETE FROM lake.{t} WHERE {self.where(t)}")
         elif k == "update": self.try_run(f"UPDATE lake.{t} SET id = id WHERE {self.where(t)}")
         elif k == "add":
-            c, y = f"n{len(self.log)}", r.choice([y for y in TYPES])
+            skip = set(NESTED) | {"TIMESTAMP", "TIMESTAMP_NS", "TIME_NS"} if (self.my and self.inline > 0) else set()
+            c, y = f"n{len(self.log)}", r.choice([y for y in TYPES if y not in skip])
             d = "" if y in NESTED or y == "INTERVAL" or r.random() < 0.4 else f" DEFAULT {TYPES[y](r).split('::')[0]}"
             if self.try_run(f"ALTER TABLE lake.{t} ADD COLUMN {c} {y}{d}"): self.cols[t][c] = y
         elif k == "drop" and len(self.cols[t]) > 2:
@@ -272,6 +285,7 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("iceblood")
     a.add_argument("--postgres")
+    a.add_argument("--mysql")
     a.add_argument("--rounds", type=int, default=20)
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--steps", type=int, default=24)
