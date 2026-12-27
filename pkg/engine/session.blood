@@ -247,7 +247,16 @@ priv fn open_inside(v: TableInfo, seen: scan.Sighted, mut lake: Lake, pool: objs
         if inner.numbered { out[i] = f.clone() }
         out[i].also = move also
     }
-    let next: Vec<Vec<str>> = open_pasts(inner.past, v.path, v.view[0].space, "", [], mut lake, pool, mut out)?
+    // `AT` in the view wins over the version that the view itself is read at.
+    let past: Vec<sql.TableRef> = []
+    for t in inner.past {
+        let .Past { path, moment, alias, columns, at } = t else { continue }
+        let full: Vec<str> = v.view[0].front(path)
+        full.append_cloned(path)
+        if full.len() > 2 && full[0] == VIEW_VERSION_MARK { full = full[2..full.len()].to_vec() }
+        past.push(sql.TableRef.Past { path: move full, moment: moment.clone(), alias: alias.clone(), columns: columns.clone(), at: at })
+    }
+    let next: Vec<Vec<str>> = open_pasts(past, v.path, [], "", [], mut lake, pool, mut out)?
     open_changes(inner.calls, v.path, v.view[0].space, "", [], mut lake, pool, mut out)?
     for n in inner.paths {
         if is_file(n) { continue }

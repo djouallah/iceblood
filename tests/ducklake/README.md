@@ -5,12 +5,15 @@ and for `--postgres` a server on which they may create schemas (`dl1`, `dl2`, ..
 
 `compare.py ICEBLOOD` writes random catalogs of version 1.0 and 1.1: inlined rows and deletes, delete files and deletion vectors, partitions,
 columns that are added, dropped, renamed and widened, merged and rewritten files, files from elsewhere, and expired snapshots, with every
-type that DuckLake has. Both engines answer the same queries, now and at older snapshots. 10 rounds take about 40 seconds.
+type that DuckLake has, and views that read tables, versions of them and other views. Both engines answer the same queries, now and at older snapshots. 10 rounds take about 40 seconds.
 
 ```sh
 python3 compare.py ./iceblood --rounds 10
 python3 compare.py ./iceblood --rounds 10 --postgres 'host=127.0.0.1 port=5432 user=postgres dbname=lake'
 ```
+
+`encrypted.py ICEBLOOD SEED N` asks N random queries of larger tables in encrypted files: several row groups and many pages per column chunk,
+every codec, both page versions, delete files, partitions and a column added later.
 
 `live.py ICEBLOOD` reads a catalog while DuckDB commits to it, with SQLite's rollback journal, with its write-ahead log and on PostgreSQL.
 Each snapshot has 10 rows in succession, so an answer that mixes two of them shows.

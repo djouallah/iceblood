@@ -305,6 +305,7 @@ test "DuckLake views work for queries, aliases, nesting, comments, time travel, 
                 [.Int(10), .Text("v-1"), .Int(2), .Null, .Int(2), .Text("v_items"), .Text("duckdb"), .Text("SELECT id, val * 2 AS val FROM items"), .Text("")],
                 [.Int(11), .Text("v-2"), .Int(1), .Null, .Int(2), .Text("v_aliased"), .Text("duckdb"), .Text("SELECT id, val FROM items WHERE id <= 2"), .Text("\"item,id\",\"item\"\"val\"")],
                 [.Int(12), .Text("v-3"), .Int(1), .Null, .Int(1), .Text("v_top"), .Text("duckdb"), .Text("SELECT id, val FROM sales.v_items WHERE id >= 2"), .Text("")],
+                [.Int(14), .Text("v-5"), .Int(1), .Int(2), .Int(1), .Text("v_added"), .Text("duckdb"), .Text("SELECT id FROM sales.items AT (VERSION => 2) WHERE id NOT IN (SELECT id FROM sales.items)"), .Text("")],
                 [.Int(13), .Text("v-4"), .Int(1), .Int(2), .Int(1), .Text("v_spark"), .Text("spark"), .Text("SELECT 1"), .Text("")],
             ]),
             ("ducklake_tag", "CREATE TABLE ducklake_tag(object_id BIGINT, begin_snapshot BIGINT, end_snapshot BIGINT, key VARCHAR, value VARCHAR)", [
@@ -344,6 +345,8 @@ test "DuckLake views work for queries, aliases, nesting, comments, time travel, 
         assert said_in("$a; select id, val from lake.sales.v_items at (version => 1) order by id")? == ["1|10", "2|20", "3|30"]
         assert said_in("$a; select id, val from lake.main.v_top at (version => 1) order by id")? == ["2|20", "3|30"]
         assert said_in("$a; select cur.id, old.val, cur.val from lake.sales.v_items cur join lake.sales.v_items at (version => 1) old on cur.id = old.id order by cur.id")? == ["1|10|20", "2|20|40", "3|30|60"]
+        // `AT` in the view's query is for that table alone.
+        assert said_in("$a; select id from lake.main.v_added at (version => 1)")? == ["4"]
         // View comments, column comments, and DESCRIBE.
         assert said_in("$a; use lake; select view_name, comment from duckdb_views() where schema_name = 'sales' and view_name = 'v_items'")? == ["v_items|doubled items"]
         assert said_in("$a; use lake; select column_name, comment from duckdb_columns() where schema_name = 'sales' and table_name = 'v_items' order by column_index")? == ["id|NULL", "val|scaled value"]

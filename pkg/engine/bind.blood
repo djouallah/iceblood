@@ -54,7 +54,8 @@ priv const VIEW_VERSION_MARK: str = "\0at"
 
 /// What comes before `path`, a name in the view's query.
 pub fn ViewInfo.front(v: ViewInfo, path: Vec<str>) -> Vec<str> {
-    if is_place(path) { return [] }
+    // Names that a query can't write are of tables already found, such as [[past_path]].
+    if is_place(path) || path.len() > 0 && path[0].starts_with("\0") { return [] }
     let base: Vec<str> = if path.len() == 1 {
         v.space.clone()
     } else if v.others.any(|n: str| -> bool { std.text.eq_ignore_ascii_case(path[0], n) }) {
