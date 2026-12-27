@@ -2485,11 +2485,10 @@ priv fn read_into(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, 
     true
 }
 
-/// Reads `parts` of what `at` says of the open file into the places in `raw` that it gives them. Returns whether it got all.
+/// Reads `parts` of the open file into the places in `raw` that `at` gives them. Returns whether it got all.
 priv fn read_parts(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, at: objstore.ReadPlan, parts: Vec<objstore.Range>) -> bool needs { std.sys.Fs, objstore.Host } {
-    let near: objstore.ReadPlan = objstore.plan_reads(parts, 4096, MOST_READ)
-    for i in 0..near.offs.len() {
-        let (off, len): (u64, u64) = (near.offs[i], near.lens[i])
+    for r in parts {
+        let (off, len): (u64, u64) = (r.off, r.len)
         let .Some(to) = at.locate(off, len) else { return false }
         if !net.file[0].with(|fd: std.os.Fd| -> bool { objstore.read_whole(fd, off, mut raw[to..to + len]) }) { return false }
         if pool.fs_log_on() { pool.note_fs("READ", path, len, off) }
@@ -2497,15 +2496,15 @@ priv fn read_parts(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool,
     true
 }
 
-/// Runs a unit whose pages are known on those that the page cache has, lent in place. Only the headers of these are read, and the other
-/// pages whole. Returns `false` if that would be more than [[ALWAYS_READ]] bytes, no page is there, or as [[run_read]] does. `wanted` are
-/// the unit's pages, which `at` lays out.
+/// Runs a unit whose pages are known on those that the page cache has, lent in place. Of these only the headers are read. Returns
+/// `false` if that would be more than [[ALWAYS_READ]] bytes, no page is there, or as [[run_read]] does. `wanted` are the unit's pages,
+/// which `at` lays out.
 priv fn run_lent<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan, wanted: Vec<objstore.Range>, paged: u64,
 ) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let url: str = plan.files[u.file].url
     let pages: Lending = lend_pages(pool, url, paged, u, [], at)
-    let parts: Vec<objstore.Range> = beside_homes(wanted, pages.homes)
+    let parts: Vec<objstore.Range> = beside_homes(at, wanted, pages.homes)
     let total: u64 = 0
     for r in parts { total += r.len }
     if pages.homes.len() == 0 || total > ALWAYS_READ {
