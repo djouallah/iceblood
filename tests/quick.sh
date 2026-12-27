@@ -217,6 +217,7 @@ writes/by_type.py
 writes/constraints_random.py 1
 writes/trigger_chains.py 1 12
 writes/merge_sources.py 1 100
+functions/csv_parts.py 1 20
 writes/text_order.py 1 12
 writes/text_order.py 1 4 first
 sql-compare/unordered_deep.py 1 150
