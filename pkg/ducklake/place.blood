@@ -6,6 +6,7 @@ namespace ducklake
 @derive(Eq)
 priv enum Place {
     Sqlite { path: str }
+    DuckDb { path: str }
     Postgres { config: pgclient.Config }
     Mysql { config: mysqlclient.Config }
 }
@@ -42,8 +43,9 @@ priv fn place_of_url(url: str) -> Place fails { scan.ScanError } {
     if after(s, "postgresql:") is .Some(rest) { return .Postgres { config: config_of(rest)? } }
     if after(s, "mysql://") is .Some(_) { return .Mysql { config: mysql_config_of(s)? } }
     if after(s, "mysql:") is .Some(rest) { return .Mysql { config: mysql_config_of(rest)? } }
-    for kind in ["duckdb", "motherduck", "md", "quack"] {
-        if after(s, "$kind:") is .Some(_) { fail .Table { url: "ducklake:$kind", error: .Unsupported { what: "DuckLake catalogs in $kind. Those in SQLite, PostgreSQL and MySQL can be read" } } }
+    if after(s, "duckdb:") is .Some(rest) { return .DuckDb { path: rest } }
+    for kind in ["motherduck", "md", "quack"] {
+        if after(s, "$kind:") is .Some(_) { fail .Table { url: "ducklake:$kind", error: .Unsupported { what: "DuckLake catalogs in $kind. Those in SQLite, DuckDB, PostgreSQL and MySQL can be read" } } }
     }
     .Sqlite { path: after(s, "sqlite:") ?? s }
 }
@@ -62,6 +64,7 @@ priv fn mysql_config_of(text: str) -> mysqlclient.Config fails { scan.ScanError 
 priv fn shown_place(p: Place) -> str {
     match p {
         .Sqlite { path } => objstore.shown_url(path)
+        .DuckDb { path } => objstore.shown_url(path)
         .Postgres { config } => config.shown()
         .Mysql { config } => config.shown()
     }
@@ -71,6 +74,7 @@ priv fn shown_place(p: Place) -> str {
 priv fn same_place(a: Place, b: Place) -> bool {
     match (a, b) {
         (.Sqlite { path: x }, .Sqlite { path: y }) => x == y
+        (.DuckDb { path: x }, .DuckDb { path: y }) => x == y
         // How the password was salted may be known for one of them.
         (.Postgres { config: x }, .Postgres { config: y }) => pgclient.Config { salted: .None, ..x.clone() } == pgclient.Config { salted: .None, ..y.clone() }
         (.Mysql { config: x }, .Mysql { config: y }) => x == y

@@ -306,10 +306,11 @@ Storage credentials come from the environment or the [storage secret](#storage-s
 
 ### DuckLake
 
-[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite, PostgreSQL, or MySQL can be read, not written:
+[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite, DuckDB, PostgreSQL, or MySQL can be read, not written:
 
 ```sql
 ATTACH 'ducklake:sqlite:/data/catalog.sqlite' AS lake;
+ATTACH 'ducklake:/data/catalog.ducklake' AS local_lake;
 ATTACH 's3://bucket/catalog.sqlite' AS shared (TYPE ducklake, DATA_PATH 's3://bucket/data/');
 ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=reader sslmode=verify-full' AS pg;
 ATTACH 'ducklake:mysql:host=db.example.com db=lake user=reader ssl_mode=verify_identity' AS my;
@@ -318,16 +319,17 @@ SELECT * FROM lake.sales.orders AT (VERSION => 5);
 SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', timestamp => '2025-06-01 00:00:00+00');
 ```
 
-- **Consistency**: A statement reads its tables from one state of the catalog: one repeatable-read transaction in PostgreSQL or MySQL, one copy of the file and its write-ahead log in SQLite. DuckDB can write to the catalog meanwhile. No lock is taken.
+- **Consistency**: A statement reads its tables from one state of the catalog: one repeatable-read transaction in PostgreSQL or MySQL, one copy of the file and its write-ahead log in SQLite or DuckDB. DuckDB can write to the catalog meanwhile. No lock is taken.
 - **Rows**: Data files (including AES-GCM encrypted Parquet files), rows and deletes that are inlined in the catalog, delete files (including encrypted Parquet delete files), deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
 - **Pruning**: By column statistics, and by partitions of `identity`, `bucket`, and `year`. `month`, `day`, and `hour` repeat every year, so files are only skipped by their statistics.
 - **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema or MySQL database that holds the catalog, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
 - **Data files**: Those of a local catalog can be anywhere. A catalog that comes from an object store can only name local files if `DATA_PATH` is local.
+- **DuckDB**: `ducklake:duckdb:/path/catalog.ducklake`, or bare `ducklake:/path/catalog.ducklake` / `read_ducklake('/path/catalog.ducklake', ...)` (auto-detected by the `DUCK` header magic). Verifies block and header checksums and replays `.wal` / `.checkpoint.wal` logs without taking a lock. Encrypted DuckDB database files aren't supported.
 - **PostgreSQL**: A connection string or a `postgres://` URL with [libpq's names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS). `PGPASSWORD` and the other variables fill in what it leaves out. TLS is 1.3 only. `sslmode` is `prefer` unless set, as in libpq, which checks no certificate: use `verify-full` outside of a trusted network, with `sslrootcert` for a private authority. Messages and `duckdb_databases()` never show the password.
 - **MySQL**: `ducklake:mysql:host=... port=... user=... password=... db=...` or `mysql://user:pass@host:port/db`. Supports `caching_sha2_password` (fast auth and TLS full auth) and `mysql_native_password`, over TLS 1.3 (`ssl_mode` defaults to `prefer`; use `verify_identity` with `ssl_ca` outside of a trusted network). Messages and `duckdb_databases()` never show the password.
 - **Values that DuckLake rounds**: `HUGEINT` and `UHUGEINT` columns are doubles in DuckLake's files, `TIMETZ` is in UTC, and `INTERVAL` in milliseconds. A value that is still in the catalog and would change on the way to a file is refused, until `ducklake_flush_inlined_data` has moved it.
 - **Views**: Views written in DuckDB SQL work, including explicit column aliases, comments, nested views, `SHOW TABLES`, `duckdb_views()`, `COPY FROM DATABASE`, and `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)`.
-- **Not supported**: Catalogs in DuckDB, branches, and tags.
+- **Not supported**: Branches and tags.
 
 ## Table name resolution and `--folder` mode
 
