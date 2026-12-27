@@ -2374,6 +2374,13 @@ priv const MOST_READ: u64 = 67_108_864
 /// So few bytes of a unit are always read, not mapped: removing a mapping blocks the page faults of all workers.
 priv const ALWAYS_READ: u64 = 1_048_576
 
+/// Finds the pages of `u`, of the local file at `url`, and keeps their places for [[run_lent]].
+priv fn learn_pages(mut u: Unit, url: str, pool: objstore.Pool, bytes: [u8], at: objstore.ReadPlan) {
+    if has_pages(u) { return }
+    let _ = find_pages(mut u, bytes, at)
+    note_pages(u, url, pool)
+}
+
 /// Runs a unit of a local file. Reading its chunks into a buffer that the worker reuses is cheaper than mapping them, as a
 /// mapping costs page faults and, once it is gone, an interrupt on every other core. But it reads pages that a filter, a
 /// limit or the page cache would have spared, so a worker's first unit is mapped if any of that may be, and so are all that follow units of which
@@ -2409,13 +2416,17 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
                 return share_out(lock, pool, split_unit(move r, parts, false))
             }
         }
+        let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
+        if paged != 0 { recall_pages(mut r, plan.files[r.file].url, pool) }
         let chunks: Vec<objstore.Range> = []
         for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
         let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
         let before: u64 = w.stats.cursors.bytes_used
         // Without a filter all is used, and only the page cache may have some of it.
-        let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && pool.paged(plan.files[r.file].url, plan.files[r.file].frozen) == 0
-        let done: bool = plan.opt.takes(.Reads) && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1)) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)?
+        let sure: bool = live_bytes(r, true) == 0 && !may_stop(plan, r) && paged == 0
+        let fits: bool = plan.opt.takes(.Reads) && at.total <= std.num.min(MOST_READ, plan.opt.payloads / 2 / std.num.max(plan.opt.workers, 1))
+        let done: bool = fits && paged != 0 && has_pages(r) && run_lent(mut w, shared, mut net, path, plan, pool, lock, mut r, at, chunks, paged)?
+        if !done { done = fits && ((w.used > 0 || sure) && w.used >= w.offered / 4 * 3 || at.total <= ALWAYS_READ) && run_read(mut w, shared, mut net, path, plan, pool, lock, mut r, at)? }
         if !done { run_mapped(mut w, shared, mut net, path, plan, pool, lock, mut r)? }
         if r.left_at > 0 { return hand_on(lock, plan, pool, r, 0, false) }
         w.offered = w.offered / 2 + at.total
@@ -2474,6 +2485,64 @@ priv fn read_into(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, 
     true
 }
 
+/// Reads `parts` of what `at` says of the open file into the places in `raw` that it gives them. Returns whether it got all.
+priv fn read_parts(mut raw: Vec<u8>, net: Local, path: str, pool: objstore.Pool, at: objstore.ReadPlan, parts: Vec<objstore.Range>) -> bool needs { std.sys.Fs, objstore.Host } {
+    let near: objstore.ReadPlan = objstore.plan_reads(parts, 4096, MOST_READ)
+    for i in 0..near.offs.len() {
+        let (off, len): (u64, u64) = (near.offs[i], near.lens[i])
+        let .Some(to) = at.locate(off, len) else { return false }
+        if !net.file[0].with(|fd: std.os.Fd| -> bool { objstore.read_whole(fd, off, mut raw[to..to + len]) }) { return false }
+        if pool.fs_log_on() { pool.note_fs("READ", path, len, off) }
+    }
+    true
+}
+
+/// Runs a unit whose pages are known on those that the page cache has, lent in place. Only the headers of these are read, and the other
+/// pages whole. Returns `false` if that would be more than [[ALWAYS_READ]] bytes, no page is there, or as [[run_read]] does. `wanted` are
+/// the unit's pages, which `at` lays out.
+priv fn run_lent<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan, wanted: Vec<objstore.Range>, paged: u64,
+) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let url: str = plan.files[u.file].url
+    let pages: Lending = lend_pages(pool, url, paged, u, [], at)
+    let parts: Vec<objstore.Range> = beside_homes(wanted, pages.homes)
+    let total: u64 = 0
+    for r in parts { total += r.len }
+    if pages.homes.len() == 0 || total > ALWAYS_READ {
+        pages.end(pool, url)
+        return false
+    }
+    let raw: Vec<u8> = std.mem.take(mut w.raw)
+    if raw.len() < at.total { raw = Vec.filled(at.total + at.total / 4, 0) }
+    let ran: Result<Result<(), parquet.Error>, ScanError> = try {
+        open_file(mut net, path, plan, pool, u.file)?
+        if !read_parts(mut raw, net, path, pool, at, parts) { fail .Store { error: .Local { path: path.clone() } } }
+        // Pages whose header is longer than what was read of it, which is rare.
+        let long: Vec<objstore.Range> = [r for r in wanted if pages.homes.any(|h: parquet.Home| -> bool { h.home == r.off && !is_told(raw, at, r, h.size) })]
+        if long.len() > 0 && !read_parts(mut raw, net, path, pool, at, long) { fail .Store { error: .Local { path: path.clone() } } }
+        pages.with<Result<(), parquet.Error>>(|lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
+            let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages, pinned: lent }
+            try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })
+        })
+    }
+    pages.end(pool, url)
+    w.raw = move raw
+    match ran {
+        .Ok(.Ok(_)) => true
+        .Ok(.Err(e)) => {
+            if e != .DictionaryNotFetched { fail parquet_error(path, e) }
+            false
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Whether the first bytes of the page at `r`, where `at` put them in `raw`, tell all that a reader needs that has its `size` bytes decompressed.
+priv fn is_told(raw: Vec<u8>, at: objstore.ReadPlan, r: objstore.Range, size: u64) -> bool {
+    let .Some(from) = at.locate(r.off, r.len) else { return false }
+    parquet.page_is_told(raw[from..from + std.num.min(r.len, PAGE_HEAD)], size)
+}
+
 /// Reads the chunks in `at` and runs a unit on them. Returns `false` if it needs a dictionary that isn't among them.
 priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, lock: std.sync.Mutex<State>, mut u: Unit, at: objstore.ReadPlan) -> bool needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let raw: Vec<u8> = std.mem.take(mut w.raw)
@@ -2483,7 +2552,9 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pat
     if !read_into(mut raw, net, path, pool, at) { fail .Store { error: .Local { path: path.clone() } } }
     if at.total >= 262_144 && (std.sys.Clock.now() - began) * 3 > at.total * 2 { lock.with(|mut s: State| { s.from_disk = true }) }
     let src = parquet.Source { bytes: raw[0..at.total], verify: always(plan), kept: pool.pages }
-    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, pool.paged(plan.files[u.file].url, plan.files[u.file].frozen), src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })
+    let paged: u64 = pool.paged(plan.files[u.file].url, plan.files[u.file].frozen)
+    if paged != 0 { learn_pages(mut u, plan.files[u.file].url, pool, src.bytes, at) }
+    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole, if may_stop(plan, u) { .Some(lock) } else { .None })
     w.raw = move raw
     let .Err(e) = ran else { return true }
     if e != .DictionaryNotFetched { fail parquet_error(path, e) }
@@ -2513,6 +2584,7 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, p
     }
     let before_bytes: u64 = w.stats.cursors.bytes_read
     let paged: u64 = pool.paged(plan.files[r.file].url, plan.files[r.file].frozen)
+    if paged != 0 && r.orc.len() == 0 && pool.pages[0].held() > 0 { learn_pages(mut r, plan.files[r.file].url, pool, data, at) }
     let pages: Lending = lend_pages(pool, plan.files[r.file].url, paged, r, data, at)
     let ran: Result<(), parquet.Error> = pages.with<Result<(), parquet.Error>>(|lent: Option<parquet.Lent>| -> Result<(), parquet.Error> {
         let src = parquet.Source { bytes: data, verify: always(plan), kept: pool.pages, pinned: lent }

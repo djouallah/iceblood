@@ -1607,6 +1607,14 @@ priv fn recall_pages(mut u: Unit, url: str, pool: objstore.Pool) {
     }
 }
 
+/// The most bytes read of a page for its header. One with long bounds is longer.
+priv const PAGE_HEAD: u64 = 256
+
+/// What of `wanted`, the pages of a unit, has to be read of its file: of those decompressed at `homes` only the header.
+priv fn beside_homes(wanted: Vec<objstore.Range>, homes: Vec<parquet.Home>) -> Vec<objstore.Range> {
+    [if homes.any(|h: parquet.Home| -> bool { h.home == r.off }) { objstore.Range { off: r.off, len: std.num.min(r.len, PAGE_HEAD) } } else { r } for r in wanted]
+}
+
 /// Keeps what [[find_pages]] found, so that the next statement needn't look for it in the file.
 priv fn note_pages(u: Unit, url: str, pool: objstore.Pool) {
     for c in u.columns { if !c.missing && c.used && c.pages.len() > 0 && c.dict.off == c.start { pool.keep_walked(url, c.start, parquet.Walked { before: c.dict.len, pages: c.pages.clone() }) } }

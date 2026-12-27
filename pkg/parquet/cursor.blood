@@ -656,6 +656,13 @@ priv fn unpacked_size(h: PageHeader) -> u64 {
     if v.is_compressed && levels <= n { n - levels } else { 0 }
 }
 
+/// Whether `head`, the first bytes of a page, holds its header, and the page has `size` bytes decompressed. A reader that is lent
+/// those then needs no more of the page.
+pub fn page_is_told(head: [u8], size: u64) -> bool {
+    let .Ok(h) = try parse_page_header_bytes(head) else { return false }
+    h.uncompressed_page_size >= 0 && unpacked_size(h) == size
+}
+
 /// Bytes that go into it. No more than there are.
 priv fn packed_size(h: PageHeader) -> u64 {
     let n: u64 = h.compressed_page_size.to_u64()
