@@ -336,6 +336,8 @@ duck = duckdb.connect(config={'threads': 1})
 known, contents = {None: None}, {}
 # By the names of tables in DuckDB: the defaults of their columns, and their triggers with their numbers.
 defaults, fires = {}, {}
+# By the same names: the field ids of their columns.
+ids = {}
 
 
 def table_at(place):
@@ -345,6 +347,7 @@ def table_at(place):
     keep(name, t.scan().to_arrow())
     has = {int(k.rsplit('.', 1)[1]): int(v) for k, v in t.properties.items() if k.startswith('iceblood.default-sql.')}
     defaults[name] = {f.name: has.get(f.field_id, f.write_default) for f in t.schema().fields if has.get(f.field_id, f.write_default) is not None}
+    ids[name] = {f.name: f.field_id for f in t.schema().fields}
     fires[name] = {k.rsplit('.', 1)[1]: int(re.search(r'tag, (\d+) from z', v)[1]) for k, v in t.properties.items() if k.startswith('iceblood.trigger.')}
     known[place] = name
     return name
@@ -492,13 +495,15 @@ def seconds(before, start, end, touched):
 
 
 def ruled(tables, rules=None):
-    """Gives the copies of tables the defaults and triggers that the pairs of tables in `rules` have, or their own, for columns that those have too."""
+    """Gives the copies of tables the defaults and triggers that the pairs of tables in `rules` have, or their own, for columns that those have too.
+    A column that was renamed meanwhile is still the same."""
     for t, name in tables.items():
         if t not in TABLES or not name: continue
         at, fired = rules and rules.get(t) or (name, name)
         fires[f'now_{t}'] = dict(fires[fired])
+        had = {i: c for c, i in ids[at].items()}
         for c in contents[name][0]:
-            if c in contents[at][0]: duck.execute(f'alter table now_{t} alter {c} ' + (f'set default {defaults[at][c]}' if c in defaults[at] else 'drop default'))
+            if was := had.get(ids[name][c]): duck.execute(f'alter table now_{t} alter {c} ' + (f'set default {defaults[at][was]}' if was in defaults[at] else 'drop default'))
 
 
 def copies(tables, rules=None):
