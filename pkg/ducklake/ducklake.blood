@@ -109,6 +109,10 @@ priv fn store_at(p: Place, schema: str, pool: objstore.Pool) -> Store needs { st
             let (store, _) = open_sqlite(path, pool)?
             move store
         }
+        .DuckDb { path } => {
+            let (store, _) = open_duckdb_at(path, pool)?
+            move store
+        }
         .Postgres { config } => open_postgres(config, schema, pool)?
         .Mysql { config } => open_mysql(config, schema, pool)?
     }
@@ -143,6 +147,14 @@ priv fn open_in(mut wants: Vec<Wanted>, mine: Vec<u64>, pool: objstore.Pool) -> 
     let (stamp, store): (Option<Stamp>, Store) = match place {
         .Sqlite { path } => {
             let .Some((store, stamp)) = sqlite_since(path, looked, pool) catch { e => fail told_at(shown, .None, move e) } else {
+                let all: Vec<scan.OpenTable<DuckLake>> = []
+                for h in move had { if move h is .Some(x) { all.push(move x) } }
+                return all
+            }
+            (.Some(move stamp), move store)
+        }
+        .DuckDb { path } => {
+            let .Some((store, stamp)) = duckdb_since(path, looked, pool) catch { e => fail told_at(shown, .None, move e) } else {
                 let all: Vec<scan.OpenTable<DuckLake>> = []
                 for h in move had { if move h is .Some(x) { all.push(move x) } }
                 return all
@@ -194,7 +206,7 @@ priv fn opened(mut store: Store, place: Place, names: Vec<(str, Wish)>, move had
 priv fn open_one(mut store: Store, place: Place, wish: Wish, pin: Pin, pool: objstore.Pool) -> scan.OpenTable<DuckLake> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Bad } {
     let Found { id, uuid, dir, prefix } = find_tables(mut store, [(wish.table.clone(), pin.id)], wish.data_path, wish.attached, pool)?[0].clone()
     let mine: Option<(str, i64)> = .Some(("table_id", id))
-    let in_postgres: bool = store.db is .None
+    let in_postgres: bool = store.db is .None && store.duck is .None
     let got: Vec<Rows> = read_all(mut store, [
         Ask { table: "ducklake_column", only: mine.clone() },
         Ask { table: "ducklake_partition_column", only: mine.clone() },

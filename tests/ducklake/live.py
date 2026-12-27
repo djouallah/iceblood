@@ -125,6 +125,7 @@ def main():
     for limit in [10, 0]:
         bad |= run(args.iceblood, "journal", "ducklake:sqlite:DIR/c.sqlite", "", limit, args.seconds)
         bad |= run(args.iceblood, "log", "ducklake:sqlite:DIR/c.sqlite", "", limit, args.seconds, log=True)
+        bad |= run(args.iceblood, "duckdb", "ducklake:duckdb:DIR/c.ducklake", "", limit, args.seconds)
         if args.postgres:
             import duckdb
             db = duckdb.connect()

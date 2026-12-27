@@ -1,10 +1,11 @@
 /// Where a catalog is kept, and how rows are asked of it.
 namespace ducklake
 
-/// A catalog that is open for one statement and doesn't change meanwhile: SQLite's is a copy in memory, and PostgreSQL's or MySQL's is a
-/// connection in a transaction of one snapshot.
+/// A catalog that is open for one statement and doesn't change meanwhile: SQLite's or DuckDB's is a copy in memory, and
+/// PostgreSQL's or MySQL's is a connection in a transaction of one snapshot.
 priv struct Store {
     priv db: Option<SqliteDb> = .None,
+    priv duck: Option<DuckDb> = .None,
     priv conn: Option<pgclient.Conn> = .None,
     priv mysql: Option<mysqlclient.Conn> = .None,
     /// The schema of PostgreSQL or database of MySQL that has the tables, or empty for the default.
@@ -56,6 +57,7 @@ priv struct Among {
 /// What each of `asks` wants, in one round trip.
 priv fn read_all(mut s: Store, asks: Vec<Ask>, pool: objstore.Pool) -> Vec<Rows> needs { objstore.Host } fails { Bad } {
     if s.db is .Some(db) { return [read_table(db, a)? for a in asks] }
+    if s.duck is .Some(duck) { return [read_duckdb_table(duck, a)? for a in asks] }
     if s.mysql is .Some(_) {
         let sql: str = std.text.join([mysql_query_of(s.schema, a) for a in asks], "; ")
         let first: u64 = if s.begun { 0 } else { MYSQL_BEGIN.len() }
@@ -88,11 +90,9 @@ priv fn told(r: Rows) -> i64 fails { Bad } {
     number_of(r, r.rows[0], column(r, "n")?)?
 }
 
-// ---- SQLite ----
+// ---- SQLite & DuckDB ----
 
-priv fn read_table(db: SqliteDb, a: Ask) -> Rows fails { Bad } {
-    if a.what == .Exists { return Rows { table: a.table.clone(), columns: ["n"], rows: [[.Int(if has_table(db, a.table) { 1 } else { 0 })]] } }
-    let all: Rows = rows_of(db, a.table, a.only)?
+priv fn filter_local_rows(mut all: Rows, a: Ask) -> Rows fails { Bad } {
     if a.live is .Some(_) || a.begun is .Some(_) {
         let (begin, end): (Col, Col) = (column(all, "${a.prefix}begin_snapshot")?, maybe(all, "${a.prefix}end_snapshot"))
         let some: Vec<Vec<Cell>> = []
@@ -104,6 +104,18 @@ priv fn read_table(db: SqliteDb, a: Ask) -> Rows fails { Bad } {
         all.rows = move some
     }
     if a.what == .Count { Rows { table: all.table.clone(), columns: ["n"], rows: [[.Int(all.rows.len().to_i64())]] } } else { all }
+}
+
+priv fn read_table(db: SqliteDb, a: Ask) -> Rows fails { Bad } {
+    if a.what == .Exists { return Rows { table: a.table.clone(), columns: ["n"], rows: [[.Int(if has_table(db, a.table) { 1 } else { 0 })]] } }
+    let all: Rows = rows_of(db, a.table, a.only)?
+    filter_local_rows(mut all, a)?
+}
+
+priv fn read_duckdb_table(duck: DuckDb, a: Ask) -> Rows fails { Bad } {
+    if a.what == .Exists { return Rows { table: a.table.clone(), columns: ["n"], rows: [[.Int(if has_duckdb_table(duck, a.table) { 1 } else { 0 })]] } }
+    let all: Rows = duckdb_rows_of(duck, a.table, a.only)?
+    filter_local_rows(mut all, a)?
 }
 
 // ---- PostgreSQL ----

@@ -214,6 +214,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `fewer_keys.py BIN SEED N`: group keys computed from other keys, constants and repeats, against DuckDB and `--without fewer-keys`, errors included.
 - `made_texts.py BIN SEED N`: `GROUP BY` of texts made from one to five columns, beside other keys, with counts, sums, averages and extremes, below `HAVING`, `LIMIT`, joins and unions, against DuckDB. Says for how many the columns were grouped first.
 - `parted_texts.py BIN SEED N`: texts put together from integers, dates and one text as `GROUP BY`, `PARTITION BY` and join keys, under `count(DISTINCT)` and compared with constants, against DuckDB.
+- `joined_texts.py BIN SEED N`: texts joined by `||`, `concat` and `concat_ws` from texts, numbers, dates and times, as results, group and `ORDER BY` keys with and without `LIMIT`, below functions and extremes, against DuckDB.
 - `union_types.py BIN`: aggregates, groups and orders over `UNION ALL` of columns whose numeric types differ, against DuckDB. Lists the unions that ran one branch after the other.
 - `called_texts.py BIN SEED N`: results of text functions of one column as group, join and `DISTINCT` keys, over plain and dictionary pages, with NULLs, empty results and results longer than 64 KB, against DuckDB.
 - `many_texts.py BIN`: groupings, distinct counts and joins of 3M rows by over a million texts, with and without little memory, against DuckDB.
@@ -247,6 +248,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `most_texts.py BIN SEED N`: the groups with the most rows by texts and numbers, up to `LIMIT 3000`, whose others are dropped before their texts are read. Ties are allowed for: the counts have to be DuckDB's, and each group must have its own.
 - `tied_texts.py BIN SEED N`: `GROUP BY` ordered by an aggregate with many ties and then by the texts of the keys, with collations and nulls, under `LIMIT`, with 60 to 250 MB, so that
   groups go to files. Prints how many queries wrote any.
+- `large_lists.py BIN SEED N`: lists of texts from JSON, columns and list functions, unnested, changed, joined and grouped, where the texts of one batch pass the 1 MB that a worker keeps, so that it drops some while the batch goes on.
 - `pair_texts.py ICEBLOOD SEED N`: joins that test `<>`, `<`, `LIKE` or an `OR` of texts for each pair of rows, below everything that may take equal texts for one number: `GROUP BY`, `DISTINCT`, windows, set operations, further joins, `IN`, extremes, top-N, lists. Files have a dictionary per row group, some none.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
 - `turned.py BIN SEED N`: random left and right joins of a small side with a larger one, on keys, ranges and `OR`, below and above other joins, aggregates, windows and limits, against DuckDB. It fails too when hardly any plan builds the kept side.

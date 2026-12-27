@@ -58,6 +58,7 @@
 - `insertion_order.py ICEBLOOD [ROUNDS]`: whether `COPY` to Parquet, CSV and JSON, `CREATE TABLE AS` and `INSERT .. SELECT` keep the order of their source: random filters,
   joins and unions over 1 to 60 files, target file sizes from 100 kB, 1 to 32 workers. DuckDB checks order and rows.
 - `union_order.py ICEBLOOD SEED N`: the same for `UNION ALL` of up to 6 branches that mix files, `range()`, joins and rankings, against DuckDB.
+- `small_copies.py ICEBLOOD SEED N`: `COPY`, `CREATE TABLE AS` and `INSERT` of random queries with 60 to 400 MB of memory, over files of very different sizes: the rows, their order where the query or the files give one, and that files are sorted and whole.
 - `text_order.py ICEBLOOD SEED N [first]`: the same for sources of 1 to 150 CSV, JSON, Avro (as Iceberg tables) and Parquet files, compressed or not, with a `UNION ALL` of several, 1 to 16 workers and little `--memory`. 0.2.0 fails about one in five. With `first` the first file or branch has most of the rows and all others wait for it.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables

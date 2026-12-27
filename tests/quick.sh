@@ -136,6 +136,7 @@ sql-compare/pair_texts.py 1 80
 sql-compare/extremes.py 1 60
 sql-compare/most_texts.py 5 40
 sql-compare/tied_texts.py 11 12
+sql-compare/large_lists.py 5 40
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150
@@ -187,6 +188,7 @@ sql-compare/chains.py 1 12
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
+sql-compare/held_texts.py 1 60
 sql-compare/carried_texts.py 1 1
 sql-compare/groups_of_groups.py 1 6
 sql-compare/near_unique.py 1 30
@@ -261,4 +263,5 @@ history/listed_counts.py
 history/branches.py 1 30
 history/changes.py 1 30
 writes/overwrites.py 1 8
+writes/small_copies.py 1 6
 X
