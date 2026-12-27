@@ -97,7 +97,8 @@ priv fn rows_of(db: SqliteDb, name: str, only: Option<(str, i64)>) -> Rows fails
 }
 
 /// How many pages there can be.
-priv fn SqliteDb.pages(db: SqliteDb) -> u64 { (db.data.len() + db.wal.len()) / db.page_size + 1 }
+priv fn sqlite_pages(db: SqliteDb) -> u64 { (db.data.len() + db.wal.len()) / db.page_size + 1 }
+priv fn SqliteDb.pages(db: SqliteDb) -> u64 { sqlite_pages(db) }
 
 /// A scan of one table under way.
 priv struct Walk {
@@ -131,7 +132,7 @@ priv fn SqliteDb.load_schema(mut db: SqliteDb) fails { Bad } {
 }
 
 /// Returns a slice of the raw bytes of 1-based page `pgno` (from WAL if overlaid, else main db).
-priv fn SqliteDb.page_bytes(db: SqliteDb, pgno: u32) -> [u8] from { db } fails { Bad } {
+priv fn sqlite_page_bytes(db: SqliteDb, pgno: u32) -> [u8] from { db } fails { Bad } {
     if pgno == 0 { fail .Corrupt { what: "SQLite page number 0" } }
     if db.wal_pages.lookup(pgno) is .Some(off) {
         if off + db.page_size > db.wal.len() { fail .Corrupt { what: "truncated WAL frame for page $pgno" } }
@@ -143,6 +144,7 @@ priv fn SqliteDb.page_bytes(db: SqliteDb, pgno: u32) -> [u8] from { db } fails {
     }
     db.data[off..off + db.page_size]
 }
+priv fn SqliteDb.page_bytes(db: SqliteDb, pgno: u32) -> [u8] from { db } fails { Bad } { sqlite_page_bytes(db, pgno)? }
 
 /// Traverses a SQLite table B-tree rooted at `pgno` in key order, appending matching decoded rows to `out`.
 priv fn SqliteDb.scan_btree(
@@ -220,7 +222,7 @@ priv fn SqliteDb.scan_btree(
 }
 
 /// Follows an overflow page chain to append `need` remaining payload bytes into `buf`.
-priv fn SqliteDb.read_overflow(db: SqliteDb, first_pg: u32, need: u64, mut buf: Vec<u8>) fails { Bad } {
+priv fn sqlite_read_overflow(db: SqliteDb, first_pg: u32, need: u64, mut buf: Vec<u8>) fails { Bad } {
     let pg: u32 = first_pg
     let left: u64 = need
     let hops: u64 = 0
@@ -229,7 +231,7 @@ priv fn SqliteDb.read_overflow(db: SqliteDb, first_pg: u32, need: u64, mut buf: 
         if pg == 0 { fail .Corrupt { what: "truncated SQLite overflow chain" } }
         hops += 1
         if hops > MAX_OVERFLOW_PAGES { fail .Corrupt { what: "SQLite overflow chain cycle" } }
-        let page: [u8] = db.page_bytes(pg)?
+        let page: [u8] = sqlite_page_bytes(db, pg)?
         let next_pg: u32 = be_u32(page, 0)
         let take: u64 = std.num.min(left, chunk_cap)
         buf.push_bytes(page[4..4 + take])
@@ -237,6 +239,7 @@ priv fn SqliteDb.read_overflow(db: SqliteDb, first_pg: u32, need: u64, mut buf: 
         pg = next_pg
     }
 }
+priv fn SqliteDb.read_overflow(db: SqliteDb, first_pg: u32, need: u64, mut buf: Vec<u8>) fails { Bad } { sqlite_read_overflow(db, first_pg, need, mut buf)? }
 
 /// Byte width in payload for a SQLite serial type.
 priv fn serial_byte_len(st: u64) -> u64 fails { Bad } {

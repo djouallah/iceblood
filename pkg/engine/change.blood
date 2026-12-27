@@ -267,6 +267,7 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
     if change_temps(j, s, mut lake, pool)? is .Some(n) { return if n is .Some(k) { counted(j, k, pool)? } else { nothing(j, pool)? } }
     if !lake.writes { fail .ReadOnly }
     lake.guard(s)?
+    if try_change_ducklake(j, s, mut lake, pool)? is .Some(ans) { return ans }
     match s {
         .CreateTable { make } => {
             let n: Option<u64> = create_table(j, lake.lightly(sql.CreateTable { name: lake.name_to_make(make.name), ..make.clone() }), mut lake, pool)?

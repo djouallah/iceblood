@@ -259,7 +259,7 @@ test "DuckLake catalog ATTACH, read_ducklake, pruning, deletes, inlined data, de
         assert said_in("$a_type; select sum(id) from lake.sales.orders where region = 'ap'")?[0].starts_with("! ")
         assert said_in("$a_type; select * from lake.main.secret_tbl")?[0].contains("encryption_key")
         assert said_in("$a_type; select * from lake.sales.nope")?[0].contains("nope")
-        assert said_in("$a_type; insert into lake.sales.orders values (1, 'eu', 10, 'x')")?[0].contains("only be read")
+        assert said_in("attach '$cat' as lake (type ducklake, read_only); insert into lake.sales.orders values (1, 'eu', 10, 'x')")?[0].contains("READ_ONLY")
         assert said_in("select * from read_ducklake('$cat', table => 'sales.orders', bogus => '1')")?[0].contains("bogus")
 
         std.sys.Fs.remove_tree(d)?
@@ -492,6 +492,78 @@ test "DuckLake encrypted Parquet data files and delete files decrypt end-to-end"
         }
         // Wrong key fails authentication even after a valid-key scan of the same file path (no cross-key footer cache leak).
         assert said_in("$a; select id from lake.main.enc order by id; select id from lake.main.bad_key")?[0].contains("authentication failed")
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "DuckLake SQLite catalog supports DDL, DML, views, schema evolution, and time travel" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let cat: str = "$d/lake.sqlite"
+        let data: str = "$d/data"
+        let a: str = "attach 'ducklake:sqlite:$cat' as dl (data_path '$data')"
+
+        // Auto-init catalog on first DDL, create schema & table, insert rows.
+        assert said_in("$a; create schema dl.sales; create table dl.sales.items (id bigint not null, name varchar, price double); insert into dl.sales.items values (1, 'apple', 1.5), (2, 'banana', 2.0), (3, 'cherry', 3.5); select id, name, price from dl.sales.items order by id")? == ["1|apple|1.5", "2|banana|2.0", "3|cherry|3.5"]
+
+        // Partial delete -> position-delete Parquet, then second partial delete on same file -> merged delete file.
+        assert said_in("$a; delete from dl.sales.items where id = 2; select id from dl.sales.items order by id")? == ["1", "3"]
+        assert said_in("$a; delete from dl.sales.items where id = 1; select id from dl.sales.items order by id")? == ["3"]
+
+        // UPDATE + MERGE + INSERT OVERWRITE + RETURNING.
+        assert said_in("$a; update dl.sales.items set price = 4.25 where id = 3; select id, name, price from dl.sales.items order by id")? == ["3|cherry|4.25"]
+        assert said_in("$a; merge into dl.sales.items as t using (values (3, 'cherry', 5.0), (4, 'date', 6.0)) as s(id, name, price) on t.id = s.id when matched then update set price = s.price when not matched then insert (id, name, price) values (s.id, s.name, s.price); select id, name, price from dl.sales.items order by id")? == ["3|cherry|5.0", "4|date|6.0"]
+        assert said_in("$a; insert into dl.sales.items values (5, 'elderberry', 7.5) returning id, name")? == ["5|elderberry"]
+
+        // Schema evolution: ADD COLUMN with default, RENAME COLUMN, DROP COLUMN, RENAME TABLE.
+        assert said_in("$a; alter table dl.sales.items add column tag varchar default 'fresh'; alter table dl.sales.items rename column name to label; select id, label, tag from dl.sales.items order by id")? == ["3|cherry|fresh", "4|date|fresh", "5|elderberry|fresh"]
+        assert said_in("$a; alter table dl.sales.items drop column price; alter table dl.sales.items rename to products; select id, label, tag from dl.sales.products order by id")? == ["3|cherry|fresh", "4|date|fresh", "5|elderberry|fresh"]
+
+        // Views: CREATE, query, RENAME, COMMENT, DROP.
+        assert said_in("$a; create view dl.sales.v_prod (pid, pname) as select id, label from products where id >= 4; select pid, pname from dl.sales.v_prod order by pid")? == ["4|date", "5|elderberry"]
+        assert said_in("$a; alter view dl.sales.v_prod rename to v_top; comment on view dl.sales.v_top is 'top products'; select pid, pname from dl.sales.v_top order by pid")? == ["4|date", "5|elderberry"]
+        assert said_in("$a; drop view dl.sales.v_top")? == []
+
+        // CTAS + INSERT OVERWRITE + TRUNCATE + time travel.
+        assert said_in("$a; create table dl.main.snap as select i::bigint as id, (i * 10)::bigint as v from range(4) t(i); select count(*) from dl.main.snap")? == ["4"]
+        assert said_in("$a; insert overwrite dl.main.snap select 99::bigint as id, 990::bigint as v; select id, v from dl.main.snap")? == ["99|990"]
+        assert said_in("$a; truncate table dl.main.snap; select count(*) from dl.main.snap")? == ["0"]
+        // Snapshot 3 was the first insert of 3 rows into dl.sales.items (before any deletes/alters).
+        assert said_in("$a; select id, name from dl.sales.items at (version => 3) order by id")? == ["1|apple", "2|banana", "3|cherry"]
+
+        // DROP SCHEMA refuses non-empty without CASCADE, succeeds with CASCADE.
+        assert said_in("$a; drop schema dl.sales")?[0].contains("not empty")
+        assert said_in("$a; drop schema dl.sales cascade; show tables from dl")? == ["snap"]
+
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "DuckLake encrypted writes produce PARE files and READ_ONLY blocks writes" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = files_dir()
+        let cat: str = "$d/enc.sqlite"
+        let data: str = "$d/data"
+        let a: str = "attach 'ducklake:sqlite:$cat' as enc (data_path '$data', encrypted true)"
+
+        assert said_in("$a; create table enc.main.secrets (id bigint, msg varchar); insert into enc.main.secrets values (1, 'one'), (2, 'two'), (3, 'three'); delete from enc.main.secrets where id = 2; select id, msg from enc.main.secrets order by id")? == ["1|one", "3|three"]
+
+        // Every written Parquet data and delete file on disk must have PARE magic.
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("$data/main/secrets")?
+        let checked: u64 = 0
+        for e in entries {
+            if !e.name.ends_with(".parquet") { continue }
+            let raw: Vec<u8> = std.sys.Fs.read("$data/main/secrets/${e.name}")?
+            assert raw.len() >= 8 && raw[0..4] == ['P', 'A', 'R', 'E'] && raw[raw.len() - 4..raw.len()] == ['P', 'A', 'R', 'E']
+            checked += 1
+        }
+        assert checked == 2
+
+        // Re-attaching READ_ONLY allows reads but refuses writes.
+        let ro: str = "attach 'ducklake:sqlite:$cat' as ro_dl (read_only)"
+        assert said_in("$ro; select id, msg from ro_dl.main.secrets order by id")? == ["1|one", "3|three"]
+        assert said_in("$ro; insert into ro_dl.main.secrets values (4, 'four')")?[0].contains("READ_ONLY")
 
         std.sys.Fs.remove_tree(d)?
     }

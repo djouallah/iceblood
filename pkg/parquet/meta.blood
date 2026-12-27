@@ -1650,6 +1650,12 @@ priv fn parse_page_header(data: [u8], offset: u64) -> (PageHeader, u64) fails { 
     (move hdr, end)
 }
 
+/// Returns `(header_end, body_end, is_dict)` for the Parquet page starting at `offset` in `data`.
+pub fn page_header_bounds(data: [u8], offset: u64) -> (u64, u64, bool) fails { Error } {
+    let (hdr, end) = parse_page_header(data, offset)?
+    (end, end + hdr.compressed_page_size.to_u64(), hdr.page_type == .DictionaryPage)
+}
+
 /// Decode a standalone decrypted Parquet `PageHeader` buffer (without trailing page payload bytes).
 priv fn parse_page_header_bytes(data: [u8]) -> PageHeader fails { Error } {
     decode_page_header_at(data, 0)?.0

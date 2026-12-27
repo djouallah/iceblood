@@ -293,43 +293,50 @@ SELECT * FROM lake.items;             -- s3://bucket/tables/items.json
 - **Statements**: `USE`, `SHOW TABLES`, `SHOW SCHEMAS`, `SHOW DATABASES`, `DESCRIBE`, `SUMMARIZE`, `information_schema`, `duckdb_*()` functions, and joins with Iceberg tables work. `ATTACH` contacts nobody, and directories are listed only by statements that list schemas or tables.
 - **Time travel**: [`AT (VERSION => ...)`](tables.md#time-travel-and-branching) and the other forms work if the format supports them.
 - **Transactions**: A transaction reads each attached table at the version it first opened.
-- **Read-only**: Statements that would change an attached table or schema fail, as do snapshots, metadata tables, and maintenance procedures, which are Iceberg's.
+- **Read-only**: Non-DuckLake attached formats (such as `listing`) are read-only; Iceberg snapshots, metadata tables, and maintenance procedures apply only to Iceberg catalogs.
 
 | Option | Description |
 |---|---|
 | `TYPE` | Name of the format |
 | `DEFAULT_SCHEMA` | Schema of names without one (default: `main`) |
-| `READ_ONLY` | Accepted; always the case |
+| `READ_ONLY` / `READ_WRITE` | Access mode (`ducklake` defaults to `READ_WRITE`; other formats are always read-only) |
 | Others | Passed to the format, which refuses those it doesn't know |
 
 Storage credentials come from the environment or the [storage secret](#storage-secrets) whose `SCOPE` matches the path; `SECRET` isn't accepted.
 
 ### DuckLake
 
-[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite, DuckDB, PostgreSQL, or MySQL can be read, not written:
+[DuckLake](https://ducklake.select) 1.0 and 1.1 catalogs in SQLite, PostgreSQL, and MySQL can be read and written; catalogs stored in DuckDB database files are read-only:
 
 ```sql
-ATTACH 'ducklake:sqlite:/data/catalog.sqlite' AS lake;
+ATTACH 'ducklake:sqlite:/data/catalog.sqlite' AS lake (DATA_PATH '/data/files/');
+ATTACH 'ducklake:sqlite:/data/encrypted.sqlite' AS enc (DATA_PATH '/data/enc/', ENCRYPTED true);
 ATTACH 'ducklake:/data/catalog.ducklake' AS local_lake;
-ATTACH 's3://bucket/catalog.sqlite' AS shared (TYPE ducklake, DATA_PATH 's3://bucket/data/');
-ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=reader sslmode=verify-full' AS pg;
-ATTACH 'ducklake:mysql:host=db.example.com db=lake user=reader ssl_mode=verify_identity' AS my;
+ATTACH 's3://bucket/catalog.sqlite' AS shared (TYPE ducklake, DATA_PATH 's3://bucket/data/', READ_ONLY);
+ATTACH 'ducklake:postgres:host=db.example.com dbname=lake user=writer sslmode=verify-full' AS pg;
+ATTACH 'ducklake:mysql:host=db.example.com db=lake user=writer ssl_mode=verify_identity' AS my;
 
-SELECT * FROM lake.sales.orders AT (VERSION => 5);
+CREATE SCHEMA lake.sales;
+CREATE TABLE lake.sales.orders (id BIGINT NOT NULL, amount DOUBLE);
+INSERT INTO lake.sales.orders VALUES (1, 10.5), (2, 20.0);
+DELETE FROM lake.sales.orders WHERE id = 1;
+
+SELECT * FROM lake.sales.orders AT (VERSION => 3);
 SELECT * FROM read_ducklake('/data/catalog.sqlite', table => 'sales.orders', timestamp => '2025-06-01 00:00:00+00');
 ```
 
-- **Consistency**: A statement reads its tables from one state of the catalog: one repeatable-read transaction in PostgreSQL or MySQL, one copy of the file and its write-ahead log in SQLite or DuckDB. DuckDB can write to the catalog meanwhile. No lock is taken.
+- **Consistency**: A read sees one state of the catalog: one repeatable-read transaction in PostgreSQL or MySQL, one copy of the file and its write-ahead log in SQLite or DuckDB. DuckDB can write to the catalog meanwhile. No lock is taken on reads.
+- **Writes**: SQLite (local file, initialized automatically as DuckLake 1.1 if absent), PostgreSQL, and MySQL catalogs support `CREATE`/`DROP SCHEMA`, `CREATE`/`DROP`/`ALTER TABLE` (including CTAS, `CREATE OR REPLACE`, `ADD`/`DROP`/`RENAME COLUMN`, `SET`/`DROP DEFAULT`, `SET`/`DROP NOT NULL`, `SET DATA TYPE`, `RENAME TO`, comments), `CREATE`/`ALTER`/`DROP`/`COMMENT ON VIEW`, `INSERT` (including `INSERT OVERWRITE` and `RETURNING`), `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`. Deletes emit merged position-delete Parquet files (or expire whole data files and inlined rows). When `ENCRYPTED true` is set on the catalog (or on `ATTACH`), newly written data and delete Parquet files use AES-GCM-V1 (`PARE`). Attach with `READ_ONLY` to reject mutations.
 - **Rows**: Data files (including AES-GCM encrypted Parquet files), rows and deletes that are inlined in the catalog, delete files (including encrypted Parquet delete files), deletion vectors, files merged from several snapshots, and files that were added with `ducklake_add_data_files`.
 - **Pruning**: By column statistics, and by partitions of `identity`, `bucket`, and `year`. `month`, `day`, and `hour` repeat every year, so files are only skipped by their statistics.
-- **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema or MySQL database that holds the catalog, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
+- **Options**: `DATA_PATH` in place of the catalog's own, `META_SCHEMA` for the PostgreSQL schema or MySQL database that holds the catalog, `ENCRYPTED` to enable AES-GCM-V1 Parquet encryption on new catalogs, `READ_ONLY` / `READ_WRITE`, and `VERSION` or `TIMESTAMP` for the snapshot of every table.
 - **Data files**: Those of a local catalog can be anywhere. A catalog that comes from an object store can only name local files if `DATA_PATH` is local.
-- **DuckDB**: `ducklake:duckdb:/path/catalog.ducklake`, or bare `ducklake:/path/catalog.ducklake` / `read_ducklake('/path/catalog.ducklake', ...)` (auto-detected by the `DUCK` header magic). Verifies block and header checksums and replays `.wal` / `.checkpoint.wal` logs without taking a lock. Encrypted DuckDB database files aren't supported.
+- **DuckDB**: `ducklake:duckdb:/path/catalog.ducklake`, or bare `ducklake:/path/catalog.ducklake` / `read_ducklake('/path/catalog.ducklake', ...)` (auto-detected by the `DUCK` header magic). Verifies block and header checksums and replays `.wal` / `.checkpoint.wal` logs without taking a lock. Read-only; encrypted DuckDB database files aren't supported.
 - **PostgreSQL**: A connection string or a `postgres://` URL with [libpq's names](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-PARAMKEYWORDS). `PGPASSWORD` and the other variables fill in what it leaves out. TLS is 1.3 only. `sslmode` is `prefer` unless set, as in libpq, which checks no certificate: use `verify-full` outside of a trusted network, with `sslrootcert` for a private authority. Messages and `duckdb_databases()` never show the password.
 - **MySQL**: `ducklake:mysql:host=... port=... user=... password=... db=...` or `mysql://user:pass@host:port/db`. Supports `caching_sha2_password` (fast auth and TLS full auth) and `mysql_native_password`, over TLS 1.3 (`ssl_mode` defaults to `prefer`; use `verify_identity` with `ssl_ca` outside of a trusted network). Messages and `duckdb_databases()` never show the password.
 - **Values that DuckLake rounds**: `HUGEINT` and `UHUGEINT` columns are doubles in DuckLake's files, `TIMETZ` is in UTC, and `INTERVAL` in milliseconds. A value that is still in the catalog and would change on the way to a file is refused, until `ducklake_flush_inlined_data` has moved it.
 - **Views**: Views written in DuckDB SQL work, including explicit column aliases, comments, nested views, `SHOW TABLES`, `duckdb_views()`, `COPY FROM DATABASE`, and `AT (VERSION => ...)` / `AT (TIMESTAMP => ...)`.
-- **Not supported**: Branches and tags.
+- **Not supported**: Writes to DuckDB-backed or remote-object-store SQLite catalogs, branches, and tags.
 
 ## Table name resolution and `--folder` mode
 

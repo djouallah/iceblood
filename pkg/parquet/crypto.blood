@@ -157,7 +157,7 @@ priv fn decode_file_crypto_metadata(data: [u8], mut cur: ThriftCursor) -> (Vec<u
 
 /// Decrypts one AES-GCM module `[u32 LE len][12B nonce][ciphertext][16B tag]` at `data[offset..]`.
 /// Writes plaintext into `out` (replacing any prior contents) and returns the offset after the module.
-priv fn decrypt_module_at(data: [u8], offset: u64, key: [u8], aad: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
+pub fn decrypt_module_at(data: [u8], offset: u64, key: [u8], aad: [u8], mut out: Vec<u8>) -> u64 fails { Error } {
     if offset > data.len() || data.len() - offset < 4 { fail .Truncated }
     let mod_len: u64 = std.bytes.load_u32_le(data, offset).to_u64()
     if mod_len < GCM_NONCE_LEN + GCM_TAG_LEN { fail .InvalidPage }
