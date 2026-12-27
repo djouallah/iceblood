@@ -224,7 +224,11 @@ pub fn cherry_pick(mut o: Open, id: i64, mut cat: Vec<catalog.Catalog>, pool: ob
         if k > 0 { o = o.again(mut cat, pool)? }
         let done: Result<(), LedgerError> = try pick_once(mut o, id, mut cat, pool)
         match done {
-            .Ok(_) => return snapshot_id(o.again(mut cat, pool)?) ?? id,
+            .Ok(_) => {
+                // Picked all the same if the table was dropped or replaced since.
+                let now: Open = o.again(mut cat, pool) catch { LedgerError.NoTable { .. } | LedgerError.Conflict { .. } => return id, e => fail e }
+                return snapshot_id(now) ?? id
+            }
             .Err(.Catalog { error }) => {
                 // It may have refused because the snapshot is gone.
                 if find_snap(o.again(mut cat, pool)?.snaps()?, id) is .None { fail unknown_snapshot(id) }

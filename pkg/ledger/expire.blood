@@ -179,7 +179,11 @@ pub fn expire(mut o: Open, asked: Expiry, now: i64, mut cat: Vec<catalog.Catalog
     })?
     let out = Expired { snapshots: count }
     if count == 0 || !x.files { return out }
-    let after: Open = o.again(mut cat, pool)?
+    let after: Open = o.again(mut cat, pool) catch {
+        // The snapshots are gone, whoever dropped or replaced the table since. Which files are still needed can't be told any more.
+        LedgerError.NoTable { .. } | LedgerError.Conflict { .. } => return out,
+        e => fail e,
+    }
     clean_up(before, after, mut out, pool)?
     out
 }

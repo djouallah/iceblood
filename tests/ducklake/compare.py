@@ -129,8 +129,8 @@ class Round:
     def step(self):
         r = self.r
         t = r.choice(list(self.cols))
-        k = r.choices(["insert", "big", "delete", "update", "add", "drop", "rename", "widen", "part", "sort", "merge", "flush", "rewrite", "expire", "txn", "nn", "file", "view"],
-                      [8, 5, 5, 3, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2, 1, 2, 2])[0]
+        k = r.choices(["insert", "big", "delete", "update", "add", "drop", "rename", "widen", "part", "sort", "merge", "flush", "rewrite", "expire", "txn", "nn", "file", "view", "over"],
+                      [8, 5, 5, 3, 2, 1, 1, 1, 2, 1, 2, 2, 1, 1, 2, 1, 2, 2, 2])[0]
         if k == "insert": self.try_run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(1, 9))}")
         elif k == "big": self.try_run(f"INSERT INTO lake.{t} VALUES {self.rows(t, r.randint(20, 150))}")
         elif k == "delete": self.try_run(f"DELETE FROM lake.{t} WHERE {self.where(t)}")
@@ -181,6 +181,14 @@ class Round:
             else:
                 q = f"CREATE OR REPLACE VIEW lake.{vn} AS SELECT id FROM lake.{t} WHERE id % {r.randint(2, 5)} = 0"
             if self.try_run(q) and vn not in self.views: self.views.append(vn)
+        elif k == "over":
+            # Views that read views, or a table at a version of its own beside the current one.
+            vn = r.choice(["w0", "w1"])
+            now = self.db.sql("SELECT max(snapshot_id) FROM ducklake_snapshots('lake')").fetchall()[0][0]
+            old = f"lake.{t} AT (VERSION => {r.randint(max(1, now - 3), now)})"
+            q = r.choice([f"SELECT id FROM {old}", f"SELECT id, (SELECT count(*) FROM {old}) n FROM lake.{t}", f"SELECT id FROM lake.{t} WHERE id NOT IN (SELECT id FROM {old} WHERE id IS NOT NULL)"]
+                         + [f"SELECT count(*) n FROM lake.{v} a, {old} b" for v in self.views if v[0] == "v"])
+            if self.try_run(f"CREATE OR REPLACE VIEW lake.{vn} AS {q}") and vn not in self.views: self.views.append(vn)
 
     def add_file(self, t):
         """Adds a Parquet file made elsewhere, which may have field ids of its own, miss columns or have some in its path."""
