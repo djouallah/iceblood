@@ -284,6 +284,6 @@ Iceberg tables are exchanged with other engines: Spark, Trino and PyIceberg read
 - **Cloud services**: AWS S3 Tables has been tested live, read-only. GCS and Azure have only been tested against emulators.
 - **Operators that can't spill**: non-equi joins, `list()` without `GROUP BY`, and some window functions over whole partitions.
 - **Writes**: always merge-on-read. No copy-on-write, no equality deletes.
-- **First runs**: TPC-H SF10 from local files is slower than Quixote on the first run.
+- **First runs**: from local files, iceblood was slower than Quixote on the first run of TPC-H SF10 when last measured, with an older build. At SF100 it is [faster on 20 of 22 queries](../../docs/benchmarks/local-parquet.md#first-runs).
 
 [All limitations](../../README.md#current-limitations)
