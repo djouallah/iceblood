@@ -95,21 +95,38 @@ priv fn read_image(path: str) -> Image needs { std.sys.Fs, objstore.Host } fails
     fail corrupt("another process is changing this SQLite file, or crashed while it did: opening the file with DuckDB or SQLite repairs that")
 }
 
-/// The catalog at `path`, and what tells later whether it has changed.
+/// The catalog at `path`, and what tells later whether it has changed. Auto-detects DuckDB (`DUCK` at offset 8) vs SQLite.
 priv fn open_sqlite(path: str, pool: objstore.Pool) -> (Store, Stamp) needs { std.sys.Fs, objstore.Host } fails { Bad } {
-    let Image { file, log, stamp } = if objstore.is_local(path) { read_image(objstore.local_path(path).clone())? } else {
-        let docs: Vec<Vec<u8>> = pool.read_all([path.clone()]) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
-        let file: Vec<u8> = std.mem.take(mut docs[0])
-        let sum: Vec<u8> = std.crypto.sha256(file).to_vec()
-        Image { file: move file, log: [], stamp: Stamp { head: move sum } }
+    if objstore.is_local(path) {
+        let local: str = objstore.local_path(path).clone()
+        let magic: Vec<u8> = piece(local, 0, 16) ?? []
+        if is_duckdb_bytes(magic) { return open_duckdb_at(path, pool)? }
+        let Image { file, log, stamp } = read_image(local)?
+        if is_duckdb_bytes(file) { return open_duckdb_at(path, pool)? }
+        let db: SqliteDb = open_db(move file, move log)?
+        stamp.next = db.log_end
+        return (Store { db: .Some(move db) }, move stamp)
     }
-    let db: SqliteDb = open_db(move file, move log)?
+    let docs: Vec<Vec<u8>> = pool.read_all([path.clone()]) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    let file: Vec<u8> = std.mem.take(mut docs[0])
+    let sum: Vec<u8> = std.crypto.sha256(file).to_vec()
+    let stamp = Stamp { head: move sum }
+    if is_duckdb_bytes(file) {
+        let duck: DuckDb = open_duckdb(move file, [], [])?
+        return (Store { duck: .Some(move duck) }, move stamp)
+    }
+    let db: SqliteDb = open_db(move file, [])?
     stamp.next = db.log_end
     (Store { db: .Some(move db) }, move stamp)
 }
 
 /// Whether the catalog is as it was, without reading more of it than that takes. An object in a store is read, and then used if it isn't.
 priv fn sqlite_since(path: str, had: Option<Stamp>, pool: objstore.Pool) -> Option<(Store, Stamp)> needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if objstore.is_local(path) {
+        let local: str = objstore.local_path(path).clone()
+        let magic: Vec<u8> = piece(local, 0, 16) ?? []
+        if is_duckdb_bytes(magic) { return duckdb_since(path, had, pool)? }
+    }
     if had is .Some(s) && objstore.is_local(path) && is_fresh(objstore.local_path(path).clone(), s) { return .None }
     let (store, stamp) = open_sqlite(path, pool)?
     if had == .Some(stamp.clone()) {
@@ -118,3 +135,83 @@ priv fn sqlite_since(path: str, had: Option<Stamp>, pool: objstore.Pool) -> Opti
     }
     .Some((move store, move stamp))
 }
+
+// ---- DuckDB lock-free snapshot reader ----
+
+priv struct DuckImage {
+    priv file: Vec<u8>,
+    priv wal: Vec<u8>,
+    priv ckpt_wal: Vec<u8>,
+    priv stamp: Stamp,
+}
+
+priv fn duck_stamp_of(path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    // Capture MainHeader (0..64) + both DatabaseHeaders (4096..4160, 8192..8256) so any checkpoint increments iteration.
+    let head: Vec<u8> = piece(path, 0, 64)?
+    head.push_bytes(piece(path, DUCK_DB_HDR1, 64) ?? [])
+    head.push_bytes(piece(path, DUCK_DB_HDR2, 64) ?? [])
+    let wal_path: str = "$path.wal"
+    let wal_len: u64 = 0
+    let wal_head: Vec<u8> = []
+    if (try std.sys.Fs.stat(wal_path)) is .Ok(wst) {
+        wal_len = wst.len
+        wal_head = piece(wal_path, 0, 32) ?? []
+    }
+    let ckpt_len: u64 = if (try std.sys.Fs.stat("$path.checkpoint.wal")) is .Ok(cst) { cst.len } else { 0 }
+    Stamp {
+        head: move head,
+        len: st.len,
+        changed: "${st.modified}|$wal_len|$ckpt_len",
+        log: move wal_head,
+        next: wal_len,
+    }
+}
+
+priv fn is_duck_fresh(path: str, s: Stamp) -> bool needs { std.sys.Fs } {
+    let Ok(now) = try duck_stamp_of(path) else { return false }
+    now == s
+}
+
+priv fn read_duck_image(path: str) -> DuckImage needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    for i in 0..TRIES {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(WAIT_MS)) }
+        let before: Stamp = duck_stamp_of(path) catch { _ => fail .Scan { error: .Store { error: .Local { path: path.clone() } } } }
+        let file: Vec<u8> = std.sys.Fs.read(path) catch { _ => fail .Scan { error: .Store { error: .Local { path: path.clone() } } } }
+        let wal: Vec<u8> = std.sys.Fs.read("$path.wal") ?? []
+        let ckpt_wal: Vec<u8> = std.sys.Fs.read("$path.checkpoint.wal") ?? []
+        let Ok(after) = try duck_stamp_of(path) else { continue }
+        // If either DatabaseHeader changed, a checkpoint ran while reading — retry.
+        if after.head != before.head || after.len != before.len { continue }
+        // If the WAL vanished, restarted with different prefix, or appeared after we started, retry.
+        if before.next > 0 && (after.next < before.next || wal.len() < before.next || after.log != before.log) { continue }
+        if before.next == 0 && after.next > 0 { continue }
+        if wal.len() >= 32 && after.log.len() >= 32 && wal[0..32] != after.log[0..32] { continue }
+        return DuckImage { file: move file, wal: move wal, ckpt_wal: move ckpt_wal, stamp: move after }
+    }
+    fail corrupt("another process is checkpointing this DuckDB catalog file: try again")
+}
+
+priv fn open_duckdb_at(path: str, pool: objstore.Pool) -> (Store, Stamp) needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    let DuckImage { file, wal, ckpt_wal, stamp } = if objstore.is_local(path) {
+        read_duck_image(objstore.local_path(path).clone())?
+    } else {
+        let docs: Vec<Vec<u8>> = pool.read_all([path.clone()]) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+        let file: Vec<u8> = std.mem.take(mut docs[0])
+        let sum: Vec<u8> = std.crypto.sha256(file).to_vec()
+        DuckImage { file: move file, wal: [], ckpt_wal: [], stamp: Stamp { head: move sum } }
+    }
+    let duck: DuckDb = open_duckdb(move file, wal, ckpt_wal)?
+    (Store { duck: .Some(move duck) }, move stamp)
+}
+
+priv fn duckdb_since(path: str, had: Option<Stamp>, pool: objstore.Pool) -> Option<(Store, Stamp)> needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    if had is .Some(s) && objstore.is_local(path) && is_duck_fresh(objstore.local_path(path).clone(), s) { return .None }
+    let (store, stamp) = open_duckdb_at(path, pool)?
+    if had == .Some(stamp.clone()) {
+        close_store(move store)
+        return .None
+    }
+    .Some((move store, move stamp))
+}
+

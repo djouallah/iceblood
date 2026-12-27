@@ -59,6 +59,7 @@ class Round:
         self.db.sql("SET TimeZone='UTC'")
         self.pg = args.postgres
         self.my = args.mysql
+        self.duckdb = args.duckdb
         inline = self.r.choice([0, 10, 10, 100])
         if self.pg:
             self.schema = f"dl{seed}"
@@ -74,6 +75,9 @@ class Round:
             self.db.sql(f"DROP SCHEMA IF EXISTS raw.{self.schema}")
             self.target = f"ducklake:mysql:{self.my}"
             extra = f", METADATA_SCHEMA '{self.schema}'"
+        elif self.duckdb:
+            self.target = f"ducklake:duckdb:{self.dir}/c.ducklake"
+            extra = ""
         else:
             self.target = f"ducklake:sqlite:{self.dir}/c.sqlite"
             extra = ""
@@ -256,6 +260,8 @@ class Round:
         return parts, p.stderr.strip()
 
     def check(self):
+        if self.duckdb and self.r.random() < 0.4:
+            self.try_run("CHECKPOINT __ducklake_metadata_lake")
         qs = self.questions()
         want = []
         for q in list(qs):
@@ -286,6 +292,7 @@ def main():
     a.add_argument("iceblood")
     a.add_argument("--postgres")
     a.add_argument("--mysql")
+    a.add_argument("--duckdb", action="store_true")
     a.add_argument("--rounds", type=int, default=20)
     a.add_argument("--seed", type=int, default=1)
     a.add_argument("--steps", type=int, default=24)

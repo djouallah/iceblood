@@ -12,5 +12,6 @@ Package {
         Dep { name: "pqwrite", source: .Path { path: "../pqwrite" } }
         Dep { name: "pgclient", source: .Path { path: "../pgclient" } }
         Dep { name: "mysqlclient", source: .Path { path: "../mysqlclient" } }
+        Dep { name: "variant", source: .Path { path: "../variant" } }
     ]
 }
