@@ -23,6 +23,7 @@ pub enum PgCompatAction {
     LocalUtility {
         tag: str
         set_guc: Option<(str, str)>
+        set_local: bool = false
         reset_guc: Option<str>
         reset_all: bool
         deallocate_all: bool
@@ -388,10 +389,14 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
     let cur: str = rest.trim().clone()
     let (w1, r1) = split_first_word(cur)
     let u1: str = std.text.upper(w1)
+    let is_local: bool = u1 == "LOCAL"
     if u1 == "SESSION" || u1 == "LOCAL" {
         let (w2, r2) = split_first_word(r1)
         let u2: str = std.text.upper(w2)
-        if u2 == "CHARACTERISTICS" || u2 == "AUTHORIZATION" {
+        if u2 == "AUTHORIZATION" {
+            return .Forbidden { sqlstate: "42501", message: "permission denied to set parameter \"session_authorization\"" }
+        }
+        if u2 == "CHARACTERISTICS" {
             return local_utility("SET")
         }
         cur = r1
@@ -402,6 +407,7 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
         return .LocalUtility {
             tag: "SET",
             set_guc: .Some(("client_encoding", val)),
+            set_local: false,
             reset_guc: .None,
             reset_all: false,
             deallocate_all: false,
@@ -421,6 +427,7 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
             return .LocalUtility {
                 tag: "SET",
                 set_guc: .Some(("TimeZone", norm)),
+                set_local: is_local,
                 reset_guc: .None,
                 reset_all: false,
                 deallocate_all: false,
@@ -449,6 +456,12 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
         }
     }
     let low_name: str = std.text.lower(unquote_sql_val(name_raw))
+    if low_name == "is_superuser" {
+        return .Forbidden { sqlstate: "22023", message: "parameter \"is_superuser\" cannot be changed" }
+    }
+    if low_name == "session_authorization" {
+        return .Forbidden { sqlstate: "42501", message: "permission denied to set parameter \"session_authorization\"" }
+    }
     let val: str = unquote_sql_val(val_raw)
     if low_name == "client_encoding" {
         let up_v: str = std.text.upper(val)
@@ -458,6 +471,7 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
         return .LocalUtility {
             tag: "SET",
             set_guc: .Some(("client_encoding", "UTF8")),
+            set_local: is_local,
             reset_guc: .None,
             reset_all: false,
             deallocate_all: false,
@@ -470,6 +484,7 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
     .LocalUtility {
         tag: "SET",
         set_guc: .Some((canon, val)),
+        set_local: is_local,
         reset_guc: .None,
         reset_all: false,
         deallocate_all: false,
@@ -481,7 +496,7 @@ priv fn handle_pg_set(rest: str) -> PgCompatAction {
 
 priv fn handle_pg_show(rest: str, sess: pgwire.SessionState) -> Option<PgCompatAction> {
     let target_raw: str = unquote_sql_val(rest)
-    let low: str = std.text.lower(target_raw)
+    let low: str = collapse_spaces_lower(target_raw)
     if low.len() == 0 { return .None }
     // Don't hijack DuckDB `SHOW TABLES` / `SHOW DATABASES` / `SHOW SCHEMAS` / `SHOW <table_name>`
     if low == "tables" || low == "databases" || low == "schemas" || low == "indexes" || low.starts_with("all tables") {
@@ -517,12 +532,19 @@ priv fn handle_pg_show(rest: str, sess: pgwire.SessionState) -> Option<PgCompatA
         "server_encoding" => .Some("UTF8"),
         "integer_datetimes" => .Some("on"),
         "max_identifier_length" => .Some("63"),
+        "transaction isolation level" => sess.get_guc("transaction_isolation"),
+        "time zone" => sess.get_guc("TimeZone"),
         _ => sess.get_guc(key),
     }
     let .Some(found) = val else { return .None }
+    let col_name: str = match low {
+        "transaction isolation level" => "transaction_isolation",
+        "time zone" => "TimeZone",
+        _ => low,
+    }
     .Some(.LocalRows {
         tag: "SHOW",
-        fields: [pgwire.FieldDesc.simple(low, pgwire.OID_TEXT)],
+        fields: [pgwire.FieldDesc.simple(col_name, pgwire.OID_TEXT)],
         rows: [[.Some(found)]],
     })
 }
@@ -535,6 +557,13 @@ priv fn handle_pg_probe_select(rest: str, sess: pgwire.SessionState, pid: i32) -
             tag: "SELECT",
             fields: [pgwire.FieldDesc.simple("version", pgwire.OID_TEXT)],
             rows: [[.Some("PostgreSQL $ver")]],
+        })
+    }
+    if compact == "pg_advisory_unlock_all()" || compact == "pg_catalog.pg_advisory_unlock_all()" {
+        return .Some(.LocalRows {
+            tag: "SELECT",
+            fields: [pgwire.FieldDesc.simple("pg_advisory_unlock_all", pgwire.OID_VOID)],
+            rows: [[.Some("")]],
         })
     }
     if compact == "current_database()" || compact == "pg_catalog.current_database()" {

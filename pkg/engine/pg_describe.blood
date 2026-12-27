@@ -162,6 +162,371 @@ priv fn columns_from_tuples(names: Vec<str>, types: Vec<exec.Type>, shapes: Vec<
     out
 }
 
+priv fn pg_type_from_sql_name(t: sql.TypeName) -> Option<exec.Type> {
+    if t.lists > 0 { return .None }
+    let low: str = std.text.lower(t.name)
+    match low {
+        "bool" | "boolean" => .Some(.Bool),
+        "tinyint" | "int1" => .Some(.Whole(.I8)),
+        "smallint" | "int2" | "short" => .Some(.Whole(.I16)),
+        "int" | "integer" | "int4" | "signed" => .Some(.Whole(.I32)),
+        "bigint" | "int8" | "long" => .Some(.Int),
+        "utinyint" | "uint1" => .Some(.Whole(.U8)),
+        "usmallint" | "uint2" => .Some(.Whole(.U16)),
+        "uinteger" | "uint4" => .Some(.Whole(.U32)),
+        "ubigint" | "uint8" => .Some(.Whole(.U64)),
+        "real" | "float" | "float4" => .Some(.Single),
+        "double" | "double precision" | "float8" => .Some(.Double),
+        "decimal" | "numeric" | "dec" => {
+            let p: u32 = if t.params.len() >= 1 && t.params[0] <= 38 { t.params[0].to_u32() } else { 38u32 }
+            let sc: u32 = if t.params.len() >= 2 && t.params[1] <= 38 { t.params[1].to_u32() } else { 0u32 }
+            .Some(.Decimal { precision: p, scale: sc })
+        }
+        "date" => .Some(.Date),
+        "time" => .Some(.Time),
+        "timetz" | "time with time zone" => .Some(.TimeTz),
+        "timestamp" | "datetime" | "timestamp without time zone" => .Some(.Timestamp),
+        "timestamptz" | "timestamp with time zone" => .Some(.TimestampTz),
+        "interval" => .Some(.Interval),
+        "uuid" => .Some(.Uuid),
+        "bytea" | "blob" | "binary" | "varbinary" => .Some(.Blob),
+        "json" | "jsonb" => .Some(.Json),
+        "bit" | "varbit" => .Some(.Bit),
+        "text" | "varchar" | "char" | "bpchar" | "character varying" | "string" | "name" => .Some(.Text),
+        _ => .None,
+    }
+}
+
+priv struct PgTableCols {
+    priv name: str
+    priv cols: Vec<(str, exec.Type)>
+}
+
+priv fn pg_collect_paths_ref(r: sql.TableRef, mut out: Vec<Vec<str>>) {
+    match r {
+        .Table { path, .. } | .Past { path, .. } => out.push(path.clone()),
+        .Derived { query, .. } => pg_collect_paths_query(query, mut out),
+        .Join { left, right, .. } => {
+            pg_collect_paths_ref(left, mut out)
+            pg_collect_paths_ref(right, mut out)
+        }
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sampled { source, .. } => pg_collect_paths_ref(source, mut out),
+        .Match { spec } => pg_collect_paths_ref(spec.input, mut out),
+        _ => {}
+    }
+}
+
+priv fn pg_collect_paths_body(b: sql.Body, mut out: Vec<Vec<str>>) {
+    match b {
+        .Select { select } => {
+            for f in select.from { pg_collect_paths_ref(f, mut out) }
+        }
+        .Set { left, right, .. } => {
+            pg_collect_paths_body(left, mut out)
+            pg_collect_paths_body(right, mut out)
+        }
+        .Nested { query } => pg_collect_paths_query(query, mut out),
+        .Values { .. } => {}
+    }
+}
+
+priv fn pg_collect_paths_query(q: sql.Query, mut out: Vec<Vec<str>>) {
+    for cte in q.with {
+        for cq in cte.query { pg_collect_paths_query(cq, mut out) }
+    }
+    pg_collect_paths_body(q.body, mut out)
+}
+
+priv fn pg_collect_paths_stmt(s: sql.Statement, mut out: Vec<Vec<str>>) {
+    match s {
+        .Query { query } | .Describe { query } | .Summarize { query } => pg_collect_paths_query(query, mut out),
+        .Explain { of, .. } => pg_collect_paths_stmt(of, mut out),
+        .Change { with, of, .. } => {
+            for cte in with {
+                for cq in cte.query { pg_collect_paths_query(cq, mut out) }
+            }
+            pg_collect_paths_stmt(of, mut out)
+        }
+        .Insert { name, query, .. } => {
+            out.push(name.clone())
+            for q in query { pg_collect_paths_query(q, mut out) }
+        }
+        .Update { name, from, .. } => {
+            out.push(name.clone())
+            for f in from { pg_collect_paths_ref(f, mut out) }
+        }
+        .Delete { name, using, .. } => {
+            out.push(name.clone())
+            for u in using { pg_collect_paths_ref(u, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn pg_load_table_cols(s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Vec<PgTableCols>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let paths: Vec<Vec<str>> = []
+    pg_collect_paths_stmt(s, mut paths)
+    let out: Vec<PgTableCols> = []
+    for p in paths {
+        if p.len() == 0 { continue }
+        let opened: Result<Vec<TableInfo>, Error> = try open_tables([p.clone()], mut lake, pool)
+        if opened is .Ok(infos) {
+            for ti in infos {
+                let cols: Vec<(str, exec.Type)> = []
+                for f in ti.table.fields {
+                    if f.inside || f.hidden { continue }
+                    let narrow: Option<exec.Type> = if f.typ is .Decimal { .. } { .None } else { whole_told(f) }
+                    let ct_opt: Option<exec.Type> = if f.id <= FIRST_CONSTANT && kind_named(f.label) is .Some(kind) {
+                        .Some(kind)
+                    } else if narrow is .Some(kind) {
+                        .Some(kind)
+                    } else {
+                        logical_type(f.typ)
+                    }
+                    if ct_opt is .Some(ct) {
+                        cols.push((std.text.lower(f.name), ct))
+                    }
+                }
+                let tname: str = std.text.lower(p[p.len() - 1])
+                out.push(PgTableCols { name: tname, cols: cols })
+            }
+        }
+    }
+    out
+}
+
+priv fn pg_lookup_col(tables: [PgTableCols], path: [str]) -> Option<exec.Type> {
+    if path.len == 0 { return .None }
+    let col: str = std.text.lower(path[path.len - 1])
+    if path.len >= 2 {
+        let tbl: str = std.text.lower(path[path.len - 2])
+        for t in tables {
+            if t.name == tbl {
+                for (cn, ct) in t.cols {
+                    if cn == col { return .Some(ct) }
+                }
+            }
+        }
+    }
+    for t in tables {
+        for (cn, ct) in t.cols {
+            if cn == col { return .Some(ct) }
+        }
+    }
+    .None
+}
+
+priv fn pg_lookup_table_cols(tables: [PgTableCols], name: [str]) -> Vec<(str, exec.Type)> {
+    if name.len == 0 { return [] }
+    let tname: str = std.text.lower(name[name.len - 1])
+    for t in tables {
+        if t.name == tname { return t.cols.clone() }
+    }
+    []
+}
+
+priv fn pg_expr_type(e: sql.Expr, tables: [PgTableCols]) -> Option<exec.Type> {
+    match e {
+        .Column { path, .. } => pg_lookup_col(tables, path),
+        .Cast { to, .. } => pg_type_from_sql_name(to),
+        .Bool(_) => .Some(.Bool),
+        .Text { .. } => .Some(.Text),
+        .Number { text } => if text.contains(".") || text.contains("e") || text.contains("E") { .Some(.Double) } else { .Some(.Whole(.I32)) },
+        .Interval { .. } => .Some(.Interval),
+        .Negate(x) => pg_expr_type(x, tables),
+        _ => .None,
+    }
+}
+
+priv fn pg_record_param(index: u64, typ: Option<exec.Type>, mut inferred: Vec<Option<exec.Type>>) {
+    if index < inferred.len() && inferred[index] is .None && typ is .Some(t) {
+        inferred[index] = .Some(t)
+    }
+}
+
+priv fn pg_infer_expr(e: sql.Expr, expected: Option<exec.Type>, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match e {
+        .Parameter { index, .. } => pg_record_param(index, expected, mut inferred),
+        .Cast { arg, to } => {
+            let target: Option<exec.Type> = pg_type_from_sql_name(to)
+            pg_infer_expr(arg, target, tables, mut inferred)
+        }
+        .Not(x) => pg_infer_expr(x, .Some(.Bool), tables, mut inferred),
+        .Negate(x) => pg_infer_expr(x, expected, tables, mut inferred),
+        .IsNull { arg, .. } => pg_infer_expr(arg, .None, tables, mut inferred),
+        .Binary { op, left, right } => {
+            if op is .And | .Or {
+                pg_infer_expr(left, .Some(.Bool), tables, mut inferred)
+                pg_infer_expr(right, .Some(.Bool), tables, mut inferred)
+            } else if op == .Concat {
+                pg_infer_expr(left, .Some(.Text), tables, mut inferred)
+                pg_infer_expr(right, .Some(.Text), tables, mut inferred)
+            } else {
+                let lt: Option<exec.Type> = pg_expr_type(left, tables)
+                let rt: Option<exec.Type> = pg_expr_type(right, tables)
+                pg_infer_expr(left, rt, tables, mut inferred)
+                pg_infer_expr(right, lt, tables, mut inferred)
+            }
+        }
+        .Between { arg, lo, hi, .. } => {
+            let at: Option<exec.Type> = pg_expr_type(arg, tables)
+            let lt: Option<exec.Type> = pg_expr_type(lo, tables)
+            let ht: Option<exec.Type> = pg_expr_type(hi, tables)
+            let target: Option<exec.Type> = if at is .Some(_) { at } else if lt is .Some(_) { lt } else { ht }
+            pg_infer_expr(arg, target, tables, mut inferred)
+            pg_infer_expr(lo, target, tables, mut inferred)
+            pg_infer_expr(hi, target, tables, mut inferred)
+        }
+        .InList { arg, items, .. } => {
+            let at: Option<exec.Type> = pg_expr_type(arg, tables)
+            pg_infer_expr(arg, .None, tables, mut inferred)
+            for it in items {
+                pg_infer_expr(it, at, tables, mut inferred)
+            }
+        }
+        .Like { arg, pattern, .. } => {
+            pg_infer_expr(arg, .Some(.Text), tables, mut inferred)
+            pg_infer_expr(pattern, .Some(.Text), tables, mut inferred)
+        }
+        .Case { operand, whens, other } => {
+            let op_t: Option<exec.Type> = if operand.len() > 0 { pg_expr_type(operand[0], tables) } else { .None }
+            for o in operand { pg_infer_expr(o, .None, tables, mut inferred) }
+            let k: u64 = 0
+            while k + 1 < whens.len() {
+                let cond_t: Option<exec.Type> = if operand.len() > 0 { op_t } else { .Some(.Bool) }
+                pg_infer_expr(whens[k], cond_t, tables, mut inferred)
+                pg_infer_expr(whens[k + 1], expected, tables, mut inferred)
+                k = k + 2
+            }
+            for o in other { pg_infer_expr(o, expected, tables, mut inferred) }
+        }
+        .Call { call } => {
+            for a in call.args { pg_infer_expr(a, .None, tables, mut inferred) }
+            for (_, a) in call.named { pg_infer_expr(a, .None, tables, mut inferred) }
+            for f in call.filter { pg_infer_expr(f, .Some(.Bool), tables, mut inferred) }
+        }
+        .Row { items } => {
+            for it in items { pg_infer_expr(it, .None, tables, mut inferred) }
+        }
+        .InQuery { arg, query, .. } => {
+            pg_infer_expr(arg, .None, tables, mut inferred)
+            pg_infer_query(query, tables, mut inferred)
+        }
+        .Exists { query } | .Scalar { query } => pg_infer_query(query, tables, mut inferred),
+        _ => {}
+    }
+}
+
+priv fn pg_infer_ref(r: sql.TableRef, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match r {
+        .Derived { query, .. } => pg_infer_query(query, tables, mut inferred),
+        .Join { left, right, on, .. } => {
+            pg_infer_ref(left, tables, mut inferred)
+            pg_infer_ref(right, tables, mut inferred)
+            for e in on { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Function { args, named, .. } => {
+            for a in args { pg_infer_expr(a, .None, tables, mut inferred) }
+            for (_, a) in named { pg_infer_expr(a, .None, tables, mut inferred) }
+        }
+        .Pivot { source, .. } | .Unpivot { source, .. } | .Sampled { source, .. } => pg_infer_ref(source, tables, mut inferred),
+        .Match { spec } => pg_infer_ref(spec.input, tables, mut inferred),
+        _ => {}
+    }
+}
+
+priv fn pg_infer_body(b: sql.Body, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match b {
+        .Select { select } => {
+            for f in select.from { pg_infer_ref(f, tables, mut inferred) }
+            for item in select.items { pg_infer_expr(item.expr, .None, tables, mut inferred) }
+            for e in select.filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+            for e in select.having { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+            for e in select.qualify { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Set { left, right, .. } => {
+            pg_infer_body(left, tables, mut inferred)
+            pg_infer_body(right, tables, mut inferred)
+        }
+        .Values { rows } => {
+            for row in rows {
+                for e in row { pg_infer_expr(e, .None, tables, mut inferred) }
+            }
+        }
+        .Nested { query } => pg_infer_query(query, tables, mut inferred),
+    }
+}
+
+priv fn pg_infer_query(q: sql.Query, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    for cte in q.with {
+        for cq in cte.query { pg_infer_query(cq, tables, mut inferred) }
+    }
+    pg_infer_body(q.body, tables, mut inferred)
+    for o in q.order { pg_infer_expr(o.expr, .None, tables, mut inferred) }
+    for l in q.limit { pg_infer_expr(l, .Some(.Int), tables, mut inferred) }
+    for off in q.offset { pg_infer_expr(off, .Some(.Int), tables, mut inferred) }
+}
+
+priv fn pg_infer_stmt(s: sql.Statement, tables: [PgTableCols], mut inferred: Vec<Option<exec.Type>>) {
+    match s {
+        .Query { query } | .Describe { query } | .Summarize { query } => pg_infer_query(query, tables, mut inferred),
+        .Explain { of, .. } => pg_infer_stmt(of, tables, mut inferred),
+        .Change { with, returning, of } => {
+            for cte in with {
+                for cq in cte.query { pg_infer_query(cq, tables, mut inferred) }
+            }
+            pg_infer_stmt(of, tables, mut inferred)
+            for item in returning { pg_infer_expr(item.expr, .None, tables, mut inferred) }
+        }
+        .Insert { name, columns, query, .. } => {
+            let tcols: Vec<(str, exec.Type)> = pg_lookup_table_cols(tables, name)
+            let target_types: Vec<Option<exec.Type>> = []
+            if columns.len() > 0 {
+                for cn in columns {
+                    let low: str = std.text.lower(cn)
+                    let found: Option<exec.Type> = for (tc, tt) in tcols {
+                        if tc == low { break .Some(tt) }
+                    } else { .None }
+                    target_types.push(found)
+                }
+            } else {
+                for (_, tt) in tcols { target_types.push(.Some(tt)) }
+            }
+            for q in query {
+                if q.body is .Values { rows } {
+                    for row in rows {
+                        for j in 0..row.len() {
+                            let exp: Option<exec.Type> = if j < target_types.len() { target_types[j] } else { .None }
+                            pg_infer_expr(row[j], exp, tables, mut inferred)
+                        }
+                    }
+                } else {
+                    pg_infer_query(q, tables, mut inferred)
+                }
+            }
+        }
+        .Update { name, sets, from, filter, .. } => {
+            let tcols: Vec<(str, exec.Type)> = pg_lookup_table_cols(tables, name)
+            for f in from { pg_infer_ref(f, tables, mut inferred) }
+            for a in sets {
+                let low: str = std.text.lower(a.column)
+                let col_t: Option<exec.Type> = for (tc, tt) in tcols {
+                    if tc == low { break .Some(tt) }
+                } else { .None }
+                for v in a.value { pg_infer_expr(v, col_t, tables, mut inferred) }
+            }
+            for e in filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        .Delete { using, filter, .. } => {
+            for u in using { pg_infer_ref(u, tables, mut inferred) }
+            for e in filter { pg_infer_expr(e, .Some(.Bool), tables, mut inferred) }
+        }
+        _ => {}
+    }
+}
+
 /// Pure non-executing `Describe` for PostgreSQL Extended Query (`Parse` / `Describe('S')`).
 /// Accepts unbound `$1..$N` parameters with optional OID-derived `param_hints` and never
 /// executes side-effecting statements.
@@ -176,16 +541,7 @@ pub fn describe_for_pg(
     let kind: PgCommandKind = kind_of_statement(s)
 
     let total_params: u64 = std.num.max(wanted, param_hints.len())
-    let known: Vec<exec.Ex> = []
-    let param_types: Vec<exec.Type> = []
-    let i: u64 = 0
-    while i < total_params {
-        let hint: Option<exec.Type> = if i < param_hints.len() { param_hints[i] } else { .None }
-        let pt: exec.Type = hint ?? .Null
-        known.push(exec.Ex.null(pt))
-        param_types.push(if pt == .Null { .Text } else { pt })
-        i = i + 1
-    }
+    let inferred: Vec<Option<exec.Type>> = [if idx < param_hints.len() { param_hints[idx] } else { .None } for idx in 0..total_params]
 
     s = lake.fill_in(s, text, [], Limits {})?
     if s is .Execute { call } {
@@ -193,6 +549,25 @@ pub fn describe_for_pg(
         s = move of
         text = move own
     }
+
+    if total_params > 0 {
+        let needs_infer: bool = for h in inferred {
+            if h is .None { break true }
+        } else { false }
+        if needs_infer {
+            let table_cols: Vec<PgTableCols> = pg_load_table_cols(s, mut lake, pool)
+            pg_infer_stmt(s, table_cols, mut inferred)
+        }
+    }
+
+    let known: Vec<exec.Ex> = []
+    let param_types: Vec<exec.Type> = []
+    for i in 0..total_params {
+        let pt: exec.Type = inferred[i] ?? .Null
+        known.push(exec.Ex.null(pt))
+        param_types.push(if pt == .Null { .Text } else { pt })
+    }
+
     if s is .Stepped { steps, of } {
         s = without_steps(steps, of, text, known, mut lake, pool)?
     }

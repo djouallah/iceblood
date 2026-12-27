@@ -23,10 +23,26 @@ test "describe_for_pg describes SELECT with unbound params and suppresses DML Co
         assert desc_sel.columns[1].name == "price" && desc_sel.columns[1].kind == .Decimal { precision: 12, scale: 2 }
         assert desc_sel.columns[2].name == "name"
 
-        // Pure Describe on parameterized INSERT without RETURNING -> NoData (0 columns)
-        let desc_ins: PgStatementMeta = describe_for_pg("INSERT INTO items VALUES ($1, $2, $3)", [.Some(.Int), .Some(.Decimal { precision: 12, scale: 2 }), .Some(.Text)], mut lake, pool)?
+        // Pure Describe on parameterized SELECT with ZERO hints infers $1 from `id = $1`
+        let desc_inferred: PgStatementMeta = describe_for_pg("SELECT id, price, name FROM items WHERE id = $1", [], mut lake, pool)?
+        assert desc_inferred.param_count == 1
+        assert desc_inferred.param_types.len() == 1 && desc_inferred.param_types[0] == .Whole(.I32)
+
+        // Pure Describe with explicit casts infers exact types with zero hints
+        let desc_casts: PgStatementMeta = describe_for_pg("SELECT $1::bool, $2::int2, $3::uuid, $4::bytea", [], mut lake, pool)?
+        assert desc_casts.param_types == [.Bool, .Whole(.I16), .Uuid, .Blob]
+
+        // Pure Describe on parameterized INSERT with ZERO hints infers all 3 column types from `items`
+        let desc_ins: PgStatementMeta = describe_for_pg("INSERT INTO items VALUES ($1, $2, $3)", [], mut lake, pool)?
         assert desc_ins.param_count == 3
         assert desc_ins.columns.len() == 0
+        assert desc_ins.param_types[0] == .Whole(.I32)
+        assert desc_ins.param_types[1] == .Decimal { precision: 12, scale: 2 }
+        assert desc_ins.param_types[2] == .Text
+
+        // Pure Describe on parameterized UPDATE with ZERO hints infers SET and WHERE param types
+        let desc_upd: PgStatementMeta = describe_for_pg("UPDATE items SET name = $1 WHERE id = $2", [], mut lake, pool)?
+        assert desc_upd.param_types == [.Text, .Whole(.I32)]
 
         // Execute with extended Value variants (Uuid, Blob, Time, Interval)
         let uuid_raw: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]

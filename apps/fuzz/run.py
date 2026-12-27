@@ -7,7 +7,7 @@ TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_dele
            'sql_text', 'sql_run', 'accents_text', 'accents_run', 'csv', 'json', 'arrow', 'http', 'answers', 'catalog', 'changes', 'copies', 'commits', 'adbc']
 # These are in packages of their own, without the engine.
 CODECS = ['snappy', 'lz4', 'zstd']
-PROTOCOL = ['mcp', 'edits', 'notebook', 'tokens']
+PROTOCOL = ['mcp', 'edits', 'notebook', 'tokens', 'pgwire']
 # An input of a few kilobytes needs none of these.
 LIMITS = ['-timeout=10', '-rss_limit_mb=2500', '-malloc_limit_mb=1500']
 

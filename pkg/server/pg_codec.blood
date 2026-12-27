@@ -56,8 +56,6 @@ pub fn pg_oid_of_exec(typ: exec.Type, kind: exec.Type, said: str, shape: [tabula
             let up: str = std.text.upper(said)
             if up == "CHAR" || up.starts_with("CHAR(") || up.starts_with("BPCHAR") {
                 (pgwire.OID_BPCHAR, -1i32)
-            } else if up == "VARCHAR" || up.starts_with("VARCHAR(") {
-                (pgwire.OID_VARCHAR, -1i32)
             } else {
                 (pgwire.OID_TEXT, -1i32)
             }
@@ -75,6 +73,11 @@ pub fn pg_oid_of_exec(typ: exec.Type, kind: exec.Type, said: str, shape: [tabula
 }
 
 priv fn pg_oid_of_part(p: tabular.Part) -> u32 {
+    let up: str = std.text.upper(p.detail)
+    if up == "TINYINT" || up == "SMALLINT" || up == "UTINYINT" { return pgwire.OID_INT2 }
+    if up == "INTEGER" || up == "INT" || up == "INT4" || up == "USMALLINT" { return pgwire.OID_INT4 }
+    if up == "BIGINT" || up == "INT8" || up == "UINTEGER" { return pgwire.OID_INT8 }
+    if up == "UBIGINT" { return pgwire.OID_NUMERIC }
     match p.typ {
         .Bool => pgwire.OID_BOOL,
         .Int => pgwire.OID_INT4,
@@ -489,9 +492,147 @@ priv fn pg_encode_cell_bin(a: engine.Answer, row: u64, c: u64, oid: u32, mut out
                 out.push_str(a.show(row, c))
             }
         }
-        _ => out.push_str(a.show(row, c)),
+        _ => {
+            if pg_elem_oid_of(oid) is .Some(elem_oid) {
+                pg_encode_duckdb_list_bin(a.show(row, c), elem_oid, mut out)?
+            } else {
+                out.push_str(a.show(row, c))
+            }
+        }
     }
     pgwire.datarow_field_end(at, mut out)
+}
+
+priv fn pg_elem_oid_of(arr_oid: u32) -> Option<u32> {
+    match arr_oid {
+        pgwire.OID_BOOL_ARRAY => .Some(pgwire.OID_BOOL),
+        pgwire.OID_BYTEA_ARRAY => .Some(pgwire.OID_BYTEA),
+        pgwire.OID_CHAR_ARRAY => .Some(pgwire.OID_CHAR),
+        pgwire.OID_NAME_ARRAY => .Some(pgwire.OID_NAME),
+        pgwire.OID_INT2_ARRAY => .Some(pgwire.OID_INT2),
+        pgwire.OID_INT4_ARRAY => .Some(pgwire.OID_INT4),
+        pgwire.OID_INT8_ARRAY => .Some(pgwire.OID_INT8),
+        pgwire.OID_OID_ARRAY => .Some(pgwire.OID_OID),
+        pgwire.OID_TEXT_ARRAY => .Some(pgwire.OID_TEXT),
+        pgwire.OID_VARCHAR_ARRAY => .Some(pgwire.OID_VARCHAR),
+        pgwire.OID_BPCHAR_ARRAY => .Some(pgwire.OID_BPCHAR),
+        pgwire.OID_FLOAT4_ARRAY => .Some(pgwire.OID_FLOAT4),
+        pgwire.OID_FLOAT8_ARRAY => .Some(pgwire.OID_FLOAT8),
+        pgwire.OID_NUMERIC_ARRAY => .Some(pgwire.OID_NUMERIC),
+        pgwire.OID_DATE_ARRAY => .Some(pgwire.OID_DATE),
+        pgwire.OID_TIME_ARRAY => .Some(pgwire.OID_TIME),
+        pgwire.OID_TIMETZ_ARRAY => .Some(pgwire.OID_TIMETZ),
+        pgwire.OID_TIMESTAMP_ARRAY => .Some(pgwire.OID_TIMESTAMP),
+        pgwire.OID_TIMESTAMPTZ_ARRAY => .Some(pgwire.OID_TIMESTAMPTZ),
+        pgwire.OID_INTERVAL_ARRAY => .Some(pgwire.OID_INTERVAL),
+        pgwire.OID_UUID_ARRAY => .Some(pgwire.OID_UUID),
+        pgwire.OID_JSON_ARRAY => .Some(pgwire.OID_JSON),
+        pgwire.OID_JSONB_ARRAY => .Some(pgwire.OID_JSONB),
+        _ => .None,
+    }
+}
+
+priv fn parse_duckdb_list_elems(s: str) -> Vec<Option<str>> {
+    let elems: Vec<Option<str>> = []
+    if !(s.starts_with("[") && s.ends_with("]")) { return elems }
+    let inner: str = s[1..s.len() - 1].trim().clone()
+    if inner.len() == 0 { return elems }
+    let b: [u8] = std.bytes.of_str(inner)
+    let i: u64 = 0
+    while i < b.len() {
+        while i < b.len() && b[i] == ' ' { i += 1 }
+        if i >= b.len() { break }
+        if b[i] == '\'' {
+            i += 1
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            while i < b.len() {
+                if b[i] == '\'' {
+                    if i + 1 < b.len() && b[i + 1] == '\'' {
+                        buf.push_byte('\'')
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                buf.push_byte(b[i])
+                i += 1
+            }
+            elems.push(.Some(std.text.from_utf8_lossy(buf.view_of())))
+            while i < b.len() && b[i] != ',' { i += 1 }
+            if i < b.len() && b[i] == ',' { i += 1 }
+        } else {
+            let start: u64 = i
+            let depth: i64 = 0
+            while i < b.len() {
+                let c: u8 = b[i]
+                if c == '[' || c == '{' { depth += 1 }
+                else if c == ']' || c == '}' { depth -= 1 }
+                else if c == ',' && depth == 0 { break }
+                i += 1
+            }
+            let tok: str = inner[start..i].trim().clone()
+            if tok == "NULL" {
+                elems.push(.None)
+            } else {
+                elems.push(.Some(tok))
+            }
+            if i < b.len() && b[i] == ',' { i += 1 }
+        }
+    }
+    elems
+}
+
+priv fn pg_encode_duckdb_list_bin(s: str, elem_oid: u32, mut out: std.bytes.Bytes) fails { pgwire.WireError } {
+    let elems: Vec<Option<str>> = parse_duckdb_list_elems(s)
+    let has_null: bool = for el in elems {
+        if el is .None { break true }
+    } else { false }
+    pgwire.encode_array_bin_header(elem_oid, elems.len(), has_null, 1i32, mut out)
+    let ebuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for el in elems {
+        match el {
+            .None => pg_put_be32(mut out, 0xFFFF_FFFFu32),
+            .Some(v) => {
+                ebuf.clear()
+                let vb: [u8] = std.bytes.of_str(v)
+                match elem_oid {
+                    pgwire.OID_BOOL => pgwire.encode_bool_bin(pgwire.decode_bool_text(vb)?, mut ebuf),
+                    pgwire.OID_INT2 => pgwire.encode_i16_bin(pgwire.decode_i16_text(vb)?, mut ebuf),
+                    pgwire.OID_INT4 => pgwire.encode_i32_bin(pgwire.decode_i32_text(vb)?, mut ebuf),
+                    pgwire.OID_OID => pgwire.encode_u32_bin(pgwire.decode_i64_text(vb)?.to_u32(), mut ebuf),
+                    pgwire.OID_INT8 => pgwire.encode_i64_bin(pgwire.decode_i64_text(vb)?, mut ebuf),
+                    pgwire.OID_FLOAT4 => pgwire.encode_f32_bin(pgwire.decode_f64_text(vb)?.to_f32(), mut ebuf),
+                    pgwire.OID_FLOAT8 => pgwire.encode_f64_bin(pgwire.decode_f64_text(vb)?, mut ebuf),
+                    pgwire.OID_NUMERIC => pgwire.encode_numeric_bin_from_str(v, mut ebuf)?,
+                    pgwire.OID_UUID => {
+                        let u: [u8; 16] = pgwire.decode_uuid_text(vb)?
+                        ebuf.push_bytes(u)
+                    }
+                    pgwire.OID_BYTEA => {
+                        let raw: Vec<u8> = pgwire.decode_bytea_text(vb)?
+                        ebuf.push_bytes(raw)
+                    }
+                    pgwire.OID_JSONB => pgwire.encode_jsonb_bin(vb, mut ebuf),
+                    pgwire.OID_DATE => {
+                        let .Some(days) = exec.parse_date(v) else { fail pgwire.WireError.InvalidText { what: "invalid date array element: \"$v\"" } }
+                        pgwire.encode_date_bin(days, exec.FAR_DAY, mut ebuf)
+                    }
+                    pgwire.OID_TIME => {
+                        let .Some(us) = exec.parse_time(v) else { fail pgwire.WireError.InvalidText { what: "invalid time array element: \"$v\"" } }
+                        pgwire.encode_time_bin(us, mut ebuf)
+                    }
+                    pgwire.OID_TIMESTAMP | pgwire.OID_TIMESTAMPTZ => {
+                        let .Some(us) = exec.parse_timestamp(v, elem_oid == pgwire.OID_TIMESTAMPTZ) else { fail pgwire.WireError.InvalidText { what: "invalid timestamp array element: \"$v\"" } }
+                        pgwire.encode_timestamp_bin(us, exec.FAR, mut ebuf)
+                    }
+                    _ => ebuf.push_bytes(vb),
+                }
+                pg_put_be32(mut out, ebuf.len().to_u32())
+                out.push_bytes(ebuf.view_of())
+            }
+        }
+    }
 }
 
 /// Converts a DuckDB-formatted list string (`[1, 2, NULL]`) into PostgreSQL array text (`{1,2,NULL}`).

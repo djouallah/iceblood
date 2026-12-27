@@ -392,7 +392,21 @@ test "extended query, transaction and COPY state machine invariants hold" {
         let end_tag: str = sess.on_tx_end(true)
         assert end_tag == "ROLLBACK" && sess.tx_status == .Idle
 
-        // 5. Extended CopyIn ignores Sync/Flush and enters AwaitingSync on finish
+        // 5. SET LOCAL reverts on COMMIT unless superseded by non-local SET
+        sess.set_reportable_guc("application_name", "outer")
+        sess.on_begin()
+        sess.set_local_guc("application_name", "local_only")
+        assert sess.get_guc("application_name") == .Some("local_only")
+        let _ = sess.on_tx_end(true)
+        assert sess.get_guc("application_name") == .Some("outer")
+
+        sess.on_begin()
+        sess.set_local_guc("application_name", "local_first")
+        sess.set_reportable_guc("application_name", "persisted")
+        let _ = sess.on_tx_end(true)
+        assert sess.get_guc("application_name") == .Some("persisted")
+
+        // 6. Extended CopyIn ignores Sync/Flush and enters AwaitingSync on finish
         sess.enter_copy_in(true)
         assert sess.should_skip_message(.Sync)
         assert sess.should_skip_message(.Flush)

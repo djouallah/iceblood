@@ -561,8 +561,10 @@ priv fn pg_exec_one_stmt(
             sess.handle_error(pgwire.ErrorInfo.error(sqlstate, message), true, mut pg.tx_buf)
             false
         }
-        .LocalUtility { tag, set_guc, reset_guc, reset_all, deallocate_all, deallocate_name, close_all_portals, close_portal_name } => {
-            if set_guc is .Some((k, v)) { sess.set_reportable_guc(k, v) }
+        .LocalUtility { tag, set_guc, set_local, reset_guc, reset_all, deallocate_all, deallocate_name, close_all_portals, close_portal_name } => {
+            if set_guc is .Some((k, v)) {
+                if set_local { sess.set_local_guc(k, v) } else { sess.set_reportable_guc(k, v) }
+            }
             if reset_guc is .Some(k) {
                 if k == "TimeZone" { sess.set_reportable_guc("TimeZone", "UTC") }
                 else if k == "DateStyle" { sess.set_reportable_guc("DateStyle", "ISO, MDY") }
@@ -701,7 +703,7 @@ priv fn pg_emit_rows_or_suspend(
     for i in 0..limit {
         pg.tx_buf.push_bytes(frames[i])
     }
-    if is_extended && max_rows > 0 && limit < total {
+    if is_extended && max_rows > 0 && total >= max_rows.to_u64() {
         pgwire.encode_portal_suspended(mut pg.tx_buf)
         sess.set_portal_phase(portal_name, .Suspended)
         pg.pending_portal = .Some(PgPendingPortal {
@@ -988,7 +990,7 @@ priv fn pg_handle_execute(mut c: Conn, mut pg: PgConn, mut sess: pgwire.SessionS
                 }
                 pp.next_row = end
                 let sent: u64 = end - start
-                if end < total {
+                if max_rows > 0 && sent == max_rows.to_u64() {
                     pgwire.encode_portal_suspended(mut pg.tx_buf)
                     pg.pending_portal = .Some(move pp)
                 } else {

@@ -286,10 +286,11 @@ pub fn scan_and_validate_params(sql: str, param_oids: [u32]) -> ParamScan fails 
                         j = j + 1
                     }
                     if overflow || val == 0 {
-                        fail WireError.UndefinedParam { what: "there is no parameter $${sql[i + 1..j]}" }
+                        let raw_p: str = sql[i + 1..j]
+                        fail WireError.UndefinedParam { what: "there is no parameter $$${raw_p}" }
                     }
                     if val > MAX_DOLLAR_PARAMS {
-                        fail WireError.LimitExceeded { what: "parameter index $$val exceeds maximum ($MAX_DOLLAR_PARAMS)" }
+                        fail WireError.IndeterminateParam { what: "parameter index $$${val} exceeds maximum ($MAX_DOLLAR_PARAMS)" }
                     }
                     if val > max_param {
                         max_param = val
@@ -319,7 +320,7 @@ pub fn scan_and_validate_params(sql: str, param_oids: [u32]) -> ParamScan fails 
 
     let total_slots: u64 = std.num.max(max_param, param_oids.len)
     if total_slots > MAX_DOLLAR_PARAMS {
-        fail WireError.LimitExceeded { what: "too many parameters: $total_slots (maximum $MAX_DOLLAR_PARAMS)" }
+        fail WireError.IndeterminateParam { what: "too many parameters: $total_slots (maximum $MAX_DOLLAR_PARAMS)" }
     }
 
     // Validate sparse gaps BEFORE any slot allocation: every unreferenced slot 1..=total_slots
@@ -332,7 +333,7 @@ pub fn scan_and_validate_params(sql: str, param_oids: [u32]) -> ParamScan fails 
                 && param_oids[idx] != OID_UNSPECIFIED
                 && param_oids[idx] != OID_UNKNOWN
             if !has_hint {
-                fail WireError.IndeterminateParam { what: "could not determine data type of parameter $$slot" }
+                fail WireError.IndeterminateParam { what: "could not determine data type of parameter $$${slot}" }
             }
         }
         slot = slot + 1
@@ -457,9 +458,10 @@ pub struct SessionState {
     priv max_statements: u64
     priv max_portals: u64
     priv max_prepared_bytes: u64
-    /// Reportable GUCs (committed values) and transaction-local snapshots for rollback.
+    /// Reportable GUCs (committed values), transaction-wide rollback snapshots, and SET LOCAL snapshots.
     priv gucs: std.SecureMap<str, str>
     priv tx_guc_snapshots: Vec<GucEntry>
+    priv tx_local_guc_snapshots: Vec<GucEntry>
     /// Pending `ParameterStatus` keys queued since last `ReadyForQuery` (emitted in reverse order).
     priv pending_param_keys: Vec<str>
     priv pending_param_base: std.SecureMap<str, str>
@@ -486,6 +488,7 @@ pub fn SessionState.new(
         max_prepared_bytes: MAX_PREPARED_BYTES,
         gucs: std.SecureMap.new()?,
         tx_guc_snapshots: [],
+        tx_local_guc_snapshots: [],
         pending_param_keys: [],
         pending_param_base: std.SecureMap.new()?,
     }
@@ -508,8 +511,24 @@ pub fn SessionState.get_guc(s: SessionState, name: str) -> Option<str> {
     }
 }
 
+priv fn queue_param_change(mut s: SessionState, name: str, move old_val: str, move new_val: str) {
+    if !s.pending_param_base.contains(name) {
+        s.pending_param_base.insert(name.clone(), move old_val)
+    }
+    s.gucs.insert(name.clone(), move new_val)
+    let prev_keys: Vec<str> = std.mem.take(mut s.pending_param_keys)
+    let kept: Vec<str> = []
+    for k in move prev_keys {
+        if k != name {
+            kept.push(move k)
+        }
+    }
+    kept.push(name.clone())
+    s.pending_param_keys = kept
+}
+
 /// Updates a reportable GUC (recording a rollback snapshot if inside a transaction and
-/// queueing a deferred `ParameterStatus` update).
+/// queueing a deferred `ParameterStatus` update). Supersedes any prior `SET LOCAL` for `name`.
 pub fn SessionState.set_reportable_guc(mut s: SessionState, name: str, value: str) {
     let old_val: str = match s.gucs.get_view(name) {
         .Some(v) => v.to_owned()
@@ -523,21 +542,42 @@ pub fn SessionState.set_reportable_guc(mut s: SessionState, name: str, value: st
         if !already_snap {
             s.tx_guc_snapshots.push(GucEntry { name: name.clone(), value: old_val.clone() })
         }
-    }
-    if !s.pending_param_base.contains(name) {
-        s.pending_param_base.insert(name.clone(), old_val)
-    }
-    s.gucs.insert(name.clone(), value.clone())
-    // Move key to end so latest-change order is exact; flushed in reverse order per PG.
-    let prev_keys: Vec<str> = std.mem.take(mut s.pending_param_keys)
-    let kept: Vec<str> = []
-    for k in move prev_keys {
-        if k != name {
-            kept.push(move k)
+        // Non-local SET supersedes any earlier SET LOCAL on this key so the new value survives COMMIT.
+        let old_locals: Vec<GucEntry> = std.mem.take(mut s.tx_local_guc_snapshots)
+        let kept_locals: Vec<GucEntry> = []
+        for e in move old_locals {
+            if e.name != name {
+                kept_locals.push(move e)
+            }
         }
+        s.tx_local_guc_snapshots = kept_locals
     }
-    kept.push(name.clone())
-    s.pending_param_keys = kept
+    queue_param_change(mut s, name, move old_val, value.clone())
+}
+
+/// Updates a GUC with `SET LOCAL` semantics: no-op outside a transaction; inside a transaction,
+/// applies until `COMMIT` or `ROLLBACK`, reverting on `COMMIT` unless superseded by non-local `SET`.
+pub fn SessionState.set_local_guc(mut s: SessionState, name: str, value: str) {
+    if s.tx_status != .InTransaction {
+        return
+    }
+    let old_val: str = match s.gucs.get_view(name) {
+        .Some(v) => v.to_owned()
+        .None => ""
+    }
+    let already_tx: bool = for e in s.tx_guc_snapshots {
+        if e.name == name { break true }
+    } else { false }
+    if !already_tx {
+        s.tx_guc_snapshots.push(GucEntry { name: name.clone(), value: old_val.clone() })
+    }
+    let already_local: bool = for e in s.tx_local_guc_snapshots {
+        if e.name == name { break true }
+    } else { false }
+    if !already_local {
+        s.tx_local_guc_snapshots.push(GucEntry { name: name.clone(), value: old_val.clone() })
+    }
+    queue_param_change(mut s, name, move old_val, value.clone())
 }
 
 /// Flushes net changed `ParameterStatus` messages in reverse latest-change order.
@@ -562,22 +602,27 @@ pub fn SessionState.flush_parameter_status(mut s: SessionState, mut out: std.byt
     s.pending_param_base.clear()
 }
 
-priv fn rollback_gucs(mut s: SessionState) {
-    let snaps: Vec<GucEntry> = std.mem.take(mut s.tx_guc_snapshots)
+priv fn restore_guc_entries(mut s: SessionState, move snaps: Vec<GucEntry>) {
     for e in move snaps {
         let name: str = e.name
         let val: str = e.value
-        s.gucs.insert(name.clone(), val)
-        let prev_keys: Vec<str> = std.mem.take(mut s.pending_param_keys)
-        let kept: Vec<str> = []
-        for k in move prev_keys {
-            if k != name {
-                kept.push(move k)
-            }
+        let cur: str = match s.gucs.get_view(name) {
+            .Some(v) => v.to_owned()
+            .None => ""
         }
-        kept.push(name)
-        s.pending_param_keys = kept
+        queue_param_change(mut s, name, move cur, move val)
     }
+}
+
+priv fn rollback_gucs(mut s: SessionState) {
+    s.tx_local_guc_snapshots = []
+    let snaps: Vec<GucEntry> = std.mem.take(mut s.tx_guc_snapshots)
+    restore_guc_entries(mut s, move snaps)
+}
+
+priv fn revert_local_gucs(mut s: SessionState) {
+    let snaps: Vec<GucEntry> = std.mem.take(mut s.tx_local_guc_snapshots)
+    restore_guc_entries(mut s, move snaps)
 }
 
 /// Checks whether an incoming frontend message should be silently ignored while in `AwaitingSync`
@@ -855,6 +900,7 @@ pub fn SessionState.handle_sync(mut s: SessionState, mut out: std.bytes.Bytes) {
     if s.tx_status == .Idle {
         s.clear_portals()
         s.tx_guc_snapshots = []
+        s.tx_local_guc_snapshots = []
     }
     s.flush_parameter_status(mut out)
     encode_ready_for_query(s.tx_status, mut out)
@@ -865,6 +911,7 @@ pub fn SessionState.on_begin(mut s: SessionState) {
     if s.tx_status == .Idle {
         s.tx_status = .InTransaction
         s.tx_guc_snapshots = []
+        s.tx_local_guc_snapshots = []
     }
 }
 
@@ -878,6 +925,7 @@ pub fn SessionState.on_tx_end(mut s: SessionState, commit: bool) -> str {
         }
         .InTransaction => {
             if commit {
+                revert_local_gucs(mut s)
                 s.tx_guc_snapshots = []
                 "COMMIT"
             } else {
