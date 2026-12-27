@@ -39,6 +39,7 @@ mcp/oauth.py
 mcp/hostile.py 1 12 6
 ducklake/compare.py --rounds 6
 ducklake/encrypted.py 1 15
+ducklake/crashes.py
 ducklake/hostile.py
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15
