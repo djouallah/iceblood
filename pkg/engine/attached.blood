@@ -15,6 +15,8 @@ priv struct Mount {
     priv call: scan.SourceCall,
     /// The schema of names without one.
     priv space: Vec<str>,
+    /// Whether writes are refused on this mount (default false for DuckLake, true for read-only formats).
+    priv read_only: bool = true,
 }
 
 /// How deep schemas may lie in each other.
@@ -39,14 +41,22 @@ priv fn mount_of(place: str, name: str, settings: Vec<sql.Setting>, at: u64) -> 
         found = .Some(("ducklake", .DuckLake))
     }
     let .Some((typ, kind)) = found else { return .None }
-    let m = Mount { name: if name.len() > 0 { name.clone() } else { place_name(place) }, typ: typ, kind: kind, call: scan.SourceCall { url: place.clone() }, space: [scan.ROOT_SCHEMA.clone()] }
+    let m = Mount { name: if name.len() > 0 { name.clone() } else { place_name(place) }, typ: typ, kind: kind, call: scan.SourceCall { url: place.clone() }, space: [scan.ROOT_SCHEMA.clone()], read_only: kind != .DuckLake }
     if m.name.len() == 0 { fail sql.SyntaxError { at: at, what: "give it a name: ATTACH '...' AS name" } }
     if place.len() == 0 { fail sql.SyntaxError { at: at, what: "give the place of a table, or of a directory of tables" } }
     for s in settings {
         match s.name {
             "type" => {}
-            "read_only" => if !is_true(text_of(s)?, s.at)? { fail sql.SyntaxError { at: s.at, what: "tables of TYPE ${m.typ} can only be read" } },
-            "read_write" => if is_true(text_of(s)?, s.at)? { fail sql.SyntaxError { at: s.at, what: "tables of TYPE ${m.typ} can only be read" } },
+            "read_only" => {
+                let on: bool = is_true(text_of(s)?, s.at)?
+                if kind == .DuckLake { m.read_only = on }
+                else if !on { fail sql.SyntaxError { at: s.at, what: "tables of TYPE ${m.typ} can only be read" } }
+            }
+            "read_write" => {
+                let on: bool = is_true(text_of(s)?, s.at)?
+                if kind == .DuckLake { m.read_only = !on }
+                else if on { fail sql.SyntaxError { at: s.at, what: "tables of TYPE ${m.typ} can only be read" } }
+            }
             "default_schema" => { m.space = text_of(s)?.split(".") }
             "secret" => fail sql.SyntaxError { at: s.at, what: "the secret for a store is found by its SCOPE: leave out SECRET" },
             _ => {
@@ -144,7 +154,12 @@ pub fn Lake.mounted_space(l: Lake, space: Vec<str>) -> Option<(u64, Vec<str>)> {
 }
 
 /// Why a statement can't have table or namespace `name`, which is in place `k`.
-pub fn Lake.only_read(l: Lake, k: u64, name: Vec<str>) -> Error { .Unsupported { what: "changing ${std.text.join(name, ".")}: ${l.mounts[k].name} is attached with TYPE ${l.mounts[k].typ}, whose tables can only be read" } }
+pub fn Lake.only_read(l: Lake, k: u64, name: Vec<str>) -> Error {
+    if l.mounts[k].kind == .DuckLake {
+        return .Unsupported { what: "changing ${std.text.join(name, ".")}: ${l.mounts[k].name} is attached READ_ONLY" }
+    }
+    .Unsupported { what: "changing ${std.text.join(name, ".")}: ${l.mounts[k].name} is attached with TYPE ${l.mounts[k].typ}, whose tables can only be read" }
+}
 
 /// The same for what only Iceberg tables have.
 pub fn Lake.only_iceberg(l: Lake, k: u64, name: Vec<str>) -> Error { .Unsupported { what: "snapshots, metadata and maintenance of ${std.text.join(name, ".")}: ${l.mounts[k].name} is attached with TYPE ${l.mounts[k].typ}, and only Iceberg tables have them" } }

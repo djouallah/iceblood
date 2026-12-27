@@ -164,6 +164,15 @@ pub fn KeptSources.next_statement(mut k: KeptSources) { k.statements += 1 }
 /// Lets the tables of a transaction change again.
 pub fn KeptSources.unpin(mut k: KeptSources) { for x in mut k.all { x.pinned = false } }
 
+/// Drops all cached tables of `kind` so subsequent reads immediately see freshly committed snapshots.
+pub fn KeptSources.forget_kind(mut k: KeptSources, kind: SourceKind) {
+    let left: Vec<KeptSource> = []
+    for x in move std.mem.take(mut k.all) {
+        if x.kind != kind { left.push(move x) }
+    }
+    k.all = move left
+}
+
 /// Drops the tables that were used longest ago until the rest takes at most `most` bytes. Those of
 /// this statement stay, and those of the open transaction, if there is one (`turn`).
 priv fn KeptSources.trim(mut k: KeptSources, most: u64, turn: bool) {

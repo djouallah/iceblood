@@ -185,3 +185,17 @@ priv fn read_ranges(urls: Vec<str>, ranges: Vec<objstore.Range>, pool: objstore.
     if urls.len() == 0 { return [] }
     pool.read_frozen_ranges(urls, ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
 }
+
+/// Reads the deleted row positions from an existing Parquet position-delete file (plain or encrypted).
+pub fn read_delete_positions(url: str, size: u64, enc_key: Vec<u8>, pool: objstore.Pool) -> Vec<i64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError } {
+    let rows: Vec<Vec<Vec<scan.Cell>>> = read_columns([(url.clone(), size, enc_key.clone())], ["pos"], pool) catch {
+        e => fail told_at(objstore.shown_url(url), .None, move e)
+    }
+    let out: Vec<i64> = []
+    if rows.len() > 0 {
+        for r in rows[0] {
+            if r.len() > 0 && r[0].int() is .Some(p) && p >= 0 { out.push(p) }
+        }
+    }
+    out
+}

@@ -34,12 +34,18 @@ pub fn Lake.guard(l: Lake, s: sql.Statement) fails { Error } {
 }
 
 pub fn Lake.guard_table(l: Lake, name: Vec<str>) fails { Error } {
-    if l.mounted(name) is .Some((k, _)) { fail l.only_read(k, name) }
+    if l.mounted(name) is .Some((k, _)) {
+        if l.mounts[k].kind == .DuckLake && !l.mounts[k].read_only { return }
+        fail l.only_read(k, name)
+    }
     if in_catalog(name, l) { l.rest[0].may_change(full_name(name, l)) catch { e => fail .Catalog { error: e.clone() } } }
 }
 
 priv fn Lake.guard_space(l: Lake, space: Vec<str>) fails { Error } {
-    if l.mounted_space(space) is .Some((k, _)) { fail l.only_read(k, space) }
+    if l.mounted_space(space) is .Some((k, _)) {
+        if l.mounts[k].kind == .DuckLake && !l.mounts[k].read_only { return }
+        fail l.only_read(k, space)
+    }
     if space_in_catalog(space, l) { l.rest[0].may_change_space(space) catch { e => fail .Catalog { error: e.clone() } } }
 }
 
