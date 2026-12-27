@@ -19,6 +19,8 @@ server/full.py
 server/overlaps.py
 server/states.py 12 12 4 6
 server/states.py --folder 2 6 4 6
+server/defaults_race.py 1 3
+server/defaults_race.py 2 3
 sql-compare/words.py
 sql-compare/every_type.py
 sql-compare/logs.py
