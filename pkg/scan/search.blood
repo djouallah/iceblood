@@ -472,13 +472,13 @@ priv fn either(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
 }
 
 /// Gathers the texts of a column for an index. The spec's columns are the text and the row's place.
-pub struct TextSink {
+priv struct TextSink {
     pub builder: fts.Builder,
 }
 
 /// The scan that a [[TextSink]] wants: every row of the files, deleted ones too, as an older snapshot may
 /// still have them.
-pub fn text_spec(name: str) -> ScanSpec {
+priv fn text_spec(name: str) -> ScanSpec {
     ScanSpec {
         columns: [Column { field_id: -1, name: name.clone(), kind: .Str, loose: true }, Column { field_id: -1, name: "", kind: .Int }],
         ranges: [], place: .Some(1), all_rows: true,

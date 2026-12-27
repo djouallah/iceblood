@@ -909,21 +909,22 @@ priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, o
             }
             p.ahead = move some
         }
-        let sinks: Vec<Removed> = [Removed { of: i, places: Positions.new(), keys: Keys.empty() } for i in 0..plans.len()]
-        let whats: Vec<Reading> = [x.what.clone() for x in reads]
-        let got: Vec<ScanResult<Removed>> = run_plans<Vec<Reading>, Removed>(plans, pool, whats, sinks)?
+        let sinks: Vec<SideSink> = [SideSink { removed: [Removed { of: i, places: Positions.new(), keys: Keys.empty() }] } for i in 0..plans.len()]
+        let wants = SideWants { deletes: [x.what.clone() for x in reads] }
+        let got: Vec<ScanResult<SideSink>> = run_plans<SideWants, SideSink>(plans, pool, wants, sinks)?
         // The vectors are in memory now.
         for v in vectors { blobs.push(if v.target.len() == 0 { [] } else { pool.read_frozen_ranges(v.urls, v.ranges) catch { e => fail .Store { error: e.clone() } } }) }
         let i: u64 = 0
         for one in move got {
-            let x: ScanResult<Removed> = move one
+            let x: ScanResult<SideSink> = move one
+            let .Some(found) = x.sink.removed.try_pop() else { fail nothing_ran() }
             let k: u64 = reads[i].of
             let b: Bare = std.mem.replace<Bare>(mut bare[k], Bare.of(plan_bound([], ScanSpec { columns: [], ranges: [] }, opt)))
             match reads[i].what {
-                .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move x.sink.places, pool) }
+                .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move found.places, pool) }
                 .Keys(kf) => { if b.table is .Some(t) {
                     let had: Option<keyset.Kept> = take_kept(mut b.kept, kf)
-                    place_keys(mut b.plan, t, b.data, kf, move x.sink.keys, move x.tables, move had)?
+                    place_keys(mut b.plan, t, b.data, kf, move found.keys, move x.tables, move had)?
                 } }
             }
             bare[k] = move b

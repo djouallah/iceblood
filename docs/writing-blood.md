@@ -106,3 +106,12 @@ python3 tests/lint/run.py        # compares with the counts per declaration in t
 
 `--release` is already the highest level of optimization. Link-time optimization gained nothing on TPC-H. Builds trained on
 TPC-H were about 7% faster on TPC-H and no faster on TPC-DS (SF3 and SF2, local, 4 cores), so we don't use them.
+
+The binary's size is mostly generic code, compiled again for every type argument and every set of layers that is provided:
+
+- Commands and servers provide `std.tasks.Tasks` through the same layer in `apps/iceblood/main.blood`. A second one compiled the
+  whole engine twice, 3.5 MB.
+- A type of `scan.Sink` costs about 190 KB. A scan that isn't a query's gets its sink in `pkg/scan/side.blood`, where they share one.
+- `nm -S --size-sort` on a build with `--symbols` shows both: the same name several times with different hashes.
+- `--opt s` makes the binary 23% smaller, and TPC-H and ClickBench 4 to 6% slower in geometric mean, single queries up to 31%.
+  `--lto thin` makes it 6% larger.
