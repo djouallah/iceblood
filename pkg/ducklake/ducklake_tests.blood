@@ -142,3 +142,29 @@ test "encryption_key base64 decoding validates 16- and 32-byte AES keys" {
     assert (try decode_encryption_key(.Some("not!base64"), "f.parquet")) is .Err(.Corrupt { .. })
     assert (try decode_encryption_key(.Some(std.enc.base64_str([1u8, 2, 3], .Standard)), "f.parquet")) is .Err(.Corrupt { .. })
 }
+
+test "bounds in the text of DuckLake, and how they join" {
+    // As Parquet stores 1.25 in a DECIMAL(9, 2), a DECIMAL(18, 2) and a DECIMAL(30, 2).
+    let whole: Vec<u8> = Vec.filled<u8>(13, 0)
+    whole[12] = 125
+    assert ducklake_stat_str(.Decimal { precision: 9, scale: 2 }, [125, 0, 0, 0]) == .Some("1.25")
+    assert ducklake_stat_str(.Decimal { precision: 18, scale: 2 }, [131, 255, 255, 255, 255, 255, 255, 255]) == .Some("-1.25")
+    assert ducklake_stat_str(.Decimal { precision: 30, scale: 2 }, whole) == .Some("1.25")
+    assert ducklake_stat_str(.Bool, [1]) == .Some("1") && ducklake_stat_str(.Binary, [0, 255, 97]) == .Some("00FF61")
+    assert ducklake_stat_str(.Text, [97, 0]) == .None
+    // Numbers compare as numbers, not as their texts.
+    let number: Option<tabular.Type> = stats_type("int32")
+    assert outer(.Some("9"), .Some("10"), number, .Greater) == .Some("10") && outer(.Some("9"), .Some("10"), number, .Less) == .Some("9")
+    assert outer(.Some("-0.5"), .Some("-12.25"), stats_type("decimal(30,2)"), .Less) == .Some("-12.25")
+    assert outer(.Some("1e-07"), .Some("0.5"), stats_type("float64"), .Greater) == .Some("0.5")
+    assert outer(.Some("9"), .Some("10"), stats_type("varchar"), .Greater) == .Some("9")
+    // A bound that isn't known stays so.
+    assert outer(.None, .Some("10"), number, .Less) == .None && stats_type("int128") is .None
+    assert either(.Some(false), .None) is .None && either(.Some(true), .None) == .Some(true)
+}
+
+test "a default is a value or an expression" {
+    assert given_default(.Some("NULL"), .Some("literal")) == .None && given_default(.None, .None) == .None
+    assert given_default(.Some("7"), .None) == .Some(NewDefault { text: "7" })
+    assert given_default(.Some("'NULL'"), .Some("expression")) == .Some(NewDefault { text: "'NULL'", sql: true })
+}

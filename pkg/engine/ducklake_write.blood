@@ -124,57 +124,43 @@ priv fn try_change_ducklake(j: Job, s: sql.Statement, mut lake: Lake, pool: objs
 
 // ---- DDL helpers ----
 
-/// Converts a `ledger.NewColumn` (from `new_column_of` or `columns_from`) into a `tabular.Field` with DuckLake IDs.
-priv fn dl_field_of_column(c: ledger.NewColumn, mut next_id: i32) -> (tabular.Field, Option<str>) fails { Error } {
+/// `c` as a field with the ids that DuckLake would give it from `next_id` on, and its default.
+priv fn dl_field_of_column(c: ledger.NewColumn, mut next_id: i32) -> (tabular.Field, Option<ducklake.NewDefault>) fails { Error } {
     let declared_label: str = if c.declared.len() > 0 { c.declared[0].clone() } else { "" }
-    let def_str: Option<str> = if c.write.len() > 0 {
-        .Some(dl_unquote_json_default(c.write))
-    } else if c.preset.len() > 0 {
-        .Some(dl_unquote_sql_default(c.preset))
-    } else {
-        .None
-    }
+    for own in c.declared { if own is "BIT" | "BIGNUM" | "UNION" || own.starts_with("ENUM(") { fail .Unsupported { what: "$own in a DuckLake table, which has no such type" } } }
+    if c.length > 0 || c.inner_lengths.len() > 0 { fail .Unsupported { what: "lists of a fixed length in a DuckLake table" } }
     match c.typ {
         .One { name } => {
             let id: i32 = next_id
             next_id += 1
             let typ: tabular.Type = dl_parse_iceberg_type(name, declared_label)?
             let lbl: str = if declared_label.len() > 0 { declared_label } else { name.clone() }
-            (tabular.Field { id: id, name: c.name.clone(), typ: typ, required: c.required, initial: .Null, label: move lbl, nested: [] }, move def_str)
+            (tabular.Field { id: id, name: c.name.clone(), typ: typ, required: c.required, initial: .Null, label: move lbl, nested: [], declared: c.declared.clone() }, dl_default(name, c.write, c.preset))
         }
         _ => {
+            if c.write.len() + c.preset.len() > 0 { fail .Unsupported { what: "the default of ${c.name}: DuckLake has none for lists, maps and structs" } }
             let parts: Vec<tabular.Part> = []
             let top_id: i32 = next_id
-            dl_build_parts(c.typ, c.name, mut next_id, mut parts)?
-            (tabular.Field { id: top_id, name: c.name.clone(), typ: .Other, required: c.required, initial: .Null, label: "", nested: move parts }, move def_str)
+            dl_build_parts(c.typ, c.name, c.declared, mut next_id, mut parts)?
+            (tabular.Field { id: top_id, name: c.name.clone(), typ: .Other, required: c.required, initial: .Null, label: "", nested: move parts, declared: c.declared.clone() }, .None)
         }
     }
 }
 
-priv fn dl_unquote_json_default(s: str) -> str {
-    let t: str = s.trim().clone()
-    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
-        std.json.decode<str>(t) ?? t
-    } else {
-        t
+/// The default of a column of type `typ` as [[preset_of]] gives it: `value` if it is a constant, and else `written` in SQL.
+priv fn dl_default(typ: str, value: str, written: str) -> Option<ducklake.NewDefault> {
+    if value.len() > 0 && default_text(std.json.encode<str>(typ), value) is .Some(text) {
+        // As a value this word says that there is no default.
+        return .Some(if text == "NULL" { ducklake.NewDefault { text: "'NULL'", sql: true } } else { ducklake.NewDefault { text: move text } })
     }
-}
-
-priv fn dl_unquote_sql_default(s: str) -> str {
-    let t: str = s.trim().clone()
-    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
-        let inner: str = t[1..t.len() - 1].clone()
-        inner.replace("''", "'")
-    } else {
-        t
-    }
+    if written.len() > 0 { .Some(ducklake.NewDefault { text: written.clone(), sql: true }) } else { .None }
 }
 
 priv fn dl_parse_iceberg_type(name: str, declared_label: str) -> tabular.Type fails { Error } {
     let low_decl: str = std.text.lower(declared_label.trim())
     match low_decl {
         "time_ns" => return .TimeNs
-        "timetz" => return .TimeTz
+        "timetz" | "time with time zone" => return .TimeTz
         "interval" => return .Interval
         "json" => return .Json
         _ => {}
@@ -207,31 +193,31 @@ priv fn dl_parse_iceberg_type(name: str, declared_label: str) -> tabular.Type fa
     }
 }
 
-priv fn dl_build_parts(s: ledger.Shape, name: str, mut next_id: i32, mut out: Vec<tabular.Part>) fails { Error } {
+priv fn dl_build_parts(s: ledger.Shape, name: str, declared: Vec<str>, mut next_id: i32, mut out: Vec<tabular.Part>) fails { Error } {
     let start: u64 = out.len()
     let id: i32 = next_id
     next_id += 1
     match s {
         .One { name: tname } => {
-            let typ: tabular.Type = dl_parse_iceberg_type(tname, "")?
+            let typ: tabular.Type = dl_parse_iceberg_type(tname, if start < declared.len() { declared[start] } else { "" })?
             out.push(tabular.Part { form: .Value, id: id, name: name.clone(), typ: typ, size: 1 })
         }
         .List { item } => {
             out.push(tabular.Part { form: .List, id: id, name: name.clone(), typ: .Other, size: 1 })
-            dl_build_parts(item, "element", mut next_id, mut out)?
+            dl_build_parts(item, "element", declared, mut next_id, mut out)?
             out[start].size = out.len() - start
         }
         .Map { key, value } => {
             out.push(tabular.Part { form: .Map, id: id, name: name.clone(), typ: .Other, size: 1 })
-            dl_build_parts(key, "key", mut next_id, mut out)?
-            dl_build_parts(value, "value", mut next_id, mut out)?
+            dl_build_parts(key, "key", declared, mut next_id, mut out)?
+            dl_build_parts(value, "value", declared, mut next_id, mut out)?
             out[start].size = out.len() - start
         }
         .Struct { names, items } => {
             out.push(tabular.Part { form: .Struct, id: id, name: name.clone(), typ: .Other, size: 1 })
             for i in 0..items.len() {
                 let fnm: str = if i < names.len() { names[i].clone() } else { "f$i" }
-                dl_build_parts(items[i], fnm, mut next_id, mut out)?
+                dl_build_parts(items[i], fnm, declared, mut next_id, mut out)?
             }
             out[start].size = out.len() - start
         }
@@ -244,7 +230,7 @@ priv fn dl_create_table(j: Job, call: scan.SourceCall, inner: Vec<str>, c: sql.C
     if c.query.len() == 0 {
         let cols: Vec<ledger.NewColumn> = [new_column_of(j, d)? for d in c.columns if d.made.len() == 0]
         let fields: Vec<tabular.Field> = []
-        let defaults: Vec<Option<str>> = []
+        let defaults: Vec<Option<ducklake.NewDefault>> = []
         let next_id: i32 = 1
         for col in cols {
             let (f, d) = dl_field_of_column(col, mut next_id)?
@@ -257,7 +243,7 @@ priv fn dl_create_table(j: Job, call: scan.SourceCall, inner: Vec<str>, c: sql.C
     // CTAS: derive schema from query, write initial Parquet data file(s), and register table + files atomically.
     let cols: Vec<ledger.NewColumn> = columns_from(j, c.query[0], c.names, false, mut lake, pool)?
     let fields: Vec<tabular.Field> = []
-    let defaults: Vec<Option<str>> = []
+    let defaults: Vec<Option<ducklake.NewDefault>> = []
     let next_id: i32 = 1
     for col in cols {
         let (f, d) = dl_field_of_column(col, mut next_id)?
@@ -310,7 +296,11 @@ priv fn dl_alter_table(j: Job, call: scan.SourceCall, inner: Vec<str>, absent: b
             if value.len() == 0 {
                 .DropDefault { name: name.clone() }
             } else {
-                .SetDefault { name: name.clone(), value: dl_unquote_sql_default(written) }
+                let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+                let .Some(f) = target.fields.find(|f: tabular.Field| -> bool { !f.inside && same_name(f.name, name) }) else { fail said("there is no column $name") }
+                if f.nested.len() > 0 { fail .Unsupported { what: "the default of $name: DuckLake has none for lists, maps and structs" } }
+                let (made, text) = preset_of(j, value[0], written, .One { name: f.label.clone() }, f.declared)?
+                if dl_default(f.label, made, text) is .Some(d) { .SetDefault { name: name.clone(), value: move d } } else { .DropDefault { name: name.clone() } }
             }
         }
         .Describe { name, text } => {
@@ -386,36 +376,16 @@ priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool)
     total_rows
 }
 
-priv fn dl_filling(fields: Vec<tabular.Field>, columns: Vec<str>, by_name: bool) -> Filling {
-    let top: Vec<tabular.Field> = [f.clone() for f in fields if !f.inside && f.typ != .Unknown]
-    let others: Vec<sql.Expr> = [dl_initial_expr(x) for x in top]
-    Filling {
-        fields: top.clone(),
-        others: move others,
-        lengths: [.None for _ in top],
-        named: columns.clone(),
-        by_name: by_name,
+/// How a statement's columns go with those of `target`.
+priv fn dl_filling(target: ducklake.WriteTarget, columns: Vec<str>, by_name: bool, lake: Lake) -> Filling fails { Error } {
+    let top: Vec<tabular.Field> = [f.clone() for f in target.fields if !f.inside && f.typ != .Unknown]
+    let others: Vec<sql.Expr> = []
+    for f in top {
+        let own: Option<ducklake.NewDefault> = for (id, d) in target.defaults { if id == f.id { break .Some(d.clone()) } } else { .None }
+        let .Some(d) = own else { others.push(.Null); continue }
+        others.push(if d.sql { preset_in(tabular.Field { preset: d.text.clone(), ..f.clone() }, lake)? } else { .Text { value: d.text.clone() } })
     }
-}
-
-priv fn dl_initial_expr(f: tabular.Field) -> sql.Expr {
-    match f.initial {
-        .Null | .Unsaid => .Null
-        .Int(v) => match f.typ {
-            .Bool => .Bool(v != 0)
-            .Date => .Text { value: exec.show_date(v) }
-            .Time => .Text { value: exec.show_value(.Time, v) }
-            .TimeNs => .Text { value: exec.show_value(.TimeNs, v) }
-            .TimeTz => .Text { value: exec.show_value(.TimeTz, v) }
-            .Timestamp => .Text { value: exec.show_value(.Timestamp, v) }
-            .TimestampTz => .Text { value: exec.show_value(.TimestampTz, v) }
-            .TimestampNs => .Text { value: exec.show_value(.TimestampNs, v) }
-            .TimestampTzNs => .Text { value: exec.show_value(.TimestampTzNs, v) }
-            _ => .Number { text: "$v" }
-        }
-        .Text(b) => .Text { value: std.text.from_utf8_lossy(b) }
-        .Raw(b) => if ducklake.ducklake_stat_str(f.typ, b) is .Some(s) { .Text { value: move s } } else { .Null }
-    }
+    Filling { fields: top.clone(), others: move others, lengths: [.None for _ in top], named: columns.clone(), by_name: by_name }
 }
 
 priv fn dl_insert(
@@ -431,7 +401,7 @@ priv fn dl_insert(
     pool: objstore.Pool,
 ) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
-    let f: Filling = dl_filling(target.fields, columns, by_name)
+    let f: Filling = dl_filling(target, columns, by_name, lake)?
     let fields: Vec<tabular.Field> = f.fields.clone()
     let nf: u64 = fields.len()
     let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool)?
@@ -493,9 +463,11 @@ priv fn dl_amend(
     }
     let target_info: TableInfo = target_tables[ti].clone()
     let target_table: tabular.Table = target_info.table.clone()
+    // The statement is planned with the columns of both, so they have to be the same ones.
+    for f in target.fields { if !target_table.fields.any(|g: tabular.Field| -> bool { g.id == f.id && g.name == f.name }) { fail changed_meanwhile(name) } }
 
     let given: Vec<str> = if s is .Merge { merge } { columns_of_source(merge, j, mut lake, pool)? } else { [] }
-    let f: Filling = dl_filling(target.fields, [], false)
+    let f: Filling = dl_filling(target, [], false, lake)?
     let write_fields: Vec<tabular.Field> = f.fields.clone()
     let m: Amending = amending(s, name, move f, false, given, j.returning) catch { e => fail located(j.text, e) }
     let q: sql.Query = m.query.clone()
@@ -650,14 +622,17 @@ priv fn dl_write_answer_files(
     }
     let footer_size: u64 = f.footer
     // Extract per-column stats for every top-level primitive field.
+    let vast: Vec<i32> = dl_vast(fields)
     let col_stats: Vec<ducklake.NewColStat> = []
     for li in 0..schema.leaves.len() {
         let leaf: view pqwrite.Leaf = schema.leaves[li]
         let tot: view pqwrite.Total = f.totals[li]
         if leaf.id <= 0 { continue }
         let non_null: u64 = if tot.values >= tot.nulls { tot.values - tot.nulls } else { 0 }
-        let lo_str: Option<str> = if tot.lo is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
-        let hi_str: Option<str> = if tot.hi is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
+        // The file has the nearest double of these.
+        let told: bool = !vast.contains(leaf.id)
+        let lo_str: Option<str> = if told && tot.lo is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
+        let hi_str: Option<str> = if told && tot.hi is .Some(b) { ducklake.ducklake_stat_str(leaf.typ, b) } else { .None }
         let is_float: bool = leaf.typ is .Float | .Double
         col_stats.push(ducklake.NewColStat {
             column_id: leaf.id,
@@ -688,6 +663,18 @@ priv fn dl_write_answer_files(
         encryption_key: move enc_b64,
         col_stats: move col_stats,
     }]
+}
+
+/// The ids of the columns, and of what is inside others, that are HUGEINT or UHUGEINT.
+priv fn dl_vast(fields: Vec<tabular.Field>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for f in fields {
+        for i in 0..f.declared.len() {
+            if !(f.declared[i] is "HUGEINT" | "UHUGEINT") { continue }
+            out.push(if i < f.nested.len() && i > 0 { f.nested[i].id } else { f.id })
+        }
+    }
+    out
 }
 
 /// Writes a DuckLake position-delete Parquet file (`file_path`, `pos`) for `df` (plain or `PARE` encrypted).

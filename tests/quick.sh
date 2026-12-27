@@ -41,6 +41,9 @@ ducklake/compare.py --rounds 6
 ducklake/encrypted.py 1 15
 ducklake/crashes.py
 ducklake/hostile.py
+ducklake/writes.py 1 25
+ducklake/writes.py 3 25 --mixed
+ducklake/writers.py 1 10
 mcp/pipe.py 1 8 2
 server/streamed.py 1 15
 server/numbered.py

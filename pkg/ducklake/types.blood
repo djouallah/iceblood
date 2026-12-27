@@ -9,8 +9,17 @@ priv struct DlColumn {
     priv column_name: str,
     priv column_type: str,
     priv initial_default: Option<str> = .None,
+    priv default_value: Option<NewDefault> = .None,
     priv nulls_allowed: bool = true,
     priv parent_column: Option<i32> = .None,
+}
+
+/// What a column gets in rows that don't say.
+@derive(Eq, Show)
+pub struct NewDefault {
+    pub text: str,
+    /// Whether `text` is an expression in SQL, to be worked out for each row, and not a value.
+    pub sql: bool = false,
 }
 
 /// Maps a DuckLake primitive type string to `(iceberg_json_type, optional_declared_duckdb_type)`.
@@ -37,7 +46,9 @@ priv fn ducklake_primitive_type(raw: str) -> Option<(str, str)> {
         "time" => .Some(("time", "")),
         "time_ns" => .Some(("time", "TIME_NS")),
         "timetz" => .Some(("time", "TIMETZ")),
-        "timestamp" | "timestamp_us" | "timestamp_s" | "timestamp_ms" => .Some(("timestamp", "")),
+        "timestamp" | "timestamp_us" => .Some(("timestamp", "")),
+        "timestamp_s" => .Some(("timestamp", "TIMESTAMP_S")),
+        "timestamp_ms" => .Some(("timestamp", "TIMESTAMP_MS")),
         "timestamptz" | "timestamp with time zone" => .Some(("timestamptz", "")),
         "timestamp_ns" => .Some(("timestamp_ns", "")),
         "timestamptz_ns" => .Some(("timestamptz_ns", "")),
