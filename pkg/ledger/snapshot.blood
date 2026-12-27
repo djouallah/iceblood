@@ -557,7 +557,7 @@ priv fn summary(o: Open, w: Work, plus: Tally, minus: Tally) -> str fails { std.
     for (k, n) in totals {
         // Another writer may not have kept count, and then there is no going on from it.
         let before: Option<i64> = if was is .None { .Some(0) } else if old.text(k) is .Some(x) { (try std.text.parse_i64(x)).ok() } else { .None }
-        if before is .Some(b) { s.set_text(k, "${std.num.max(b + n, 0)}") }
+        if before is .Some(b) { s.set_text(k, "${std.num.max(std.i64.saturating_add(b, n), 0)}") }
     }
     s.encode()
 }

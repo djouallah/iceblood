@@ -64,6 +64,11 @@ priv fn required_text(a: Avro, node: u64, mut at: u64) -> str fails { tabular.Er
     text(b)
 }
 
+/// No file has more rows or bytes than this. A larger count in metadata is taken for it, so that sums over many files fit in 64 bits.
+priv const MOST_COUNTED: i64 = 70_368_744_177_664
+
+priv fn plausible(n: i64) -> i64 { std.num.min(n, MOST_COUNTED) }
+
 priv fn to_size(v: Option<i64>) -> u64 {
     let n: i64 = v ?? 0
     if n > 0 { n.to_u64() } else { 0 }
@@ -401,8 +406,8 @@ priv fn read_file(a: Avro, node: u64, mut at: u64, spec: tabular.PartSpec, mut e
             100 => { e.url = required_text(a, f, mut at)? }
             101 => { e.format = std.text.lower(required_text(a, f, mut at)?) }
             102 => { e.partition = read_partition(a, f, mut at, spec)? }
-            103 => { e.rows = to_size(read_opt_long(a, f, mut at)?) }
-            104 => { e.size = to_size(read_opt_long(a, f, mut at)?) }
+            103 => { e.rows = to_size(.Some(plausible(read_opt_long(a, f, mut at)? ?? 0))) }
+            104 => { e.size = to_size(.Some(plausible(read_opt_long(a, f, mut at)? ?? 0))) }
             108 => { read_sizes(a, f, mut at, mut kept.sizes)? }
             132 => { e.groups = read_ids(a, f, mut at)?.len() }
             109 | 110 | 125 | 128 | 137 => { read_metric(a, f, mut at, id, mut e, mut kept)? }
