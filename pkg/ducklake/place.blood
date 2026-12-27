@@ -7,6 +7,7 @@ namespace ducklake
 priv enum Place {
     Sqlite { path: str }
     Postgres { config: pgclient.Config }
+    Mysql { config: mysqlclient.Config }
 }
 
 /// What a call asks for.
@@ -17,7 +18,7 @@ priv struct Wish {
     /// Whether the table was named after an attached catalog, so that the engine knows what to say if it isn't there.
     priv attached: bool = false,
     priv data_path: str = "",
-    /// The schema of PostgreSQL that has the catalog, or empty for the ones on the search path.
+    /// The schema of PostgreSQL or database of MySQL that has the catalog, or empty for the default.
     priv schema: str = "",
     priv at: Moment = .Newest,
 }
@@ -39,8 +40,10 @@ priv fn place_of_url(url: str) -> Place fails { scan.ScanError } {
     if after(s, "postgresql://") is .Some(_) || after(s, "postgres://") is .Some(_) { return .Postgres { config: config_of(s)? } }
     if after(s, "postgres:") is .Some(rest) { return .Postgres { config: config_of(rest)? } }
     if after(s, "postgresql:") is .Some(rest) { return .Postgres { config: config_of(rest)? } }
-    for kind in ["mysql", "duckdb", "motherduck", "md", "quack"] {
-        if after(s, "$kind:") is .Some(_) { fail .Table { url: "ducklake:$kind", error: .Unsupported { what: "DuckLake catalogs in $kind. Those in SQLite and PostgreSQL can be read" } } }
+    if after(s, "mysql://") is .Some(_) { return .Mysql { config: mysql_config_of(s)? } }
+    if after(s, "mysql:") is .Some(rest) { return .Mysql { config: mysql_config_of(rest)? } }
+    for kind in ["duckdb", "motherduck", "md", "quack"] {
+        if after(s, "$kind:") is .Some(_) { fail .Table { url: "ducklake:$kind", error: .Unsupported { what: "DuckLake catalogs in $kind. Those in SQLite, PostgreSQL and MySQL can be read" } } }
     }
     .Sqlite { path: after(s, "sqlite:") ?? s }
 }
@@ -53,11 +56,14 @@ priv fn after(s: str, start: str) -> Option<str> {
 
 priv fn config_of(text: str) -> pgclient.Config fails { scan.ScanError } { pgclient.Config.parse(text) catch { e => fail plainly(e.message()) } }
 
+priv fn mysql_config_of(text: str) -> mysqlclient.Config fails { scan.ScanError } { mysqlclient.Config.parse(text) catch { e => fail plainly(e.message()) } }
+
 /// The place without a password.
 priv fn shown_place(p: Place) -> str {
     match p {
         .Sqlite { path } => objstore.shown_url(path)
         .Postgres { config } => config.shown()
+        .Mysql { config } => config.shown()
     }
 }
 
@@ -67,6 +73,7 @@ priv fn same_place(a: Place, b: Place) -> bool {
         (.Sqlite { path: x }, .Sqlite { path: y }) => x == y
         // How the password was salted may be known for one of them.
         (.Postgres { config: x }, .Postgres { config: y }) => pgclient.Config { salted: .None, ..x.clone() } == pgclient.Config { salted: .None, ..y.clone() }
+        (.Mysql { config: x }, .Mysql { config: y }) => x == y
         _ => false
     }
 }

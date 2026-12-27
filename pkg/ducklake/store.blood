@@ -1,12 +1,13 @@
 /// Where a catalog is kept, and how rows are asked of it.
 namespace ducklake
 
-/// A catalog that is open for one statement and doesn't change meanwhile: SQLite's is a copy in memory, and PostgreSQL's is a
+/// A catalog that is open for one statement and doesn't change meanwhile: SQLite's is a copy in memory, and PostgreSQL's or MySQL's is a
 /// connection in a transaction of one snapshot.
 priv struct Store {
     priv db: Option<SqliteDb> = .None,
     priv conn: Option<pgclient.Conn> = .None,
-    /// The schema of PostgreSQL that has the tables, or empty for the ones on the search path.
+    priv mysql: Option<mysqlclient.Conn> = .None,
+    /// The schema of PostgreSQL or database of MySQL that has the tables, or empty for the default.
     priv schema: str = "",
     /// Whether the transaction has started.
     priv begun: bool = false,
@@ -55,6 +56,16 @@ priv struct Among {
 /// What each of `asks` wants, in one round trip.
 priv fn read_all(mut s: Store, asks: Vec<Ask>, pool: objstore.Pool) -> Vec<Rows> needs { objstore.Host } fails { Bad } {
     if s.db is .Some(db) { return [read_table(db, a)? for a in asks] }
+    if s.mysql is .Some(_) {
+        let sql: str = std.text.join([mysql_query_of(s.schema, a) for a in asks], "; ")
+        let first: u64 = if s.begun { 0 } else { MYSQL_BEGIN.len() }
+        if !s.begun { sql = "${std.text.join(MYSQL_BEGIN.to_vec(), "; ")}; $sql" }
+        let got: Vec<Rows> = s.ask_mysql(sql, first, pool)?
+        s.begun = true
+        if got.len() != asks.len() { fail corrupt("MySQL gave ${got.len()} results for ${asks.len()} queries") }
+        for i in 0..got.len() { got[i].table = asks[i].table.clone() }
+        return got
+    }
     let sql: str = std.text.join([query_of(s.schema, a) for a in asks], "; ")
     let first: u64 = if s.begun { 0 } else { BEGIN.len() }
     if !s.begun { sql = "${std.text.join(BEGIN.to_vec(), "; ")}; $sql" }
@@ -65,7 +76,11 @@ priv fn read_all(mut s: Store, asks: Vec<Ask>, pool: objstore.Pool) -> Vec<Rows>
     got
 }
 
-priv fn close_store(move s: Store) needs { objstore.Host } { if move s.conn is .Some(c) { c.close() } }
+priv fn close_store(move s: Store) needs { objstore.Host } {
+    let Store { conn, mysql, .. } = move s
+    if move conn is .Some(c) { c.close() }
+    if move mysql is .Some(m) { m.close() }
+}
 
 /// The number in the only row of a [[What.Count]] or [[What.Exists]].
 priv fn told(r: Rows) -> i64 fails { Bad } {
@@ -176,4 +191,87 @@ priv fn bytes_in(s: str) -> Vec<u8> fails { Bad } {
 /// Logs in. The first [[read_all]] starts a transaction, so that all that is read of the catalog is of one moment.
 priv fn open_postgres(config: pgclient.Config, schema: str, pool: objstore.Pool) -> Store needs { std.sys.Fs, objstore.Host } fails { Bad } {
     Store { conn: .Some(pgclient.Conn.open(config, || pool.stopped()) catch { e => fail refused(e) }), schema: schema.clone() }
+}
+
+// ---- MySQL ----
+
+/// Starts a repeatable-read consistent snapshot in UTC so every statement sees one catalog snapshot.
+priv const MYSQL_BEGIN: [str; 3] = [
+    "SET SESSION time_zone = '+00:00'",
+    "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+    "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+]
+
+priv fn mysql_place_of(schema: str, table: str) -> str {
+    if schema.len() > 0 { "${mysqlclient.quote_ident(schema)}.${mysqlclient.quote_ident(table)}" } else { mysqlclient.quote_ident(table) }
+}
+
+priv fn mysql_query_of(schema: str, a: Ask) -> str {
+    if a.what == .Exists {
+        let db_expr: str = if schema.len() > 0 { mysqlclient.quote_str(schema) } else { "DATABASE()" }
+        return "SELECT CASE WHEN EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = $db_expr AND lower(table_name) = lower(${mysqlclient.quote_str(a.table)})) THEN 1 ELSE 0 END AS n"
+    }
+    let place: str = mysql_place_of(schema, a.table)
+    let all: Vec<str> = []
+    let last: str = ""
+    if a.only is .Some((name, n)) { all.push("${mysqlclient.quote_ident(name)} = $n") }
+    if a.live is .Some(at) { all.push(holds_in(a.prefix, at)) }
+    if a.begun is .Some(at) { all.push("${a.prefix}begin_snapshot <= $at") }
+    if a.named is .Some((name, is)) { all.push("lower(${mysqlclient.quote_ident(name)}) = lower(${mysqlclient.quote_str(is)})") }
+    if a.among is .Some(m) {
+        let when: str = if m.live is .Some(at) { " AND ${holds_in("", at)}" } else { "" }
+        all.push("${m.column} IN (SELECT ${m.column} FROM ${mysql_place_of(schema, m.table)} WHERE table_id = ${m.table_id}$when)")
+    }
+    if a.ids.len() > 0 { all.push("column_id IN (${std.text.join(["$id" for id in a.ids], ", ")})") }
+    if a.moment is .Some(m) {
+        last = " ORDER BY snapshot_id DESC LIMIT 1"
+        match m {
+            .Newest => {}
+            .Version(n) => all.push("snapshot_id = $n")
+            .Time(us) => all.push("snapshot_time <= TIMESTAMPADD(MICROSECOND, $us, '1970-01-01 00:00:00.000000')")
+        }
+    }
+    "SELECT ${if a.what == .Count { "count(*) AS n" } else { "*" }} FROM $place${if all.len() > 0 { " WHERE " } else { "" }}${std.text.join(all, " AND ")}$last"
+}
+
+priv fn mysql_refused(e: mysqlclient.Error) -> Bad { if e is .Stopped { .Scan { error: .Cancelled } } else { .Refused { what: e.message() } } }
+
+priv fn Store.ask_mysql(mut s: Store, sql: str, first: u64, pool: objstore.Pool) -> Vec<Rows> needs { objstore.Host } fails { Bad } {
+    let .Some(conn) = std.mem.replace<Option<mysqlclient.Conn>>(mut s.mysql, .None) else { fail corrupt("the connection is closed") }
+    let answer: Result<Vec<mysqlclient.Answer>, mysqlclient.Error> = try conn.query_until(sql, || pool.stopped())
+    let none: Option<mysqlclient.Conn> = std.mem.replace<Option<mysqlclient.Conn>>(mut s.mysql, .Some(move conn))
+    if move none is .Some(c) { c.close() }
+    let got: Vec<mysqlclient.Answer> = match move answer {
+        .Ok(a) => move a
+        .Err(e) => fail mysql_refused(e)
+    }
+    let out: Vec<Rows> = []
+    let k: u64 = 0
+    for a in move got {
+        k += 1
+        if k <= first { continue }
+        let mysqlclient.Answer { columns, binary, types, rows, .. } = move a
+        let r = Rows { table: "", columns: move columns, rows: Vec.with_capacity(rows.len()) }
+        for row in move rows {
+            let cells: Vec<Cell> = Vec.with_capacity(row.len())
+            let i: u64 = 0
+            for x in move row {
+                cells.push(match move x {
+                    .None => .Null
+                    .Some(raw) => if binary[i] { .Blob(move raw) } else {
+                        let txt: str = std.text.from_utf8(raw) catch { _ => fail corrupt("MySQL sent invalid UTF-8 in a text column") }
+                        if (types[i] == 0x04 || types[i] == 0x05) && (try std.num.parse_f64(txt)) is .Ok(v) { .Float(v) } else { .Text(move txt) }
+                    }
+                })
+                i += 1
+            }
+            r.rows.push(move cells)
+        }
+        out.push(move r)
+    }
+    out
+}
+
+priv fn open_mysql(config: mysqlclient.Config, schema: str, pool: objstore.Pool) -> Store needs { std.sys.Fs, objstore.Host } fails { Bad } {
+    Store { mysql: .Some(mysqlclient.Conn.open(config, || pool.stopped()) catch { e => fail mysql_refused(e) }), schema: schema.clone() }
 }

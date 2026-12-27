@@ -66,7 +66,13 @@ test "places, and what is shown of them" {
         let .Some(call) = locate(scan.SourceCall { url: url.clone() }, [["main", "a/b"]])[0] else { assert false; return }
         assert !call.url.contains("hunter2") && names_in_path(path_of_names(["main", "a/b%"])) == ["main", "a/b%"]
     }
-    assert (try place_of_url("ducklake:mysql:host=x")) is .Err(_)
+    for url in ["ducklake:mysql:host=db.local db=lake user=u password=hunter2", "mysql://u:hunter2@db.local/lake"] {
+        let p: Place = place_of_url(url)?
+        assert p is .Mysql { .. } && !shown_place(p).contains("hunter2")
+        let .Some(call) = locate(scan.SourceCall { url: url.clone() }, [["main", "a/b"]])[0] else { assert false; return }
+        assert !call.url.contains("hunter2")
+    }
+    assert (try place_of_url("ducklake:duckdb:x.duckdb")) is .Err(_)
     // Parts that a file hasn't got.
     assert joined("s3://b/data/", "main/", true) == "s3://b/data/main/" && joined("/d", "f", true) == "/d/f" && joined("/d", "/e/f", false) == "/e/f"
 }

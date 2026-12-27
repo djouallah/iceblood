@@ -29,6 +29,7 @@ Workspace {
         "pkg/listing",
         "pkg/lz4",
         "pkg/mcp",
+        "pkg/mysqlclient",
         "pkg/oauth",
         "pkg/notebook",
         "pkg/objstore",
