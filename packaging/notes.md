@@ -38,7 +38,7 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 - **`IN` and `BETWEEN` with numbers of different types**: with a `DOUBLE` or `FLOAT` among them, such as `x IN (0.1, 1e1)`, each value was compared in a type of its own, so rows could match that don't, or the other way round. All earlier versions have this fault.
 - **Geometries**: boxes over the antimeridian lost rows, and `ORDER BY`, `min` and `max` of geometries compared their stored bytes.
-- **Files that differ**: a Parquet column without any value, as pandas writes it, no longer fails a query over files that have values there; `union_by_name` takes the type from those. Columns whose type differs from the first file's are cast, as in DuckDB, for up to 64 files.
+- **Files that differ**: a Parquet column without any value, as pandas writes it, no longer fails a query over files that have values there, and no longer makes those values read as `NULL`. Columns whose type differs from the first file's are cast, as in DuckDB, for up to 64 files.
 - **Times**: a `TIME` with an offset in seconds, such as `12:00:00+05:30:15`, is read. `TIMETZ` refuses `12:00:00z` and `12:00:00 UTC`, as in DuckDB.
 - **`DISTINCT`, `GROUP BY`, `UNION`, `EXCEPT` and `INTERSECT`** over more than 63 columns failed.
 - **Errors**: a failed read of metadata is no longer taken for a missing file, and a `COMMIT` whose answer was lost keeps its files.
