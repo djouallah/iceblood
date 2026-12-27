@@ -25,7 +25,7 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 - **Geometry**: `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_DWithin` and `ST_MakeEnvelope`. GeoParquet columns are read as `GEOMETRY`, and filters by place skip row groups by GeoParquet's covering columns.
 - **Collations** of 140 languages and regions, such as `COLLATE de`, with `PRAGMA collations` and `icu_sort_key`.
 - **Secrets and settings**: `CREATE SECRET (TYPE http, ..)` for files behind a token, `max_temp_directory_size`, `home_directory`, and expressions in `ATTACH`, `CREATE SECRET` and `SET`.
-- **Smaller additions**: `PARTITION_PATH` in `COPY`, `MERGE .. INSERT DEFAULT VALUES`, `DELETE .. RETURNING rowid`, `ALTER COLUMN .. TYPE .. USING` with more expressions, lists of fixed-length lists, and `TIMESTAMP(0)` and `TIMESTAMP(3)`, which keep their precision.
+- **Smaller additions**: `PARTITION_PATH` in `COPY`, `MERGE .. INSERT DEFAULT VALUES`, `DELETE .. RETURNING rowid`, lists of fixed-length lists, and `TIMESTAMP(0)` and `TIMESTAMP(3)` as column types.
 
 ## Faster, in less memory
 
@@ -38,16 +38,14 @@ The macOS command isn't notarized by Apple, unlike the notebook's app, so macOS 
 
 - **`IN` and `BETWEEN` with numbers of different types**: with a `DOUBLE` or `FLOAT` among them, such as `x IN (0.1, 1e1)`, each value was compared in a type of its own, so rows could match that don't, or the other way round. All earlier versions have this fault.
 - **Geometries**: boxes over the antimeridian lost rows, and `ORDER BY`, `min` and `max` of geometries compared their stored bytes.
-- **Files that differ**: a Parquet column without any value, as pandas writes it, could make the values of other files read as `NULL` or fail the query. Columns of other types than in the first file are cast, as in DuckDB, for up to 64 files.
-- **`TIMETZ`**: offsets with seconds are read, and only `Z` stands for UTC.
+- **Files that differ**: a Parquet column without any value, as pandas writes it, no longer fails a query over files that have values there; `union_by_name` takes the type from those. Columns whose type differs from the first file's are cast, as in DuckDB, for up to 64 files.
+- **Times**: a `TIME` with an offset in seconds, such as `12:00:00+05:30:15`, is read. `TIMETZ` refuses `12:00:00z` and `12:00:00 UTC`, as in DuckDB.
 - **`DISTINCT`, `GROUP BY`, `UNION`, `EXCEPT` and `INTERSECT`** over more than 63 columns failed.
 - **Errors**: a failed read of metadata is no longer taken for a missing file, and a `COMMIT` whose answer was lost keeps its files.
 
 ## Changed
 
 - `CREATE SEQUENCE` stores the sequence. Scripts that make one per session should use `CREATE TEMP SEQUENCE`.
-- `current_schema()` is `main` if no schema is set, before an empty text.
-- `st_asgeojson` returns `JSON`, before `VARCHAR`.
 - GeoParquet columns are `GEOMETRY`, before `BLOB`. `SET enable_geoparquet_conversion = false` restores that.
 - `--trials 0` of `iceblood serve` also turns off the places kept for short queries.
 
