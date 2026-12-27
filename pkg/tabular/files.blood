@@ -21,6 +21,10 @@ pub struct Bounds {
     pub nans: i64 = -1,
 }
 
+/// No file has as many rows or bytes as this. A count in metadata that is larger is taken for it, so that sums over many files
+/// fit in 64 bits, and a file with this many rows has a count that can't be true.
+pub const MOST_COUNTED: i64 = 70_368_744_177_664
+
 /// An encryption key carried by a file entry. Redacted in `Show` output.
 @derive(Eq)
 pub struct SecretKey {

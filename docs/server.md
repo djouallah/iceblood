@@ -124,6 +124,8 @@ EnvironmentFile=/etc/iceblood/env
 User=iceblood
 StateDirectory=iceblood
 Restart=on-failure
+# Keep the server out of swap, see Sizing
+MemorySwapMax=0
 
 [Install]
 WantedBy=multi-user.target
@@ -148,6 +150,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 - **`--init`** (Docker's) adds an init process. As process 1, iceblood ignores `SIGTERM`, and stopping the container would take until the kill timeout.
 - **`--shm-size`** has to hold `--cache-memory`, which the engine processes [share](#caching) in `/dev/shm`, with a third more as headroom. Docker's default is 64 MB. Give it room for the memory that queries [lend the cache](#caching) as well: the shared pool uses up to three quarters of `/dev/shm`.
 - **Limits**: The defaults of `--workers` respect the container's CPU quota. So do those of `--total-memory` and `--cache-memory` its memory limit, and the server [acts](#execution) before the kernel ends a process for it. Each process starts at most a quarter of the threads that the container's PID limit allows. Below a limit of about 1,000, fewer slow clients can be served at once.
+- **Swap**: With `--memory`, set `--memory-swap` to the same value, which [keeps the container out of swap](#sizing).
 - **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
 
 ### Sizing
@@ -168,6 +171,8 @@ Running queries divide `--total-memory` and the cores. A quarter of an equal sha
 That is what a query starts with. On Linux, its limit then follows what is used: 20 times a second the server looks at the private memory of all engines. A query that comes near its limit gets a higher one while there is room, the oldest first. When room runs out, the youngest that has more than it started with goes back to that and spills, and engines without a query give back what they keep. All together may hold `--total-memory` and what the shared cache leaves of `--cache-memory`. They get less while programs on the machine wait for memory (`full` in `/proc/pressure/memory` above 10% of the time), as they do when Linux swaps. With `--memory` or `--engine-memory`, and on other systems, each keeps what it started with.
 
 ClickBench's 43 queries in random order from 10 clients (100 million rows, 100 Parquet files on a local disk, 4 cores, 16 GB, 80 s): 1.10 queries/s with 11 GB written to temporary files, against 0.85/s and 17 GB with fixed parts. Queries 32, 33 and 34 alone, warm: 2.1, 3.5 and 3.6 s, against 4.0, 7.6 and 7.6 s.
+
+Keep the server out of swap on Linux: `MemorySwapMax=0` in its systemd unit (cgroup v2), or no swap on the machine. With a page cache full of the tables' files, Linux moves memory of running queries to swap rather than drop the files, and then all queries wait. ClickBench's queries from 10 clients on 16 ARM64 cores and 32 GB (AWS c8g.4xlarge, 14 GB of Parquet files, all cached at the start, files and swap on one gp2 disk), median number of queries in 100 s: 298 with swap (8 runs, from 190 to 813), 694 with `MemorySwapMax=0` (5 runs, from 548 to 813), 768 without swap on the machine (4 runs). Without swap, a server that runs out of memory is ended by the kernel instead of slowed down; it [acts](#execution) before that, but leave room for other programs.
 
 A query that fails with `53200` has the next one with its text start with twice as much. What the server remembers is gone when it restarts. With `--memory`, every query gets that fixed amount instead and none waits for memory. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM.
 

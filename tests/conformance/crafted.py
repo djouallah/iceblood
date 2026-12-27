@@ -3,7 +3,7 @@
 to find the rows that DuckDB finds in a table of its own.
 
     python3 tests/conformance/crafted.py ./iceblood [promoted claims ..]        (needs duckdb, fastavro and pyarrow)"""
-import glob, json, os, shutil, struct, sys, tempfile
+import contextlib, glob, itertools, json, os, shutil, struct, sys, tempfile
 from collections import Counter
 import duckdb, fastavro, pyarrow as pa, pyarrow.parquet as pq
 from corpora import ask, Crash
@@ -211,6 +211,19 @@ def claims():
     n = 'counted'; table(n)
     for p in glob.glob(f'{W}/{n}/t/metadata/snap-*.avro'): avro(p, lambda x: x.update({c: (1 << 31) - 1 if 'files' in c else 1 << 62 for c in x if c.endswith('_count')}))
     rows_or_refused(n, 'counts of a manifest list', 't', at, 'k, s', 'rows'); make(n, 'delete from t where k = 5'); D.execute('delete from t where k = 5'); rows_or_refused(n, 'counts of a manifest list, after a delete', 't', at, 'k, s', 'rows')
+
+    # Counts of several files whose sum is past 64 bits, in changes and maintenance too.
+    D.execute("create or replace table t as select i::int k, 's' s from range(400) r(i) where i % 7 <> 3 and i <> 5")
+    for v, field in itertools.product((2, 3), ('record_count', 'file_size_in_bytes', 'summary')):
+        n = f'sums_{v}{field}'; make(n, f"create table t (k int, s varchar) with ('format-version' = {v})", *[f"insert into t select i, 's' from range({100 * i}, {100 * i + 100}) r(i)" for i in range(4)], 'delete from t where k % 7 = 3')
+        most = (1 << 63) - 1
+        if field == 'summary': metadata(n, lambda m: [x['summary'].update({c: str(most) for c in x['summary'] if c.startswith('total-')}) for x in m['snapshots']])
+        else: manifests(n, lambda x: x['data_file'].update({field: most}))
+        # A deletion vector that claims as many rows as its file claims doesn't prove that no row is left.
+        lying = v == 3 and field == 'record_count'
+        for q in ("call system.compute_table_stats('t')", 'delete from t where k = 5', "call system.rewrite_manifests('t')", "call system.rewrite_data_files('t')"):
+            with contextlib.suppress(ValueError) if lying else contextlib.nullcontext(): run(n, q)
+        rows_or_refused(n, f'version {v}: {field} past what fits, after maintenance', 't', ['k >= 0', 'k < 20'], 'k, s', 'refused' if lying else 'rows')
 
 
 def summaries():
